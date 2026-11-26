@@ -1,0 +1,147 @@
+import { QUEUE_NAMES, getEnv } from '@orbit/config';
+import { prisma } from '@orbit/db';
+import { Worker, type Job } from 'bullmq';
+import { logger } from './logger.js';
+import { closeQueues, connection, getQueue } from './queues.js';
+import { documentIngestProcessor, type DocumentIngestJob } from './processors/document-ingest.js';
+import { agentRunProcessor, type AgentRunJob } from './processors/agent-run.js';
+import { webhookDeliverProcessor, type WebhookDeliverJob } from './processors/webhook-deliver.js';
+import { usageRollupProcessor, type UsageRollupJob } from './processors/usage-rollup.js';
+
+/**
+ * Worker 入口。
+ *
+ * 设计取舍：
+ * - 所有队列跑在**同一个进程**里，靠 concurrency 区分。小规模下这样运维最简单；
+ *   队列积压时按队列拆成独立进程（每个进程只跑一个 Worker）即可水平扩展，
+ *   代码层面无需改动——processor 都是无状态的。
+ * - 每个 Worker 的 concurrency 按任务特性设置：
+ *     document-ingest 是 IO + CPU 混合（解析/切分），给 4；
+ *     agent-run 是长时间等待上游，给 8；
+ *     webhook-deliver 是纯网络 IO，给 16；
+ *     usage-rollup 是重 SQL，给 1（避免多个汇总任务互相锁表）。
+ */
+
+const env = getEnv();
+
+const workers: Worker[] = [];
+
+/** BullMQ 事件统一挂日志，便于观察重试与失败 */
+function attachEvents<T>(worker: Worker<T>, queueName: string): void {
+  worker.on('completed', (job: Job<T>) => {
+    logger.info({ queue: queueName, jobId: job.id, attempts: job.attemptsMade }, 'job completed');
+  });
+
+  worker.on('failed', (job: Job<T> | undefined, error: Error) => {
+    const attemptsMade = job?.attemptsMade ?? 0;
+    const maxAttempts = job?.opts.attempts ?? 1;
+    const isFinal = attemptsMade >= maxAttempts;
+    const logFn = isFinal ? logger.error : logger.warn;
+    logFn.call(
+      logger,
+      {
+        queue: queueName,
+        jobId: job?.id,
+        attemptsMade,
+        maxAttempts,
+        final: isFinal,
+        err: error.message,
+      },
+      isFinal ? 'job failed permanently' : 'job failed, will retry',
+    );
+  });
+
+  worker.on('error', (error: Error) => {
+    logger.error({ queue: queueName, err: error.message }, 'worker error');
+  });
+
+  // stalled：任务被 worker 领取后进程崩溃，BullMQ 会重新入队
+  worker.on('stalled', (jobId: string) => {
+    logger.warn({ queue: queueName, jobId }, 'job stalled, will be retried');
+  });
+}
+
+async function main(): Promise<void> {
+  // 启动自检：连不上库就别开始消费任务，否则会把所有任务烧成失败
+  await prisma.$queryRaw`SELECT 1`;
+  logger.info('数据库连接正常');
+
+  const documentWorker = new Worker<DocumentIngestJob>(
+    QUEUE_NAMES.DOCUMENT_INGEST,
+    documentIngestProcessor,
+    { connection, concurrency: 4, lockDuration: 300_000 },
+  );
+  attachEvents(documentWorker, QUEUE_NAMES.DOCUMENT_INGEST);
+  workers.push(documentWorker);
+
+  const agentWorker = new Worker<AgentRunJob>(QUEUE_NAMES.AGENT_RUN, agentRunProcessor, {
+    connection,
+    concurrency: 8,
+    lockDuration: 120_000,
+  });
+  attachEvents(agentWorker, QUEUE_NAMES.AGENT_RUN);
+  workers.push(agentWorker);
+
+  const webhookWorker = new Worker<WebhookDeliverJob>(
+    QUEUE_NAMES.WEBHOOK_DELIVER,
+    webhookDeliverProcessor,
+    { connection, concurrency: 16, lockDuration: 60_000 },
+  );
+  attachEvents(webhookWorker, QUEUE_NAMES.WEBHOOK_DELIVER);
+  workers.push(webhookWorker);
+
+  const usageWorker = new Worker<UsageRollupJob>(QUEUE_NAMES.USAGE_ROLLUP, usageRollupProcessor, {
+    connection,
+    concurrency: 1,
+    lockDuration: 180_000,
+  });
+  attachEvents(usageWorker, QUEUE_NAMES.USAGE_ROLLUP);
+  workers.push(usageWorker);
+
+  // 每小时汇总一次用量。repeat 任务由 BullMQ 的调度器负责，进程重启不会丢。
+  await getQueue(QUEUE_NAMES.USAGE_ROLLUP).upsertJobScheduler(
+    'hourly-usage-rollup',
+    { pattern: '5 * * * *' }, // 每小时的第 5 分钟，避开整点高峰
+    { name: 'hourly-rollup', data: {} },
+  );
+
+  logger.info(
+    { queues: Object.values(QUEUE_NAMES), env: env.NODE_ENV },
+    'orbit worker 已启动，开始消费队列',
+  );
+}
+
+async function shutdown(signal: string): Promise<void> {
+  logger.info({ signal }, 'worker 正在关闭');
+
+  // close() 会等待当前任务完成（不强制中断），避免半途写坏数据
+  await Promise.all(workers.map((worker) => worker.close().catch(() => undefined)));
+  await closeQueues();
+  await connection.quit().catch(() => undefined);
+  await prisma.$disconnect();
+
+  logger.info('worker 已关闭');
+  process.exit(0);
+}
+
+let shuttingDown = false;
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void shutdown(signal);
+  });
+}
+
+process.on('uncaughtException', (error) => {
+  logger.fatal({ err: error }, 'worker 未捕获异常，退出');
+  process.exit(1);
+});
+process.on('unhandledRejection', (reason) => {
+  logger.error({ err: reason }, 'worker 未处理的 Promise 拒绝');
+});
+
+main().catch((error: unknown) => {
+  logger.fatal({ err: error }, 'worker 启动失败');
+  process.exit(1);
+});

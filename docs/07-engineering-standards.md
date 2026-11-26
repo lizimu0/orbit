@@ -1,0 +1,315 @@
+# 工程规范
+
+> 这份文档约束「怎么写代码」，避免每个人按自己的习惯来，最后没有人能读懂整个仓库。
+
+---
+
+## 1. 目录约定
+
+```
+apps/api/src/
+  lib/            纯工具（无业务语义）：env / logger / errors / jwt / password / slug
+  middleware/     请求级钩子：auth / tenant（认证与授权分离）
+  plugins/        Fastify 横切插件：error-handler / request-context / security / openapi
+  modules/<domain>/
+    routes.ts     路由定义 + schema
+    service.ts    业务逻辑（**唯一**允许访问数据库的层）
+    schemas.ts    该模块的 zod 契约
+  types/          类型增强（fastify.d.ts）
+
+apps/worker/src/
+  processors/<job>.ts   每个队列一个 processor，纯函数式，无状态
+  queues.ts             队列定义与默认 job options
+  main.ts               启动与优雅关闭
+
+packages/<name>/src/
+  index.ts        唯一出口（exports 指向这里）
+  *.ts            内部实现
+  *.test.ts       与实现同目录，就近维护
+```
+
+**规则**：
+- `lib/` 里不允许 import `@orbit/db`（工具层不能有数据依赖）
+- `routes.ts` 里不允许直接写 Prisma 查询（必须经 `service.ts`）
+- `service.ts` 里不允许构造 HTTP 响应（返回领域对象，由路由转 DTO）
+
+---
+
+## 2. 数据库访问规则
+
+### 2.1 租户数据必须走 `withTenant`
+
+```ts
+// ✅ 正确
+await withTenant(tenantId, async (tx) => {
+  return tx.project.findMany({ where: { tenantId } });
+});
+
+// ❌ 错误：RLS 会拒绝（或更糟，在 bypass 上下文里越权）
+await prisma.project.findMany();
+```
+
+**仍然要手写 `where: { tenantId }`**，即使 RLS 会兜底：
+
+1. RLS 是最后防线，不是唯一防线
+2. 显式条件让查询计划能用上 `(tenant_id, ...)` 复合索引
+3. 代码可读性：一眼能看出这是租户级查询
+
+### 2.2 `prisma` 直用白名单
+
+只有这些表是**全局表**，可以直接用 `prisma`：
+
+| 表 | 原因 |
+|---|---|
+| `user` | 跨租户身份 |
+| `session` | 登录前无租户上下文 |
+| `plan` / `model_price` | 平台配置，只读 |
+
+其余一律 `withTenant`。
+
+### 2.3 金额与计数
+
+- 金额：`Decimal`，禁止 `Float` / `number` 直接落库
+- token 计数：`Int`（不会超过 21 亿）
+- 体积：`BigInt`（文件大小可能超 2GB）
+
+---
+
+## 3. 错误处理
+
+### 3.1 用 `AppError` 家族，不要 `throw new Error`
+
+```ts
+// ✅
+throw new NotFoundError('项目不存在');
+throw new ConflictError('该邮箱已注册', { field: 'email' });
+
+// ❌ 会被当成 500，且 message 可能泄露内部信息
+throw new Error('project not found');
+```
+
+### 3.2 错误码是契约
+
+`code` 一旦发布不能改（只能新增）。前端按 code 做分支，不解析 message。
+
+### 3.3 校验失败统一 422
+
+无论 zod 直接抛出的，还是 Fastify schema 校验失败，最终都收敛成：
+
+```json
+{ "error": { "code": "VALIDATION_FAILED", "details": { "issues": [{ "path, "code", "message" }] } } }
+```
+
+> 这一点在实现时踩过坑：`fastify-type-provider-zod` 会把 schema 校验错误包装成
+> Fastify 的 `error.validation` 数组（statusCode=400），必须显式转换，
+> 否则前端要处理两种结构。
+
+---
+
+## 4. 日志
+
+### 4.1 必须带上下文
+
+```ts
+request.log.info({ requestId, tenantId, userId }, 'event');
+```
+
+`request-context` 插件用 AsyncLocalStorage 提供 `requestId`，`auth` / `tenant` 中间件补充身份。
+业务日志通过 `contextFields()` 自动带上。
+
+### 4.2 绝不记录的字段
+
+- 明文密码、token、API Key
+- 完整 prompt（可能含用户隐私）
+- 完整文档内容
+- BYO 密钥（即使是密文）
+
+需要排障时记录：`hash(内容)` + 长度 + 脱敏后前 50 字符，且受 `LOG_LEVEL=debug` 控制。
+
+### 4.3 日志级别约定
+
+| 级别 | 用途 |
+|---|---|
+| `fatal` | 进程要退出（启动失败、未捕获异常） |
+| `error` | 请求失败、任务永久失败、对账不一致 |
+| `warn` | 业务错误（4xx）、重试、限流触发 |
+| `info` | 请求完成、任务完成、状态变更 |
+| `debug` | 中间步骤、批次进度 |
+
+---
+
+## 5. TypeScript 纪律
+
+### 5.1 禁止 `any`
+
+```ts
+// ✅
+function parse(input: unknown): Result { /* 收窄 */ }
+
+// ❌
+function parse(input: any): Result { }
+```
+
+### 5.2 `noUncheckedIndexedAccess` 的影响
+
+数组下标访问返回 `T | undefined`：
+
+```ts
+const first = items[0];
+if (!first) return;        // 必须判空
+// 或
+const first = items[0]!;   // 仅在确定非空时，且要加注释说明为什么
+```
+
+### 5.3 类型收窄在闭包里会丢失
+
+```ts
+// ❌ TS 报 "possibly undefined"
+for (let i = 0; i < n && current; i++) {
+  await fn(async () => current.id);   // 闭包执行时 current 可能已变
+}
+
+// ✅ 快照到局部常量
+for (let i = 0; i < n && current; i++) {
+  const node = current;
+  await fn(async () => node.id);
+}
+```
+
+### 5.4 导出类型用 `export type`
+
+`verbatimModuleSyntax: true` 下，纯类型导入必须写 `import type`。
+
+---
+
+## 6. 内部包的编译模式（重要）
+
+`@orbit/*` 包的 `exports` 指向 `./src/index.ts`（TS 源码，不是 `dist/`）。
+
+**消费方如何编译**：
+
+| 消费方 | 方式 |
+|---|---|
+| `apps/api` / `apps/worker` | tsup 的 `noExternal: [/^@orbit\//]` 内联 |
+| `apps/web` | `next.config.ts` 的 `transpilePackages` |
+| 单元测试 | vitest 直接跑 TS |
+
+**后果与注意事项**：
+
+1. 包级 `tsconfig.json` **不要设 `rootDir`**。设了之后，跨包引用会报
+   「File is not under rootDir」——因为是源码直接引用，不是编译产物。
+2. 包级 tsconfig 用 `noEmit: true`，只做类型检查。
+3. **`@prisma/client` 必须 external**。它是 CJS + 原生引擎，被内联进 ESM 产物后
+   会变成 `Dynamic require of "fs" is not supported`，构建通过但**启动即崩**。
+   这是实际踩过的坑，已写进两个 tsup 配置的注释。
+4. 因为 external 了 Prisma，消费方必须把它声明为**直接依赖**
+   （pnpm 严格隔离，不会从 `@orbit/db` 传递过来）。
+
+---
+
+## 7. 测试规范
+
+### 7.1 分层
+
+| 类型 | 位置 | 依赖 | 跑的速度 |
+|---|---|---|---|
+| 单元 | `src/*.test.ts` | 无外部依赖 | < 1s |
+| 集成 | `src/*.integration.test.ts` | Testcontainers（PG + Redis） | 10-30s |
+| E2E | `test/e2e/*.test.ts` | 完整栈 | 分钟级 |
+
+默认 `pnpm test` 只跑单元测试。集成测试在 CI 单独跑。
+
+### 7.2 优先测什么
+
+按「出错代价 × 出错概率」排序：
+
+1. **计费与成本核算** —— 错了是真金白银
+2. **加密** —— 错了是数据泄露
+3. **网关的降级与重试** —— 错了难复现
+4. **多租户隔离** —— 错了是重大事故
+5. **切分与检索** —— 错了是质量问题，可迭代
+
+### 7.3 测试命名
+
+用中文描述**行为**，不是描述实现：
+
+```ts
+// ✅
+it('租户不匹配时解密失败（AAD 绑定）', () => {});
+
+// ❌
+it('decryptSecret 返回 throw', () => {});
+```
+
+### 7.4 本次实测结果
+
+```
+Test Files  5 passed (5)
+     Tests  98 passed (98)
+```
+
+覆盖：crypto（加密/篡改/上下文绑定）、rag（切分/归一化/RRF/去重/预算）、
+llm pricing（成本/缓存/边界）、llm gateway（重试/降级/流式/遥测）。
+
+**测试发现过真实 bug**：`normalizeText` 原本无差别合并所有换行，
+会破坏 Markdown 标题结构，导致 markdown 切分策略静默失效。已修复并补了 7 条结构保护测试。
+
+---
+
+## 8. 提交与评审
+
+### 8.1 提交信息
+
+```
+<type>(<scope>): <subject>
+
+feat(api): 增加项目归档接口
+fix(llm): 修复流式降级导致重复输出的问题
+refactor(rag): 归一化时保护 Markdown 结构
+docs: 补充计费对账流程
+test(crypto): 覆盖 AAD 上下文不匹配场景
+```
+
+### 8.2 评审必查项
+
+- [ ] 是否新增了 `withBypass`？理由是否登记？
+- [ ] 租户级查询是否都带了 `tenantId` 条件？
+- [ ] 金额计算是否用 Decimal，是否有精度测试？
+- [ ] 日志里是否有敏感信息？
+- [ ] 新增错误码是否与已有语义冲突？
+- [ ] 是否可能是破坏性变更（错误码、API 形状、队列名）？
+
+---
+
+## 9. 常用命令
+
+```bash
+pnpm install          # 安装依赖
+pnpm infra:up         # 启动 PG / Redis / MinIO / Mailpit
+pnpm db:generate      # 生成 Prisma Client
+pnpm db:migrate       # 应用迁移
+pnpm db:sql           # 应用原生 SQL（RLS / 索引 / 套餐）
+pnpm db:seed          # 种子数据
+
+pnpm dev              # 全部应用开发模式
+pnpm typecheck        # 全仓库类型检查
+pnpm test             # 单元测试
+pnpm build            # 构建
+
+pnpm --filter @orbit/api dev      # 只跑 API
+pnpm --filter @orbit/worker dev   # 只跑 worker
+```
+
+---
+
+## 10. 已知的工程债（诚实记录）
+
+| 债 | 影响 | 计划 |
+|---|---|---|
+| `document_chunks.embedding` 逐条 INSERT | 万级 chunk 慢 | M1-2 改批量 INSERT |
+| 限流用内存存储 | 多实例部署时各算各的 | M4 换 Redis store |
+| `usage_events` 未分区 | 百万行后查询变慢 | M4 按月分区 |
+| 中文全文检索用 `simple` 配置 | 按字切，效果一般 | M3 接 zhparser 或 ES |
+| webhook 密钥解密用动态 import | 略慢，且不利打包分析 | 静态导入即可 |
+| worker 所有队列同进程 | 单队列积压会互相影响 | 按队列拆进程 |
+| 无集成测试（缺 Docker） | DB 层未实测 | 有 Docker 环境后补 |

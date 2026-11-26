@@ -1,0 +1,206 @@
+# Orbit
+
+> **AI 原生 SaaS 平台基础设施** —— 多租户 + 模型网关 + RAG 知识库 + Agent 运行时 + 用量计费。
+
+一次搭好企业级 AI 应用的骨架，而不是从零造网关、RAG 和计费系统。
+
+---
+
+## 这是什么
+
+Orbit 解决的是「AI 功能 POC 很快，上生产很难」的问题：
+
+| 问题 | Orbit 的做法 |
+|---|---|
+| 每家业务线各自调 API，Key 满天飞 | 统一模型网关（别名抽象 + 自动降级） |
+| 成本月底才炸 | 三级用量计量（租户/项目/步骤），精确到 6 位小数 |
+| 换模型要改代码回归一周 | 业务只写 `smart` / `fast`，换模型改配置即可 |
+| 回答不准、瞎编 | 混合检索 RAG（向量 + 关键词 + RRF 融合），带可点击引用 |
+| 出了事故查不到 | run/step 全链路记录，版本不可变可重放 |
+| 客户要求数据隔离与密钥自持 | 行级 RLS + BYO 密钥信封加密 |
+
+**不是**低代码搭建器，**不是**模型训练平台，**不是**通用 BI。
+
+---
+
+## 当前状态
+
+**M0（地基）已完成并通过验证。**
+
+| 项 | 状态 |
+|---|---|
+| 11 个 workspace 类型检查 | ✅ 全部通过 |
+| 单元测试 | ✅ 98 个通过 |
+| API 构建与启动 | ✅ 构建成功，HTTP 服务正常 |
+| Worker 构建 | ✅ 构建成功 |
+| Prisma schema | ✅ 通过校验，将 Client 生成成功 |
+| OpenAPI 契约生成 | ✅ 11 个路由 + 2 种鉴权方案 |
+| **数据库迁移实跑** | ⚠️ **未验证**（当前环境无 Docker/PG/Redis） |
+
+> ⚠️ **重要**：本机没有 Docker、PostgreSQL、Redis，所以迁移、RLS 策略、种子数据
+> **都没有在真实数据库上跑过**。SQL 已按 Postgres 16 + pgvector 语法编写并通过人工审查，
+> 但**首次在有 Docker 的机器上执行时，请预期需要修几个小问题**（详见「快速开始」后的说明）。
+
+### 已验证的行为
+
+- `/healthz` 返回 200，`/readyz` 在无 DB 时正确返回 503（liveness 与 readiness 分离）
+- 未认证访问 `/v1/projects` → 401 + 统一错误结构
+- 非法注册请求 → 422 `VALIDATION_FAILED` + 字段级 `issues`
+- 不存在的路由 → 404 + 统一错误结构
+- `/openapi.json` 正确生成完整 spec
+
+---
+
+## 快速开始
+
+### 前置要求
+
+- Node.js ≥ 22.12
+- pnpm ≥ 10
+- Docker + Docker Compose（**必须**，否则无法跑数据库）
+
+### 步骤
+
+```bash
+# 1. 安装依赖（会自动编译 argon2 / prisma 等原生模块）
+pnpm install
+
+# 2. 配置环境变量
+cp .env.example .env
+# 生成主密钥（用于加密 BYO 供应商密钥）
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+# 把输出填到 .env 的 MASTER_ENCRYPTION_KEY
+
+# 3. 启动基础设施（PG + pgvector / Redis / MinIO / Mailpit）
+pnpm infra:up
+
+# 4. 初始化数据库（迁移 → 原生 SQL → 种子数据）
+pnpm db:generate
+pnpm db:migrate
+pnpm db:sql          # RLS 策略、向量索引、套餐价格
+pnpm db:seed
+
+# 5. 启动
+pnpm dev             # 同时启动 web(3000) / api(4000) / worker
+```
+
+打开 <http://localhost:3000>，用种子账号登录：
+
+```
+demo@orbit.local
+orbit-demo-2026
+```
+
+API 文档：<http://localhost:4000/docs>（仅开发环境）
+
+### 如果第 4 步失败
+
+`pnpm db:migrate` 或 `pnpm db:sql` 可能报错，这是**预期内的**（见上文「当前状态」）。常见问题：
+
+| 报错 | 原因 | 解决 |
+|---|---|---|
+| `extension "vector" is not available` | 镜像不含 pgvector | 确认用 `pgvector/pgvector:pg16` 镜像（compose 里已指定） |
+| `permission denied to create extension` | 非超级用户 | 用 compose 里的默认用户（orbit 是超级用户） |
+| `type "usage_kind" does not exist` | 迁移未包含枚举 | 先跑 `prisma migrate dev`，再跑 `db:sql` |
+| RLS 策略报 `must be owner of table` | Prisma migrate 与 SQL 步骤角色不同 | 确认两步用同一个 `DATABASE_URL` |
+
+---
+
+## 仓库结构
+
+```
+apps/
+  api/        Fastify 5 —— 认证、项目、租户、健康检查、OpenAPI
+  web/        Next.js 15 —— 营销页、登录注册、Dashboard、项目列表
+  worker/     BullMQ —— 文档入库、Agent 运行、Webhook 投递、用量汇总
+packages/
+  config/     环境变量校验（Zod，启动即失败）+ 共享常量
+  contracts/  前后端共用的 Zod 契约（唯一真相来源）
+  crypto/     AES-256-GCM 信封加密 + 令牌哈希
+  db/         Prisma schema + withTenant（RLS）+ 原生 SQL（索引/RLS/套餐）
+  llm/        模型网关：路由、降级、重试、成本核算、[OI]/Anthropic 驱动
+  rag/        文档切分（4 种策略）+ 混合检索（RRF 融合、去重、预算裁剪）
+  ui/         Tailwind 组件库（手写 shadcn 风格）
+docs/         设计文档（见下）
+```
+
+---
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [01-vision.md](docs/01-vision.md) | 产品定义、用户旅程、商业模式、成功指标 |
+| [02-architecture.md](docs/02-architecture.md) | 系统分层、数据流、扩展性、技术选型总表 |
+| [02b-adr.md](docs/02b-adr.md) | 12 条架构决策记录（背景/选项/决定/后果） |
+| [03-roadmap.md](docs/03-roadmap.md) | M0-M5 里程碑与任务拆解 |
+| [04-llm-gateway-and-rag.md](docs/04-llm-gateway-and-rag.md) | 网关重试/降级规则、RAG 检索与评估 |
+| [05-billing-and-metering.md](docs/05-billing-and-metering.md) | 三层计量、幂等、配额、对账 |
+| [06-security-and-compliance.md](docs/06-security-and-compliance.md) | 威胁模型、多租户隔离、SSRF、提示词注入 |
+| [07-engineering-standards.md](docs/07-engineering-standards.md) | 代码规范、测试策略、已知工程债 |
+
+---
+
+## 核心技术决策
+
+详见 [ADR 文档](docs/02b-adr.md)，这里列出最关键的四条：
+
+**1. 单库多租户 + Postgres RLS**
+共享 schema + 每行 `tenant_id` + `FORCE ROW LEVEL SECURITY`。上万租户时运维成本恒定，
+隔离由数据库强制而非应用自觉。代价是热点租户需要后续分片。
+
+**2. 模型别名抽象**
+业务只写 `smart` / `fast`，别名到具体模型的映射存数据库、可热更新。
+换模型零代码改动，天然支持降级与灰度。
+
+**3. 内部包导出 TS 源码**
+`@orbit/*` 的 exports 指向 `src/index.ts`，消费方负责编译。
+消除「改 A 包必须先 build 才能 typecheck B 包」的循环。
+
+**4. 用了量事实表 + 日汇总**
+事实表 append-only 且带幂等键（重试不重复计费），汇总表供仪表盘快速查询。
+客户问「这 37 块怎么来的」必须能一条条列出来。
+
+---
+
+## 开发命令
+
+```bash
+pnpm dev                  # 全部应用
+pnpm --filter @orbit/api dev      # 只跑 API
+pnpm --filter @orbit/worker dev   # 只跑 worker
+
+pnpm typecheck            # 全仓库类型检查
+pnpm test                 # 单元测试（无需 DB）
+pnpm build                # 构建
+
+pnpm db:generate          # 生成 Prisma Client
+pnpm db:migrate           # 应用迁移
+pnpm db:sql               # 应用原生 SQL（幂等，可重复跑）
+pnpm db:seed              # 种子数据
+pnpm db:studio            # Prisma Studio
+
+pnpm infra:up             # 启动依赖
+pnpm infra:down           # 停止
+pnpm infra:reset          # 清库重建
+```
+
+---
+
+## 下一步
+
+按 [03-roadmap.md](docs/03-roadmap.md)：
+
+- **M1**（5-7 天）：文档入库 → 混合检索 → Playground 带引用问答
+- **M2**（4-6 天）：API Key、SDK、Webhook
+- **M3**（8-10 天）：Agent 运行时（编排图、工具、审批）
+- **M4**（6-8 天）：配额、计费、账单
+- **M5**（10-15 天）：SSO、审计导出、私有化
+
+M1 是产品价值最集中的阶段，建议优先。
+
+---
+
+## License
+
+私有项目，保留所有权利。

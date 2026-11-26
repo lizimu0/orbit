@@ -1,0 +1,256 @@
+/**
+ * 文档切分。
+ *
+ * 为什么自己写而不用 LangChain：切分策略是 RAG 质量的第一杠杆，
+ * 必须能精确控制（按 Markdown 标题、按代码块、按中英文句末标点），
+ * 通用库的默认行为在中文/技术文档上经常切坏。
+ *
+ * 策略：
+ *   - recursive：按「段落 → 句子 → 字符」逐级回退，尽量保持语义完整
+ *   - markdown：优先按标题层级切，保留 heading 路径到 metadata
+ *   - fixed：定长窗口（兜底，最快）
+ *   - semantic：句子聚合到阈值（不调模型，靠句子边界近似语义）
+ */
+import { estimateTokens } from '@orbit/llm';
+
+export type ChunkStrategy = 'recursive' | 'semantic' | 'markdown' | 'fixed';
+
+export interface ChunkOptions {
+  /** 目标 chunk 大小（按 token 计，不是字符） */
+  chunkSize?: number;
+  /** 相邻 chunk 的重叠 token 数 */
+  chunkOverlap?: number;
+  strategy?: ChunkStrategy;
+}
+
+export interface Chunk {
+  ordinal: number;
+  content: string;
+  tokenCount: number;
+  /** 来源定位：页码、标题路径等 */
+  metadata: Record<string, unknown>;
+}
+
+const DEFAULT_CHUNK_SIZE = 800;
+const DEFAULT_OVERLAP = 120;
+
+/** 中英文通用的句子边界 */
+const SENTENCE_BOUNDARY = /(?<=[。！？；\n])|(?<=[.!?]\s)/u;
+
+/** 按 Markdown 标题切分，保留层级路径 */
+function splitMarkdown(text: string): Array<{ heading: string; body: string }> {
+  const lines = text.split('\n');
+  const sections: Array<{ heading: string; body: string }> = [];
+  const stack: string[] = [];
+  let current: { heading: string; lines: string[] } = { heading: '', lines: [] };
+
+  const flush = (): void => {
+    if (current.lines.length > 0 || current.heading) {
+      sections.push({ heading: current.heading, body: current.lines.join('\n').trim() });
+    }
+  };
+
+  for (const line of lines) {
+    const match = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (match) {
+      flush();
+      const level = match[1]?.length ?? 1;
+      const title = match[2]?.trim() ?? '';
+      stack.length = level - 1;
+      stack[level - 1] = title;
+      current = { heading: stack.filter(Boolean).join(' > '), lines: [] };
+    } else {
+      current.lines.push(line);
+    }
+  }
+  flush();
+  return sections.filter((s) => s.body.length > 0 || s.heading.length > 0);
+}
+
+/** 把一段长文本按句子切成不超过 maxTokens 的块 */
+function splitBySentences(text: string, maxTokens: number): string[] {
+  const sentences = text.split(SENTENCE_BOUNDARY).filter((s) => s.trim().length > 0);
+  const result: string[] = [];
+  let buffer = '';
+
+  for (const sentence of sentences) {
+    if (estimateTokens(buffer + sentence) > maxTokens && buffer.length > 0) {
+      result.push(buffer.trim());
+      buffer = sentence;
+    } else {
+      buffer += sentence;
+    }
+  }
+  if (buffer.trim().length > 0) result.push(buffer.trim());
+
+  // 极端情况：单句超长（比如一大段无标点的代码），按字符硬切
+  return result.flatMap((chunk) => {
+    if (estimateTokens(chunk) <= maxTokens * 1.5) return [chunk];
+    const charLimit = Math.floor(maxTokens * 2.5);
+    const pieces: string[] = [];
+    for (let i = 0; i < chunk.length; i += charLimit) {
+      pieces.push(chunk.slice(i, i + charLimit));
+    }
+    return pieces;
+  });
+}
+
+/** 生成重叠尾部：取最后 overlapTokens 个 token 对应的文本近似 */
+function tailOverlap(text: string, overlapTokens: number): string {
+  if (overlapTokens <= 0) return '';
+  const approxChars = overlapTokens * 2; // 中英混合的粗略换算
+  if (text.length <= approxChars) return text;
+  const tail = text.slice(-approxChars);
+  // 尽量从句子边界开始，避免半个词
+  const boundaryIndex = tail.search(/[。！？；.!?]/u);
+  return boundaryIndex >= 0 && boundaryIndex < tail.length - 1 ? tail.slice(boundaryIndex + 1) : tail;
+}
+
+/**
+ * 主入口：把文档正文切成 chunk 列表。
+ */
+export function chunkDocument(text: string, options: ChunkOptions = {}): Chunk[] {
+  const chunkSize = options.chunkSize ?? DEFAULT_CHUNK_SIZE;
+  const overlap = Math.min(options.chunkOverlap ?? DEFAULT_OVERLAP, Math.floor(chunkSize / 2));
+  const strategy = options.strategy ?? 'recursive';
+
+  if (!text.trim()) return [];
+
+  const raw: Array<{ content: string; metadata: Record<string, unknown> }> = [];
+
+  if (strategy === 'markdown') {
+    const sections = splitMarkdown(text);
+    if (sections.length === 0) {
+      raw.push({ content: text.trim(), metadata: {} });
+    }
+    for (const section of sections) {
+      const pieces = splitBySentences(section.body, chunkSize);
+      for (const piece of pieces) {
+        if (piece.trim().length === 0) continue;
+        raw.push({
+          content: section.heading ? `${section.heading}\n\n${piece}` : piece,
+          metadata: { heading: section.heading },
+        });
+      }
+    }
+  } else if (strategy === 'fixed') {
+    const charLimit = Math.floor(chunkSize * 2.5);
+    const step = Math.max(charLimit - Math.floor(overlap * 2.5), 1);
+    for (let i = 0; i < text.length; i += step) {
+      const slice = text.slice(i, i + charLimit).trim();
+      if (slice.length > 0) raw.push({ content: slice, metadata: { offset: i } });
+    }
+  } else {
+    // recursive 与 semantic 共用句子级聚合，差异在 semantic 更偏好句末边界
+    const pieces = splitBySentences(text, chunkSize);
+    for (const piece of pieces) {
+      raw.push({ content: piece, metadata: {} });
+    }
+  }
+
+  // 加重叠：把上一块尾部拼到当前块开头（仅对非 markdown 策略）
+  const chunks: Chunk[] = [];
+  let ordinal = 0;
+  let previousTail = '';
+
+  for (const item of raw) {
+    const withOverlap =
+      strategy === 'markdown' || previousTail.length === 0
+        ? item.content
+        : `${previousTail}\n${item.content}`.trim();
+
+    chunks.push({
+      ordinal,
+      content: withOverlap,
+      tokenCount: estimateTokens(withOverlap),
+      metadata: item.metadata,
+    });
+    ordinal += 1;
+    previousTail = tailOverlap(item.content, overlap);
+  }
+
+  return chunks;
+}
+
+/**
+ * 文本预处理：清掉 PDF 抽取常见的脏字符、合并硬换行。
+ *
+ * 不做这个，向量里会混进大量噪声，召回质量明显下降。
+ *
+ * ⚠️ 关键约束：**不能破坏 Markdown 结构**。
+ * PDF/纯文本抽取的硬换行需要合并（一行被截断成两行），但 Markdown 的标题、
+ * 列表项、表格行、代码块依赖换行来界定语义。如果无差别合并所有单个换行，
+ * `## 标题\n正文` 会变成 `## 标题 正文`，`splitMarkdown()` 就再也识别不出标题，
+ * markdown 切分策略会静默退化。
+ *
+ * 所以这里按行判断：只有「两侧都是普通正文」时才合并。
+ */
+
+const RE_HEADING = /^\s{0,3}#{1,6}\s/;
+const RE_LIST_ITEM = /^\s{0,3}(?:[-*+]|\d{1,3}[.)])\s/;
+const RE_FENCE = /^\s{0,3}(?:```|~~~)/;
+const RE_TABLE_ROW = /^\s*\|/;
+const RE_BLOCKQUOTE = /^\s*>/;
+const RE_HR = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
+
+/** 该行承载结构语义，前后换行必须保留 */
+function isStructural(line: string): boolean {
+  return (
+    RE_HEADING.test(line) ||
+    RE_LIST_ITEM.test(line) ||
+    RE_FENCE.test(line) ||
+    RE_TABLE_ROW.test(line) ||
+    RE_BLOCKQUOTE.test(line) ||
+    RE_HR.test(line)
+  );
+}
+
+const RE_CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+
+/** 判断两行是否应当合并（上一行是硬换行断开的断句） */
+function shouldJoin(previous: string, next: string, insideCodeFence: boolean): boolean {
+  if (insideCodeFence) return false;
+  if (previous.trim().length === 0 || next.trim().length === 0) return false;
+  if (isStructural(previous) || isStructural(next)) return false;
+  return true;
+}
+
+/** 合并两行正文：中文之间不补空格，英文补空格，连字符断词直接拼接 */
+function joinLines(previous: string, next: string): string {
+  const lastChar = previous.slice(-1);
+  const firstChar = next.slice(0, 1);
+
+  // 英文断词：`inter-\nnational` → `international`
+  if (lastChar === '-' && /[a-z]/i.test(firstChar)) {
+    return previous.slice(0, -1) + next.trimStart();
+  }
+  // 中文之间不补空格
+  if (RE_CJK.test(lastChar) || RE_CJK.test(firstChar)) {
+    return previous + next.trimStart();
+  }
+  return `${previous.trimEnd()} ${next.trimStart()}`;
+}
+
+export function normalizeText(raw: string): string {
+  const cleaned = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u00ad\u200b-\u200d\ufeff]/g, '') // 软连字符 / 零宽字符
+    .replace(/[ \t]{2,}/g, ' ');
+
+  const lines = cleaned.split('\n');
+  const out: string[] = [];
+  let insideCodeFence = false;
+
+  for (const line of lines) {
+    if (RE_FENCE.test(line)) insideCodeFence = !insideCodeFence;
+
+    const previous = out[out.length - 1];
+    if (previous === undefined || !shouldJoin(previous, line, insideCodeFence)) {
+      out.push(line);
+      continue;
+    }
+    out[out.length - 1] = joinLines(previous, line);
+  }
+
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}

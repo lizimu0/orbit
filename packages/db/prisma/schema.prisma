@@ -1,0 +1,1011 @@
+// =============================================================================
+// Orbit — 数据模型
+// 多租户策略：单库共享 schema + 每行 tenant_id + PostgreSQL RLS（见 prisma/sql/01_rls.sql）
+// 命名约定：Prisma 用 camelCase，数据库用 snake_case（@map / @@map）
+// 金额与成本：Decimal(18,6)，禁止用 Float
+// =============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions", "relationJoins"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector, pg_trgm]
+}
+
+// =============================================================================
+// 枚举
+// =============================================================================
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+
+  @@map("tenant_status")
+}
+
+enum MembershipRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+
+  @@map("membership_role")
+}
+
+enum MembershipStatus {
+  INVITED
+  ACTIVE
+  SUSPENDED
+
+  @@map("membership_status")
+}
+
+enum ProjectStatus {
+  ACTIVE
+  ARCHIVED
+
+  @@map("project_status")
+}
+
+enum ApiKeyStatus {
+  ACTIVE
+  REVOKED
+
+  @@map("api_key_status")
+}
+
+enum DocumentStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+
+  @@map("document_status")
+}
+
+enum DocumentSourceType {
+  UPLOAD
+  URL
+  CONNECTOR
+  API
+
+  @@map("document_source_type")
+}
+
+enum AgentStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+
+  @@map("agent_status")
+}
+
+enum ToolKind {
+  HTTP
+  MCP
+  BUILTIN
+
+  @@map("tool_kind")
+}
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  AWAITING_APPROVAL
+
+  @@map("run_status")
+}
+
+enum StepKind {
+  LLM
+  TOOL
+  RETRIEVE
+  CONDITION
+  LOOP
+  APPROVAL
+  TRANSFORM
+
+  @@map("step_kind")
+}
+
+enum StepStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  SKIPPED
+
+  @@map("step_status")
+}
+
+enum MessageRole {
+  SYSTEM
+  USER
+  ASSISTANT
+  TOOL
+
+  @@map("message_role")
+}
+
+enum UsageKind {
+  LLM_INPUT_TOKENS
+  LLM_OUTPUT_TOKENS
+  LLM_CACHED_TOKENS
+  EMBEDDING_TOKENS
+  RERANK_CALLS
+  STORAGE_BYTES
+  API_CALLS
+
+  @@map("usage_kind")
+}
+
+enum PlanTier {
+  FREE
+  PRO
+  TEAM
+  ENTERPRISE
+
+  @@map("plan_tier")
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  INCOMPLETE
+
+  @@map("subscription_status")
+}
+
+enum InvoiceStatus {
+  DRAFT
+  OPEN
+  PAID
+  VOID
+  UNCOLLECTIBLE
+
+  @@map("invoice_status")
+}
+
+enum CreditEntryType {
+  GRANT
+  CONSUME
+  REFUND
+  ADJUSTMENT
+
+  @@map("credit_entry_type")
+}
+
+enum PromptStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+
+  @@map("prompt_status")
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  DEAD
+
+  @@map("webhook_delivery_status")
+}
+
+enum ProviderKind {
+  OPENAI
+  ANTHROPIC
+  GOOGLE
+  DEEPSEEK
+  DASHSCOPE
+  MOONSHOT
+  OPENAI_COMPAT
+  AZURE_OPENAI
+
+  @@map("provider_kind")
+}
+
+// =============================================================================
+// 身份与租户
+// =============================================================================
+
+model Tenant {
+  id           String       @id @default(cuid())
+  slug         String       @unique
+  name         String
+  status       TenantStatus @default(ACTIVE)
+  planTier     PlanTier     @default(FREE) @map("plan_tier")
+  /// 租户级配置：默认模型、时区、语言、安全策略开关等
+  settings     Json         @default("{}")
+  trialEndsAt  DateTime?    @map("trial_ends_at") @db.Timestamptz(3)
+  suspendedAt  DateTime?    @map("suspended_at") @db.Timestamptz(3)
+  deletedAt    DateTime?    @map("deleted_at") @db.Timestamptz(3)
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships      Membership[]
+  invitations      Invitation[]
+  projects         Project[]
+  apiKeys          ApiKey[]
+  providerCreds    ProviderCredential[]
+  modelRoutes      ModelRoute[]
+  knowledgeBases   KnowledgeBase[]
+  documents        Document[]
+  chunks           DocumentChunk[]
+  agents           Agent[]
+  agentVersions    AgentVersion[]
+  tools            Tool[]
+  runs             Run[]
+  runSteps         RunStep[]
+  conversations    Conversation[]
+  messages         Message[]
+  usageEvents      UsageEvent[]
+  usageDaily       UsageDaily[]
+  subscription     Subscription?
+  invoices         Invoice[]
+  creditEntries    CreditLedger[]
+  prompts          Prompt[]
+  promptVersions   PromptVersion[]
+  auditLogs        AuditLog[]
+  webhookEndpoints WebhookEndpoint[]
+  webhookDeliveries WebhookDelivery[]
+
+  @@index([status])
+  @@map("tenants")
+}
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(3)
+  name            String?
+  avatarUrl       String?   @map("avatar_url")
+  /// argon2id 哈希；SSO 用户为 null
+  passwordHash    String?   @map("password_hash")
+  locale          String    @default("zh-CN")
+  /// 平台级管理员（跨租户运维），谨慎授予
+  isPlatformAdmin Boolean   @default(false) @map("is_platform_admin")
+  lastLoginAt     DateTime? @map("last_login_at") @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships   Membership[]
+  sessions      Session[]
+  invitationsSent Invitation[] @relation("InvitationInviter")
+  conversations Conversation[]
+  messages      Message[]
+  auditLogs     AuditLog[]
+  createdPrompts Prompt[]     @relation("PromptAuthor")
+  createdPromptVersions PromptVersion[] @relation("PromptVersionAuthor")
+
+  @@index([createdAt])
+  @@map("users")
+}
+
+model Membership {
+  id        String           @id @default(cuid())
+  tenantId  String           @map("tenant_id")
+  userId    String           @map("user_id")
+  role      MembershipRole   @default(MEMBER)
+  status    MembershipStatus @default(ACTIVE)
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, userId])
+  @@index([userId])
+  @@index([tenantId, status])
+  @@map("memberships")
+}
+
+model Invitation {
+  id        String           @id @default(cuid())
+  tenantId  String           @map("tenant_id")
+  email     String
+  role      MembershipRole   @default(MEMBER)
+  /// 只存哈希，明文仅出现在邀请邮件里
+  tokenHash String           @unique @map("token_hash")
+  invitedById String?        @map("invited_by_id")
+  expiresAt DateTime         @map("expires_at") @db.Timestamptz(3)
+  acceptedAt DateTime?       @map("accepted_at") @db.Timestamptz(3)
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invitedBy User?  @relation("InvitationInviter", fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, email])
+  @@index([expiresAt])
+  @@map("invitations")
+}
+
+/// Refresh token 轮换记录：每次刷新作废旧 token，检测重放即全家族失效
+model Session {
+  id           String    @id @default(cuid())
+  userId       String    @map("user_id")
+  tenantId     String?   @map("tenant_id")
+  tokenHash    String    @unique @map("token_hash")
+  /// 同一登录链路共享 familyId，用于重放攻击时批量撤销
+  familyId     String    @map("family_id")
+  userAgent    String?   @map("user_agent")
+  ip           String?
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(3)
+  lastUsedAt   DateTime  @default(now()) @map("last_used_at") @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model ApiKey {
+  id         String       @id @default(cuid())
+  tenantId   String       @map("tenant_id")
+  projectId  String?      @map("project_id")
+  name       String
+  /// 可见前缀，便于用户识别（如 orb_sk_9f2c...）
+  prefix     String
+  /// SHA-256 哈希，永不存明文
+  keyHash    String       @unique @map("key_hash")
+  scopes     String[]     @default([])
+  status     ApiKeyStatus @default(ACTIVE)
+  lastUsedAt DateTime?    @map("last_used_at") @db.Timestamptz(3)
+  expiresAt  DateTime?    @map("expires_at") @db.Timestamptz(3)
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  revokedAt  DateTime?    @map("revoked_at") @db.Timestamptz(3)
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, status])
+  @@index([projectId])
+  @@map("api_keys")
+}
+
+model Project {
+  id          String        @id @default(cuid())
+  tenantId    String        @map("tenant_id")
+  name        String
+  slug        String
+  description String?
+  status      ProjectStatus @default(ACTIVE)
+  settings    Json          @default("{}")
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  apiKeys        ApiKey[]
+  knowledgeBases KnowledgeBase[]
+  documents      Document[]
+  documentChunks DocumentChunk[]
+  agents         Agent[]
+  tools          Tool[]
+  runs           Run[]
+  conversations  Conversation[]
+  usageEvents    UsageEvent[]
+  usageDaily     UsageDaily[]
+  modelRoutes    ModelRoute[]
+
+  @@unique([tenantId, slug])
+  @@index([tenantId, status])
+  @@map("projects")
+}
+
+// =============================================================================
+// 模型网关：供应商凭据 / 路由策略 / 价格表
+// =============================================================================
+
+/// 租户自带（BYO）供应商密钥。secret 用信封加密存储（见 packages/crypto）。
+model ProviderCredential {
+  id            String       @id @default(cuid())
+  tenantId      String       @map("tenant_id")
+  provider      ProviderKind
+  label         String
+  /// AES-256-GCM 密文（base64），密钥由 MASTER_ENCRYPTION_KEY 派生
+  secretCipher  String       @map("secret_cipher")
+  /// 非敏感配置：baseUrl、organization、region、apiVersion
+  config        Json         @default("{}")
+  isActive      Boolean      @default(true) @map("is_active")
+  lastVerifiedAt DateTime?   @map("last_verified_at") @db.Timestamptz(3)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, provider, label])
+  @@index([tenantId, isActive])
+  @@map("provider_credentials")
+}
+
+/// 逻辑模型别名（如 "fast" / "smart" / "vision"）→ 有序候选模型，支持 fallback 与预算
+model ModelRoute {
+  id          String   @id @default(cuid())
+  tenantId    String   @map("tenant_id")
+  projectId   String?  @map("project_id")
+  /// 业务侧使用的别名，代码里只写别名
+  alias       String
+  /// [{ provider, model, weight?, maxRetries?, timeoutMs?, temperature? }]
+  candidates  Json
+  /// 该路由的月度预算上限（USD），null 表示不限制
+  monthlyBudgetUsd Decimal? @map("monthly_budget_usd") @db.Decimal(18, 6)
+  isDefault   Boolean  @default(false) @map("is_default")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, projectId, alias])
+  @@index([tenantId])
+  @@map("model_routes")
+}
+
+/// 平台级价格表（USD / 1M tokens 等），用于成本核算。按 effectiveFrom 取最新。
+model ModelPrice {
+  id             String   @id @default(cuid())
+  provider       ProviderKind
+  model          String
+  inputPerMtok   Decimal  @map("input_per_mtok") @db.Decimal(18, 6)
+  outputPerMtok  Decimal  @map("output_per_mtok") @db.Decimal(18, 6)
+  cachedPerMtok  Decimal? @map("cached_per_mtok") @db.Decimal(18, 6)
+  embeddingPerMtok Decimal? @map("embedding_per_mtok") @db.Decimal(18, 6)
+  effectiveFrom  DateTime @map("effective_from") @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([provider, model, effectiveFrom])
+  @@index([provider, model])
+  @@map("model_prices")
+}
+
+// =============================================================================
+// 知识库 / RAG
+// =============================================================================
+
+model KnowledgeBase {
+  id             String   @id @default(cuid())
+  tenantId       String   @map("tenant_id")
+  projectId      String   @map("project_id")
+  name           String
+  description    String?
+  /// 嵌入模型标识，如 "openai:text-embedding-3-small"
+  embeddingModel String   @map("embedding_model")
+  /// 向量维度，必须与 embeddingModel 匹配；用于建索引与校验
+  dimensions     Int      @default(1536)
+  chunkSize      Int      @default(800) @map("chunk_size")
+  chunkOverlap   Int      @default(120) @map("chunk_overlap")
+  /// 切分策略：recursive | semantic | markdown | fixed
+  chunkStrategy  String   @default("recursive") @map("chunk_strategy")
+  settings       Json     @default("{}")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant    Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project   Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  documents Document[]
+  chunks    DocumentChunk[]
+
+  @@unique([projectId, name])
+  @@index([tenantId])
+  @@map("knowledge_bases")
+}
+
+model Document {
+  id           String             @id @default(cuid())
+  tenantId     String             @map("tenant_id")
+  projectId    String             @map("project_id")
+  knowledgeBaseId String          @map("knowledge_base_id")
+  name         String
+  sourceType   DocumentSourceType @default(UPLOAD) @map("source_type")
+  sourceUri    String?            @map("source_uri")
+  storageKey   String?            @map("storage_key")
+  mimeType     String?            @map("mime_type")
+  sizeBytes    BigInt?            @map("size_bytes")
+  /// 内容 sha256，用于去重与增量重嵌入
+  checksum     String?
+  status       DocumentStatus     @default(PENDING)
+  errorMessage String?            @map("error_message")
+  pageCount    Int?               @map("page_count")
+  tokenCount   Int?               @map("token_count")
+  metadata     Json               @default("{}")
+  indexedAt    DateTime?          @map("indexed_at") @db.Timestamptz(3)
+  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant        Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project       Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  knowledgeBase KnowledgeBase   @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  chunks        DocumentChunk[]
+
+  @@index([knowledgeBaseId, status])
+  @@index([tenantId, checksum])
+  @@map("documents")
+}
+
+/// 向量列由 SQL 迁移创建（Prisma 不支持 vector 索引定义）
+model DocumentChunk {
+  id             String                      @id @default(cuid())
+  tenantId       String                      @map("tenant_id")
+  projectId      String                      @map("project_id")
+  knowledgeBaseId String                     @map("knowledge_base_id")
+  documentId     String                      @map("document_id")
+  ordinal        Int
+  content        String
+  tokenCount     Int                         @map("token_count")
+  /// 页码 / 章节路径 / 时间戳等，用于引用回链
+  metadata       Json                        @default("{}")
+  contentHash    String                      @map("content_hash")
+  embedding      Unsupported("vector(1536)")?
+  createdAt      DateTime                    @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant        Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project       Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  knowledgeBase KnowledgeBase @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  document      Document      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, ordinal])
+  @@index([tenantId, knowledgeBaseId])
+  @@index([contentHash])
+  @@map("document_chunks")
+}
+
+// =============================================================================
+// Agent / 工作流 / 运行时
+// =============================================================================
+
+model Agent {
+  id          String      @id @default(cuid())
+  tenantId    String      @map("tenant_id")
+  projectId   String      @map("project_id")
+  name        String
+  description String?
+  status      AgentStatus @default(DRAFT)
+  /// 指向当前生效版本；草稿在 AgentVersion 里
+  activeVersionId String? @map("active_version_id")
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant   Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project  Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  versions AgentVersion[]
+  runs     Run[]
+
+  @@unique([projectId, name])
+  @@index([tenantId, status])
+  @@map("agents")
+}
+
+/// 版本化的图定义。运行时只读已发布版本，保证可复现。
+model AgentVersion {
+  id         String   @id @default(cuid())
+  tenantId   String   @map("tenant_id")
+  agentId    String   @map("agent_id")
+  version    Int
+  /// 节点图 DSL：{ nodes: [...], edges: [...], entry: "node_id" }
+  graph      Json
+  /// 系统提示词快照（发布时冻结）
+  systemPrompt String? @map("system_prompt")
+  /// 关联的工具 id 列表与检索配置
+  config     Json     @default("{}")
+  createdById String? @map("created_by_id")
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  agent  Agent  @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  runs   Run[]
+
+  @@unique([agentId, version])
+  @@index([tenantId])
+  @@index([agentId, publishedAt])
+  @@map("agent_versions")
+}
+
+model Tool {
+  id          String   @id @default(cuid())
+  tenantId    String   @map("tenant_id")
+  projectId   String   @map("project_id")
+  name        String
+  description String?
+  kind        ToolKind
+  /// 入参 JSON Schema（给模型看）
+  inputSchema Json     @map("input_schema")
+  /// 执行配置：HTTP 的 url/method/headers，MCP 的 server 地址等
+  config      Json     @default("{}")
+  /// 指向 ProviderCredential 或环境变量名的引用，绝不内联明文
+  authRef     String?  @map("auth_ref")
+  /// 需要人工审批才能调用
+  requiresApproval Boolean @default(false) @map("requires_approval")
+  timeoutMs   Int      @default(30000) @map("timeout_ms")
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  steps   RunStep[]
+
+  @@unique([projectId, name])
+  @@index([tenantId, kind])
+  @@map("tools")
+}
+
+model Run {
+  id             String    @id @default(cuid())
+  tenantId       String    @map("tenant_id")
+  projectId      String    @map("project_id")
+  agentId        String?   @map("agent_id")
+  agentVersionId String?   @map("agent_version_id")
+  conversationId String?   @map("conversation_id")
+  /// 幂等键：客户端重试不会重复执行、重复计费
+  idempotencyKey String?   @map("idempotency_key")
+  status         RunStatus @default(QUEUED)
+  input          Json      @default("{}")
+  output         Json?
+  errorCode      String?   @map("error_code")
+  errorMessage   String?   @map("error_message")
+  inputTokens    Int       @default(0) @map("input_tokens")
+  outputTokens   Int       @default(0) @map("output_tokens")
+  costUsd        Decimal   @default(0) @map("cost_usd") @db.Decimal(18, 6)
+  latencyMs      Int?      @map("latency_ms")
+  traceId        String?   @map("trace_id")
+  startedAt      DateTime? @map("started_at") @db.Timestamptz(3)
+  endedAt        DateTime? @map("ended_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant       Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project      Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  agent        Agent?         @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  agentVersion AgentVersion?  @relation(fields: [agentVersionId], references: [id], onDelete: SetNull)
+  conversation Conversation?  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  steps        RunStep[]
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, status])
+  @@index([agentId, createdAt])
+  @@map("runs")
+}
+
+model RunStep {
+  id          String     @id @default(cuid())
+  tenantId    String     @map("tenant_id")
+  runId       String     @map("run_id")
+  parentStepId String?   @map("parent_step_id")
+  nodeId      String     @map("node_id")
+  kind        StepKind
+  status      StepStatus @default(PENDING)
+  /// 第几次循环/重试，用于排序
+  attempt     Int        @default(1)
+  input       Json?
+  output      Json?
+  toolId      String?    @map("tool_id")
+  model       String?
+  provider    String?
+  inputTokens Int        @default(0) @map("input_tokens")
+  outputTokens Int       @default(0) @map("output_tokens")
+  costUsd     Decimal    @default(0) @map("cost_usd") @db.Decimal(18, 6)
+  latencyMs   Int?       @map("latency_ms")
+  errorMessage String?   @map("error_message")
+  startedAt   DateTime?  @map("started_at") @db.Timestamptz(3)
+  endedAt     DateTime?  @map("ended_at") @db.Timestamptz(3)
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  run    Run    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  tool   Tool?  @relation(fields: [toolId], references: [id], onDelete: SetNull)
+
+  @@index([runId, createdAt])
+  @@index([tenantId, kind, createdAt])
+  @@map("run_steps")
+}
+
+// =============================================================================
+// 会话
+// =============================================================================
+
+model Conversation {
+  id        String   @id @default(cuid())
+  tenantId  String   @map("tenant_id")
+  projectId String   @map("project_id")
+  userId    String?  @map("user_id")
+  title     String?
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant  Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user    User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  messages Message[]
+  runs     Run[]
+
+  @@index([tenantId, projectId, updatedAt])
+  @@index([userId])
+  @@map("conversations")
+}
+
+model Message {
+  id             String      @id @default(cuid())
+  tenantId       String      @map("tenant_id")
+  conversationId String      @map("conversation_id")
+  userId         String?     @map("user_id")
+  role           MessageRole
+  content        String
+  /// 工具调用 / 引用 / 多模态分片
+  parts          Json        @default("[]")
+  /// RAG 引用：[{ chunkId, documentId, page, score }]
+  citations      Json        @default("[]")
+  inputTokens    Int         @default(0) @map("input_tokens")
+  outputTokens   Int         @default(0) @map("output_tokens")
+  model          String?
+  runId          String?     @map("run_id")
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, createdAt])
+  @@index([tenantId, createdAt])
+  @@map("messages")
+}
+
+// =============================================================================
+// 计量与计费
+// =============================================================================
+
+/// 追加写入的计量事实表。idempotencyKey 保证重试不重复计费。
+/// 规模上去后按 occurredAt 月度分区（见 docs/05-billing-and-metering.md）。
+model UsageEvent {
+  id             String    @id @default(cuid())
+  tenantId       String    @map("tenant_id")
+  projectId      String?   @map("project_id")
+  kind           UsageKind
+  quantity       Decimal   @db.Decimal(20, 6)
+  /// 单位成本（USD）
+  unitCostUsd    Decimal   @default(0) @map("unit_cost_usd") @db.Decimal(18, 8)
+  costUsd        Decimal   @default(0) @map("cost_usd") @db.Decimal(18, 6)
+  provider       String?
+  model          String?
+  runId          String?   @map("run_id")
+  /// 幂等键：run_step 维度
+  idempotencyKey String    @unique @map("idempotency_key")
+  metadata       Json      @default("{}")
+  occurredAt     DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, occurredAt])
+  @@index([tenantId, kind, occurredAt])
+  @@map("usage_events")
+}
+
+/// 日粒度汇总，仪表盘与配额校验走这里，避免扫事实表
+model UsageDaily {
+  id         String    @id @default(cuid())
+  tenantId   String    @map("tenant_id")
+  projectId  String?   @map("project_id")
+  kind       UsageKind
+  day        DateTime  @db.Date
+  quantity   Decimal   @default(0) @db.Decimal(20, 6)
+  costUsd    Decimal   @default(0) @map("cost_usd") @db.Decimal(18, 6)
+  updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, projectId, kind, day])
+  @@index([tenantId, day])
+  @@map("usage_daily")
+}
+
+model Plan {
+  id          String   @id @default(cuid())
+  tier        PlanTier @unique
+  name        String
+  /// 限额定义：{ seats, projects, kbBytes, llmTokensPerMonth, runsPerMonth, rateLimitPerMin }
+  limits      Json
+  /// 单价（USD/月），ENTERPRISE 为 null 走商务合同
+  monthlyUsd  Decimal? @map("monthly_usd") @db.Decimal(18, 2)
+  isPublic    Boolean  @default(true) @map("is_public")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  subscriptions Subscription[]
+
+  @@map("plans")
+}
+
+model Subscription {
+  id                 String             @id @default(cuid())
+  tenantId           String             @unique @map("tenant_id")
+  planTier           PlanTier           @map("plan_tier")
+  status             SubscriptionStatus @default(TRIALING)
+  currentPeriodStart DateTime           @map("current_period_start") @db.Timestamptz(3)
+  currentPeriodEnd   DateTime           @map("current_period_end") @db.Timestamptz(3)
+  cancelAtPeriodEnd  Boolean            @default(false) @map("cancel_at_period_end")
+  seats              Int                @default(1)
+  /// 覆盖 Plan.limits 的租户级定制（企业合同）
+  overrides          Json               @default("{}")
+  provider           String             @default("mock")
+  providerRef        String?            @map("provider_ref")
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  plan   Plan   @relation(fields: [planTier], references: [tier])
+
+  @@index([status, currentPeriodEnd])
+  @@map("subscriptions")
+}
+
+model Invoice {
+  id          String        @id @default(cuid())
+  tenantId    String        @map("tenant_id")
+  number      String        @unique
+  status      InvoiceStatus @default(DRAFT)
+  subtotalUsd Decimal       @map("subtotal_usd") @db.Decimal(18, 2)
+  taxUsd      Decimal       @default(0) @map("tax_usd") @db.Decimal(18, 2)
+  totalUsd    Decimal       @map("total_usd") @db.Decimal(18, 2)
+  /// 计费周期与明细快照，出账后不可变
+  periodStart DateTime      @map("period_start") @db.Timestamptz(3)
+  periodEnd   DateTime      @map("period_end") @db.Timestamptz(3)
+  lineItems   Json          @default("[]") @map("line_items")
+  providerRef String?       @map("provider_ref")
+  paidAt      DateTime?     @map("paid_at") @db.Timestamptz(3)
+  dueAt       DateTime?     @map("due_at") @db.Timestamptz(3)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([status, dueAt])
+  @@map("invoices")
+}
+
+/// 预付费额度流水。余额 = sum(delta)，用行锁保证并发安全。
+model CreditLedger {
+  id        String          @id @default(cuid())
+  tenantId  String          @map("tenant_id")
+  type      CreditEntryType
+  /// 正数增加、负数消耗（USD）
+  deltaUsd  Decimal         @map("delta_usd") @db.Decimal(18, 6)
+  balanceAfterUsd Decimal   @map("balance_after_usd") @db.Decimal(18, 6)
+  reason    String
+  /// 关联 run / invoice / 运营操作单号
+  refId     String?         @map("ref_id")
+  metadata  Json            @default("{}")
+  createdAt DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@map("credit_ledger")
+}
+
+// =============================================================================
+// 提示词版本 / 审计 / Webhook
+// =============================================================================
+
+model Prompt {
+  id          String       @id @default(cuid())
+  tenantId    String       @map("tenant_id")
+  /// 逻辑键，如 "agent.rag_answer.system"
+  key         String
+  name        String
+  description String?
+  createdById String?      @map("created_by_id")
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdBy User?          @relation("PromptAuthor", fields: [createdById], references: [id], onDelete: SetNull)
+  versions PromptVersion[]
+
+  @@unique([tenantId, key])
+  @@map("prompts")
+}
+
+model PromptVersion {
+  id          String       @id @default(cuid())
+  tenantId    String       @map("tenant_id")
+  promptId    String       @map("prompt_id")
+  version     Int
+  template    String
+  /// 模板变量声明：[{ name, type, required }]
+  variables   Json         @default("[]")
+  status      PromptStatus @default(DRAFT)
+  /// 评估分数 / 回归结果快照
+  evalResult  Json?        @map("eval_result")
+  createdById String?      @map("created_by_id")
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime?    @map("published_at") @db.Timestamptz(3)
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  prompt    Prompt @relation(fields: [promptId], references: [id], onDelete: Cascade)
+  createdBy User?  @relation("PromptVersionAuthor", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([promptId, version])
+  @@index([tenantId])
+  @@index([promptId, status])
+  @@map("prompt_versions")
+}
+
+/// 追加写、不可修改。合规与排障的基础。
+model AuditLog {
+  id           String   @id @default(cuid())
+  tenantId     String   @map("tenant_id")
+  actorUserId  String?  @map("actor_user_id")
+  actorType    String   @default("user") @map("actor_type")
+  action       String
+  resourceType String   @map("resource_type")
+  resourceId   String?  @map("resource_id")
+  before       Json?
+  after        Json?
+  ip           String?
+  userAgent    String?  @map("user_agent")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actorUser User?  @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, resourceType, resourceId])
+  @@map("audit_logs")
+}
+
+model WebhookEndpoint {
+  id         String   @id @default(cuid())
+  tenantId   String   @map("tenant_id")
+  url        String
+  /// 订阅的事件类型：["run.succeeded", "run.failed", ...]
+  events     String[] @default([])
+  secretCipher String @map("secret_cipher")
+  isActive   Boolean  @default(true) @map("is_active")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant     Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@index([tenantId, isActive])
+  @@map("webhook_endpoints")
+}
+
+model WebhookDelivery {
+  id            String                @id @default(cuid())
+  tenantId      String                @map("tenant_id")
+  endpointId    String                @map("endpoint_id")
+  event         String
+  payload       Json
+  status        WebhookDeliveryStatus @default(PENDING)
+  attempts      Int                   @default(0)
+  responseCode  Int?                  @map("response_code")
+  responseBody  String?               @map("response_body")
+  nextRetryAt   DateTime?             @map("next_retry_at") @db.Timestamptz(3)
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  endpoint WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([status, nextRetryAt])
+  @@index([endpointId, createdAt])
+  @@map("webhook_deliveries")
+}

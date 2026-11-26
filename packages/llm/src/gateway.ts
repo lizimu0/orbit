@@ -1,0 +1,351 @@
+/**
+ * 网关实现：路由解析 + 重试/降级 + 用量核算 + 遥测。
+ *
+ * 这是整个平台最核心的一段逻辑。业务层只调用 `gateway.complete('smart', ...)`，
+ * 完全不知道背后是 [OI] 还是 [V] 还是本地模型。
+ *
+ * 失败处理策略（重要）：
+ *   - 可重试错误（429 / 5xx / 超时 / 网络）→ 指数退避 + 抖动，同一候选重试；
+ *   - 不可重试错误（401 / 400 / 内容过滤）→ 立刻换下一个候选（降级）；
+ *   - 所有候选都失败 → 抛最后一个错误，由上层决定是否降级到「无模型」路径。
+ */
+import {
+  ProviderError,
+  type CallTelemetry,
+  type CompletionRequest,
+  type EmbeddingResult,
+  type GatewayCompletion,
+  type GatewayOptions,
+  type LlmGateway,
+  type ModelPricing,
+  type Provider,
+  type ProviderKind,
+  type RouteCandidate,
+  type StreamChunk,
+  type TokenUsage,
+} from './types.js';
+import { computeCompletionCost, computeEmbeddingCost, DEFAULT_PRICES, priceKey } from './pricing.js';
+
+const DEFAULT_TIMEOUT_MS = 120_000;
+const BASE_BACKOFF_MS = 400;
+
+/** 指数退避 + 全抖动，避免重试风暴 */
+function backoffDelay(attempt: number): number {
+  const exp = BASE_BACKOFF_MS * 2 ** (attempt - 1);
+  return Math.floor(Math.random() * exp);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryable(error: unknown): boolean {
+  return error instanceof ProviderError && error.retryable;
+}
+
+function describeError(error: unknown): { kind: ProviderError['kind']; message: string } {
+  if (error instanceof ProviderError) return { kind: error.kind, message: error.message };
+  return { kind: 'unknown', message: error instanceof Error ? error.message : String(error) };
+}
+
+/** 按权重挑一个候选；权重为 0 的跳过 */
+function pickWeighted(candidates: RouteCandidate[]): RouteCandidate | undefined {
+  const pool = candidates.filter((c) => (c.weight ?? 1) > 0);
+  if (pool.length === 0) return undefined;
+  const total = pool.reduce((sum, c) => sum + (c.weight ?? 1), 0);
+  let roll = Math.random() * total;
+  for (const candidate of pool) {
+    roll -= candidate.weight ?? 1;
+    if (roll <= 0) return candidate;
+  }
+  return pool[pool.length - 1];
+}
+
+export class DefaultLlmGateway implements LlmGateway {
+  private readonly options: GatewayOptions;
+  private readonly routes: Map<string, RouteCandidate[]>;
+
+  constructor(options: GatewayOptions) {
+    this.options = options;
+    this.routes = new Map(
+      Object.entries(options.routes).map(([alias, route]) => [alias, route.candidates]),
+    );
+  }
+
+  listAliases(): string[] {
+    return [...this.routes.keys()].sort();
+  }
+
+  /** 运行时替换路由（从 DB 加载租户自定义路由时用） */
+  setRoutes(routes: Record<string, { alias: string; candidates: RouteCandidate[] }>): void {
+    this.routes.clear();
+    for (const [alias, route] of Object.entries(routes)) {
+      this.routes.set(alias, route.candidates);
+    }
+  }
+
+  private candidatesFor(alias: string): RouteCandidate[] {
+    const candidates = this.routes.get(alias);
+    if (!candidates || candidates.length === 0) {
+      throw new ProviderError({
+        message: `未配置模型路由别名 "${alias}"。可用别名：${this.listAliases().join(', ') || '(空)'}`,
+        kind: 'invalid_request',
+        provider: 'openai',
+        retryable: false,
+      });
+    }
+    return candidates;
+  }
+
+  private async pricingFor(provider: ProviderKind, model: string): Promise<ModelPricing | null> {
+    const fromDb = await this.options.priceFor?.(provider, model);
+    if (fromDb) return fromDb;
+    return DEFAULT_PRICES[priceKey(provider, model)] ?? null;
+  }
+
+  private emit(event: CallTelemetry): void {
+    try {
+      this.options.onCall?.(event);
+    } catch {
+      // 遥测失败绝不影响主流程
+    }
+  }
+
+  /**
+   * 主流程：遍历候选，每个候选内做重试。
+   * 返回第一个成功的结果，并带上真实用量与成本。
+   */
+  async complete(
+    alias: string,
+    request: Omit<CompletionRequest, 'model'>,
+    signal?: AbortSignal,
+  ): Promise<GatewayCompletion> {
+    const startedAt = Date.now();
+    const candidates = this.candidatesFor(alias);
+    const overallTimeout = this.options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const deadline = startedAt + overallTimeout;
+
+    let lastError: unknown;
+    let attemptCounter = 0;
+
+    for (const candidate of candidates) {
+      if (Date.now() >= deadline) break;
+
+      const provider = await this.options.resolveProvider(candidate.provider);
+      const maxRetries = candidate.maxRetries ?? 1;
+      const perCallTimeout = candidate.timeoutMs ?? Math.max(deadline - Date.now(), 1_000);
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        attemptCounter += 1;
+        const callStartedAt = Date.now();
+
+        try {
+          const payload: CompletionRequest = {
+            ...request,
+            model: candidate.model,
+            ...(candidate.overrides ?? {}),
+          };
+
+          const timeoutSignal = AbortSignal.timeout(perCallTimeout);
+          const composed = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+          const result = await provider.complete(payload, composed);
+          const pricing = await this.pricingFor(candidate.provider, result.model);
+          const costUsd = computeCompletionCost(result.usage, pricing);
+          const latencyMs = Date.now() - callStartedAt;
+
+          this.emit({
+            alias,
+            provider: candidate.provider,
+            model: result.model,
+            attempt: attemptCounter,
+            latencyMs,
+            usage: result.usage,
+            costUsd,
+            streamed: false,
+          });
+
+          return {
+            ...result,
+            alias,
+            provider: candidate.provider,
+            costUsd,
+            attempts: attemptCounter,
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (error) {
+          lastError = error;
+          const latencyMs = Date.now() - callStartedAt;
+          const described = describeError(error);
+          this.emit({
+            alias,
+            provider: candidate.provider,
+            model: candidate.model,
+            attempt: attemptCounter,
+            latencyMs,
+            error: described,
+            streamed: false,
+          });
+
+          // 不可重试 → 跳出内层循环，换下一个候选（降级）
+          if (!isRetryable(error)) break;
+
+          // 可重试且还有剩余次数 → 退避后重试
+          if (attempt < maxRetries) {
+            const retryAfter =
+              error instanceof ProviderError && error.retryAfterMs ? error.retryAfterMs : undefined;
+            const delay = retryAfter ?? backoffDelay(attempt + 1);
+            if (Date.now() + delay >= deadline) break;
+            await sleep(delay);
+          }
+        }
+      }
+
+      if (this.options.fallbackEnabled === false) break;
+    }
+
+    // 全部失败：包装成统一错误，带上「试过哪些候选」便于排障
+    const tried = candidates.map((c) => `${c.provider}:${c.model}`).join(' → ');
+    if (lastError instanceof ProviderError) {
+      throw new ProviderError({
+        message: `所有候选模型均失败（${tried}）：${lastError.message}`,
+        kind: lastError.kind,
+        provider: lastError.provider,
+        retryable: lastError.retryable,
+        ...(lastError.statusCode !== undefined ? { statusCode: lastError.statusCode } : {}),
+        cause: lastError,
+      });
+    }
+    throw new ProviderError({
+      message: `所有候选模型均失败（${tried}）`,
+      kind: 'unknown',
+      provider: 'openai',
+      retryable: false,
+      cause: lastError,
+    });
+  }
+
+  /**
+   * 流式：只在**建立连接**阶段重试/降级。
+   * 一旦开始吐 token 就不能再切候选（否则用户会看到重复内容），
+   * 中途失败直接把错误抛给上层，由前端决定是否重试整轮。
+   */
+  async *stream(
+    alias: string,
+    request: Omit<CompletionRequest, 'model'>,
+    signal?: AbortSignal,
+  ): AsyncIterable<StreamChunk & { alias: string; provider: ProviderKind; model: string }> {
+    const candidates = this.candidatesFor(alias);
+    let lastError: unknown;
+
+    for (const candidate of candidates) {
+      const provider: Provider = await this.options.resolveProvider(candidate.provider);
+      const payload: CompletionRequest = {
+        ...request,
+        model: candidate.model,
+        ...(candidate.overrides ?? {}),
+      };
+      const startedAt = Date.now();
+      const usageAccumulator: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+      let emitted = false;
+
+      try {
+        const iterator = provider.stream(payload, signal);
+        for await (const chunk of iterator) {
+          if (chunk.type === 'usage') {
+            // 有的供应商先给 0 后给真实值，取最大，避免被覆盖成 0
+            usageAccumulator.inputTokens = Math.max(usageAccumulator.inputTokens, chunk.usage.inputTokens);
+            usageAccumulator.outputTokens = Math.max(usageAccumulator.outputTokens, chunk.usage.outputTokens);
+            if (chunk.usage.cachedInputTokens !== undefined) {
+              usageAccumulator.cachedInputTokens = chunk.usage.cachedInputTokens;
+            }
+          }
+          if (chunk.type === 'text' || chunk.type === 'tool_call') emitted = true;
+          yield { ...chunk, alias, provider: candidate.provider, model: candidate.model };
+        }
+
+        const pricing = await this.pricingFor(candidate.provider, candidate.model);
+        this.emit({
+          alias,
+          provider: candidate.provider,
+          model: candidate.model,
+          attempt: 1,
+          latencyMs: Date.now() - startedAt,
+          usage: usageAccumulator,
+          costUsd: computeCompletionCost(usageAccumulator, pricing),
+          streamed: true,
+        });
+        return;
+      } catch (error) {
+        lastError = error;
+        this.emit({
+          alias,
+          provider: candidate.provider,
+          model: candidate.model,
+          attempt: 1,
+          latencyMs: Date.now() - startedAt,
+          error: describeError(error),
+          streamed: true,
+        });
+
+        // 已经开始输出就不能换候选了
+        if (emitted) throw error;
+        if (this.options.fallbackEnabled === false) throw error;
+        if (signal?.aborted) throw error;
+        // 未输出任何内容 → 可以安全降级到下一个候选
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new ProviderError({
+          message: `所有候选模型均失败（流式）`,
+          kind: 'unknown',
+          provider: 'openai',
+          retryable: false,
+        });
+  }
+
+  async embed(
+    alias: string,
+    input: string[],
+    signal?: AbortSignal,
+  ): Promise<EmbeddingResult & { costUsd: number }> {
+    const candidates = this.candidatesFor(alias);
+    let lastError: unknown;
+
+    for (const candidate of candidates) {
+      const provider = await this.options.resolveProvider(candidate.provider);
+      try {
+        const result = await provider.embed({ model: candidate.model, input }, signal);
+        const pricing = await this.pricingFor(candidate.provider, result.model);
+        const costUsd = computeEmbeddingCost(result.usage.inputTokens, pricing);
+        this.emit({
+          alias,
+          provider: candidate.provider,
+          model: result.model,
+          attempt: 1,
+          latencyMs: 0,
+          usage: { inputTokens: result.usage.inputTokens, outputTokens: 0 },
+          costUsd,
+          streamed: false,
+        });
+        return { ...result, costUsd };
+      } catch (error) {
+        lastError = error;
+        if (!isRetryable(error)) continue; // 换下一个候选（比如 anthropic 不支持嵌入）
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new ProviderError({
+          message: '所有候选嵌入模型均失败',
+          kind: 'unknown',
+          provider: 'openai',
+          retryable: false,
+        });
+  }
+}
+
+export { pickWeighted };

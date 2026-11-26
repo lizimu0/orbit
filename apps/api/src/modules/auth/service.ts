@@ -1,0 +1,451 @@
+import { Prisma, prisma, withBypass, type TenantTx } from '@orbit/db';
+import { hashToken } from '@orbit/crypto';
+import { ConflictError, UnauthorizedError, isPrismaNotFound } from '../../lib/errors.js';
+import { listUserTenants, pickDefaultTenant, type UserTenantSummary } from '../../lib/identity.js';
+import { hashPassword, needsRehash, verifyPassword } from '../../lib/password.js';
+import {
+  signAccessToken,
+  signRefreshToken,
+  verifyAccessToken,
+  verifyRefreshToken,
+  type AccessTokenClaims,
+} from '../../lib/jwt.js';
+import { loadTenantMembership } from '../../middleware/tenant.js';
+import type { MembershipRoleName } from '../../lib/roles.js';
+import { slugify, withRandomSuffix } from '../../lib/slug.js';
+import { env } from '../../lib/env.js';
+import type { LoginInput, RegisterInput, SessionResponse } from './schemas.js';
+
+/**
+ * 认证服务。
+ *
+ * 三个要点：
+ * 1. **注册/登录发生在「还没有租户上下文」的时刻**，所以创建租户必须走 withBypass
+ *    （tenants 表有 RLS `id = app.current_tenant_id()`，没有上下文时插入会被拒）。
+ *    这是全仓库仅有的两处合法 bypass 之一，见 docs/06-security-and-compliance.md。
+ * 2. refresh token **一次性**：每次刷新都作废旧行、签发新行，同一 familyId 串联。
+ *    检测到旧 token 被复用 → 整族撤销（典型的令牌窃取特征）。
+ * 3. 密码校验失败与用户不存在返回**同一个**错误，避免账号枚举。
+ */
+
+export interface AuthMeta {
+  ip?: string;
+  userAgent?: string;
+}
+
+interface IssuedTokens {
+  accessToken: string;
+  refreshToken: string;
+  accessExpiresIn: number;
+  refreshExpiresIn: number;
+}
+
+
+const MAX_SESSION_FAMILY = 50; // 防御：一族的活跃会话数上限，防止无限轮换堆积
+
+/** 对外暴露的 refresh 有效期供 cookie 使用 */
+export const REFRESH_TTL_SECONDS = env.JWT_REFRESH_TTL_SECONDS;
+
+/**
+ * 建立一个新会话并签发令牌对。
+ * tenantId 决定 access token 里的 `tid`；role 从 DB 读，不信任客户端。
+ */
+async function createSessionAndTokens(
+  userId: string,
+  tenant: { id: string; role: MembershipRoleName } | null,
+  meta: AuthMeta,
+  familyId?: string,
+): Promise<IssuedTokens> {
+  // 先生成 refresh 明文，再回填会话行，避免「先写库后签名」的循环依赖
+  const family = familyId ?? crypto.randomUUID();
+  const provisional = await signRefreshToken(
+    { userId, familyId: family, ...(tenant ? { tenantId: tenant.id } : {}) },
+  );
+
+  const session = await prisma.session.create({
+    data: {
+      userId,
+      ...(tenant ? { tenantId: tenant.id } : {}),
+      tokenHash: hashToken(provisional.token),
+      familyId: family,
+      ...(meta.userAgent ? { userAgent: meta.userAgent.slice(0, 512) } : {}),
+      ...(meta.ip ? { ip: meta.ip.slice(0, 64) } : {}),
+      expiresAt: provisional.expiresAt,
+    },
+    select: { id: true },
+  });
+
+  const access = await signAccessToken({
+    userId,
+    ...(tenant ? { tenantId: tenant.id, role: tenant.role } : {}),
+    sessionId: session.id,
+  });
+
+  return {
+    accessToken: access.token,
+    refreshToken: provisional.token,
+    accessExpiresIn: access.expiresIn,
+    refreshExpiresIn: provisional.expiresIn,
+  };
+}
+
+/**
+ * 撤销整个令牌家族。
+ *
+ * 触发场景：refresh 重放检测。这会踢掉该用户在所有设备上的登录——
+ * 宁可误伤，也不能让被窃取的令牌继续可用。
+ */
+async function revokeFamily(familyId: string): Promise<void> {
+  await prisma.session.updateMany({
+    where: { familyId, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+}
+
+/** 撤销用户所有会话（退出所有设备 / 强制下线） */
+async function revokeAllSessions(userId: string): Promise<void> {
+  await prisma.session.updateMany({
+    where: { userId, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+}
+
+/** 清理同族过期会话，避免表无限增长（尽力而为，失败不影响主流程） */
+async function pruneFamily(familyId: string): Promise<void> {
+  try {
+    await prisma.session.deleteMany({
+      where: {
+        familyId,
+        OR: [{ expiresAt: { lt: new Date() } }, { revokedAt: { not: null } }],
+      },
+    });
+  } catch {
+    // 清理失败只影响存储占用，不影响认证
+  }
+}
+
+async function ensureTenantSlug(tx: TenantTx, name: string): Promise<string> {
+  const base = slugify(name, 'workspace');
+  const exists = await tx.tenant.findUnique({ where: { slug: base }, select: { id: true } });
+  return exists ? withRandomSuffix(base) : base;
+}
+
+/** 把租户摘要转成会话响应里的 tenant 字段 */
+function toSessionTenant(
+  tenant: UserTenantSummary | null,
+): SessionResponse['tenant'] {
+  if (!tenant) return null;
+  return {
+    id: tenant.tenantId,
+    slug: tenant.slug,
+    name: tenant.name,
+    role: tenant.role,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 注册
+// ---------------------------------------------------------------------------
+
+export interface RegisterResult extends SessionResponse {
+  tokens: IssuedTokens;
+}
+
+export async function register(input: RegisterInput, meta: AuthMeta): Promise<RegisterResult> {
+  const existing = await prisma.user.findUnique({
+    where: { email: input.email },
+    select: { id: true },
+  });
+  if (existing) {
+    throw new ConflictError('该邮箱已注册，请直接登录', { field: 'email' });
+  }
+
+  const passwordHash = await hashPassword(input.password);
+  const now = new Date();
+  const periodEnd = new Date(now);
+  periodEnd.setMonth(periodEnd.getMonth() + 1);
+
+  // 一次事务完成「用户 + 租户 + 成员 + 订阅」，避免中途失败留下半截租户。
+  // 注意：这里必须 bypass —— 见文件头注释。
+  const created = await withBypass(
+    async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          email: input.email,
+          passwordHash,
+          ...(input.name ? { name: input.name } : {}),
+          emailVerifiedAt: null,
+          locale: 'zh-CN',
+        },
+        select: { id: true, email: true, name: true },
+      });
+
+      const slug = await ensureTenantSlug(tx, input.tenantName);
+      const tenant = await tx.tenant.create({
+        data: {
+          slug,
+          name: input.tenantName,
+          planTier: 'FREE',
+          settings: { locale: 'zh-CN', timezone: 'Asia/Shanghai' },
+        },
+        select: { id: true, slug: true, name: true },
+      });
+
+      await tx.membership.create({
+        data: { tenantId: tenant.id, userId: user.id, role: 'OWNER', status: 'ACTIVE' },
+      });
+
+      // FREE 档试用订阅：状态 TRIALING，14 天后转 ACTIVE（由 billing 任务处理）
+      await tx.subscription.create({
+        data: {
+          tenantId: tenant.id,
+          planTier: 'FREE',
+          status: 'TRIALING',
+          currentPeriodStart: now,
+          currentPeriodEnd: periodEnd,
+          seats: 1,
+          provider: env.BILLING_MODE,
+        },
+      });
+
+      return { user, tenant };
+    },
+    { timeoutMs: 20_000 },
+  );
+
+  const tokens = await createSessionAndTokens(
+    created.user.id,
+    { id: created.tenant.id, role: 'OWNER' },
+    meta,
+  );
+
+  return {
+    accessToken: tokens.accessToken,
+    expiresIn: tokens.accessExpiresIn,
+    user: created.user,
+    tenant: { id: created.tenant.id, slug: created.tenant.slug, name: created.tenant.name, role: 'OWNER' },
+    tokens,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 登录
+// ---------------------------------------------------------------------------
+
+export interface LoginResult extends SessionResponse {
+  tokens: IssuedTokens;
+}
+
+export async function login(input: LoginInput, meta: AuthMeta): Promise<LoginResult> {
+  const user = await prisma.user.findUnique({
+    where: { email: input.email },
+    select: { id: true, email: true, name: true, passwordHash: true },
+  });
+
+  // 统一错误文案：不区分「无此邮箱」与「密码错误」
+  const invalid = new UnauthorizedError('邮箱或密码不正确', { reason: 'invalid_credentials' });
+  if (!user || !user.passwordHash) throw invalid;
+
+  const ok = await verifyPassword(user.passwordHash, input.password);
+  if (!ok) throw invalid;
+
+  // 参数升级：老哈希在新标准下偏弱时，登录成功顺手重算
+  if (needsRehash(user.passwordHash)) {
+    const rehashed = await hashPassword(input.password);
+    await prisma.user
+      .update({ where: { id: user.id }, data: { passwordHash: rehashed, lastLoginAt: new Date() } })
+      .catch(() => undefined);
+  } else {
+    await prisma.user
+      .update({ where: { id: user.id }, data: { lastLoginAt: new Date() } })
+      .catch(() => undefined);
+  }
+
+  const tenants = await listUserTenants(user.id);
+  const active = pickDefaultTenant(tenants);
+
+  const tokens = await createSessionAndTokens(
+    user.id,
+    active ? { id: active.tenantId, role: active.role } : null,
+    meta,
+  );
+
+  return {
+    accessToken: tokens.accessToken,
+    expiresIn: tokens.accessExpiresIn,
+    user: { id: user.id, email: user.email, name: user.name },
+    tenant: toSessionTenant(active),
+    tokens,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 刷新（轮换 + 重放检测）
+// ---------------------------------------------------------------------------
+
+export interface RefreshResult {
+  tokens: IssuedTokens;
+  claims: AccessTokenClaims;
+}
+
+export async function refresh(token: string, meta: AuthMeta): Promise<RefreshResult> {
+  // 1) 先验签名：伪造/篡改的 token 在查库前就被拒，省一次 DB 往返
+  const claims = await verifyRefreshToken(token);
+
+  // 2) 查会话行
+  const session = await prisma.session.findUnique({
+    where: { tokenHash: hashToken(token) },
+    select: { id: true, userId: true, tenantId: true, familyId: true, expiresAt: true, revokedAt: true },
+  });
+
+  // 3) 找不到 → 可能是「已轮换的旧 token 被再次使用」（窃取重放）
+  if (!session) {
+    await revokeFamily(claims.familyId);
+    throw new UnauthorizedError('登录状态已失效，请重新登录', { reason: 'refresh_replay' });
+  }
+
+  // 4) 已撤销 → 确定是重放，整族失效
+  if (session.revokedAt) {
+    await revokeFamily(session.familyId);
+    throw new UnauthorizedError('登录状态已失效，请重新登录', { reason: 'refresh_revoked' });
+  }
+
+  // 5) 过期：不动家族（正常过期不该连累其他设备）
+  if (session.expiresAt.getTime() <= Date.now()) {
+    throw new UnauthorizedError('登录已过期，请重新登录', { reason: 'refresh_expired' });
+  }
+
+  // 6) 一致性检查：token 里的 sub 必须与会话行的 userId 一致
+  if (session.userId !== claims.userId) {
+    await revokeFamily(session.familyId);
+    throw new UnauthorizedError('令牌与会话不匹配', { reason: 'refresh_mismatch' });
+  }
+
+  // 7) 一族活跃会话过多：说明有客户端在疯狂刷新，撤销最老的
+  const activeInFamily = await prisma.session.count({
+    where: { familyId: session.familyId, revokedAt: null },
+  });
+  if (activeInFamily > MAX_SESSION_FAMILY) {
+    await revokeFamily(session.familyId);
+    throw new UnauthorizedError('会话数量异常，请重新登录', { reason: 'refresh_family_overflow' });
+  }
+
+  // 8) 轮换：先撤销旧行，再建新行
+  await prisma.session.update({
+    where: { id: session.id },
+    data: { revokedAt: new Date(), lastUsedAt: new Date() },
+  });
+
+  // 角色以数据库为准（用户可能已被降权/移出租户）
+  let tenant: { id: string; role: MembershipRoleName } | null = null;
+  if (session.tenantId) {
+    const membership = await loadTenantMembership(session.tenantId, session.userId);
+    if (membership) {
+      tenant = { id: membership.tenantId, role: membership.role };
+    }
+    // membership 已失效：不发租户上下文，前端会收到 tenant=null 并引导重新选择
+  }
+
+  const tokens = await createSessionAndTokens(session.userId, tenant, meta, session.familyId);
+  void pruneFamily(session.familyId);
+
+  const accessClaims = await verifyAccessToken(tokens.accessToken);
+  return { tokens, claims: accessClaims };
+}
+
+// ---------------------------------------------------------------------------
+// 登出
+// ---------------------------------------------------------------------------
+
+export async function logout(params: {
+  userId: string;
+  sessionId?: string;
+  refreshToken?: string;
+  allDevices: boolean;
+}): Promise<void> {
+  if (params.allDevices) {
+    await revokeAllSessions(params.userId);
+    return;
+  }
+
+  if (params.refreshToken) {
+    // 优先用 refresh token 精确定位（浏览器 cookie 路径里就有它）
+    try {
+      const claims = await verifyRefreshToken(params.refreshToken);
+      if (claims.userId === params.userId) {
+        await prisma.session.updateMany({
+          where: { tokenHash: hashToken(params.refreshToken), revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+        return;
+      }
+    } catch {
+      // token 已失效：继续按 sessionId 兜底
+    }
+  }
+
+  if (params.sessionId) {
+    await prisma.session.updateMany({
+      where: { id: params.sessionId, userId: params.userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// me
+// ---------------------------------------------------------------------------
+
+/** 与 packages/contracts 的 tenantSummarySchema 对齐；DB 里是枚举，收窄成联合类型给前端用 */
+export type PlanTierName = 'FREE' | 'PRO' | 'TEAM' | 'ENTERPRISE';
+
+export interface MeResult {
+  user: { id: string; email: string; name: string | null; avatarUrl: string | null; locale: string };
+  tenants: Array<{
+    id: string;
+    slug: string;
+    name: string;
+    planTier: PlanTierName;
+    role: MembershipRoleName;
+  }>;
+  activeTenantId: string | null;
+}
+
+export async function me(userId: string, activeTenantId?: string): Promise<MeResult> {
+  const [user, tenants] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, name: true, avatarUrl: true, locale: true },
+    }),
+    listUserTenants(userId),
+  ]);
+
+  if (!user) {
+    // token 有效但用户已被删除：视为会话失效
+    throw new UnauthorizedError('账号不存在', { reason: 'user_gone' });
+  }
+
+  const active =
+    activeTenantId && tenants.some((t) => t.tenantId === activeTenantId)
+      ? activeTenantId
+      : (pickDefaultTenant(tenants)?.tenantId ?? null);
+
+  return {
+    user,
+    tenants: tenants.map((t) => ({
+      id: t.tenantId,
+      slug: t.slug,
+      name: t.name,
+      planTier: t.planTier as PlanTierName,
+      role: t.role,
+    })),
+    activeTenantId: active,
+  };
+}
+
+/** 类型守卫：Prisma 唯一约束冲突（供路由层把 slug 冲突转成 409） */
+export function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+}
+
+export { isPrismaNotFound };

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "exactOptionalPropertyTypes": false,
+    "useUnknownInCatchVariables": true,
+    "forceConsistentCasingInFileNames": true,
+
+    "skipLibCheck": true,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "incremental": true,
+    "composite": false,
+
+    // 内部包直接引用 TS 源码：开发期 tsx 直跑、生产期 tsup 打包，
+    // 避免 monorepo 里「先 build 才能 typecheck」的鸡生蛋问题。
+    "paths": {
+      "@orbit/config": ["./packages/config/src/index.ts"],
+      "@orbit/contracts": ["./packages/contracts/src/index.ts"],
+      "@orbit/crypto": ["./packages/crypto/src/index.ts"],
+      "@orbit/db": ["./packages/db/src/index.ts"],
+      "@orbit/llm": ["./packages/llm/src/index.ts"],
+      "@orbit/rag": ["./packages/rag/src/index.ts"],
+      "@orbit/ui": ["./packages/ui/src/index.ts"]
+    }
+  },
+  "exclude": ["node_modules", "dist", ".next", ".turbo"]
+}

@@ -1,0 +1,113 @@
+/**
+ * 环境变量校验。
+ *
+ * 原则：**启动即失败**。宁可进程起不来，也不要带着半截配置跑到线上，
+ * 在半夜因为一个 undefined 的 API key 抛 500。
+ *
+ * 用法（在进程入口调用一次）：
+ *   import { env } from '@orbit/config';
+ *   server.listen({ port: env.API_PORT });
+ */
+import { z } from 'zod';
+
+const nodeEnvSchema = z.enum(['development', 'test', 'production']);
+
+const booleanish = z
+  .union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
+  .transform((v) => v === true || v === 'true' || v === '1');
+
+export const envSchema = z.object({
+  NODE_ENV: nodeEnvSchema.default('development'),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+
+  APP_URL: z.string().url().default('http://localhost:3000'),
+  API_URL: z.string().url().default('http://localhost:4000'),
+  API_PORT: z.coerce.number().int().positive().default(4000),
+
+  DATABASE_URL: z.string().min(1, 'DATABASE_URL 必填'),
+  REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
+
+  S3_ENDPOINT: z.string().url().default('http://localhost:9000'),
+  S3_REGION: z.string().default('us-east-1'),
+  S3_BUCKET: z.string().default('orbit-dev'),
+  S3_ACCESS_KEY_ID: z.string().default('orbit'),
+  S3_SECRET_ACCESS_KEY: z.string().default('orbit_dev_password'),
+  S3_FORCE_PATH_STYLE: booleanish.default(true),
+
+  JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET 至少 32 字符'),
+  JWT_REFRESH_SECRET: z.string().min(32, 'JWT_REFRESH_SECRET 至少 32 字符'),
+  JWT_ACCESS_TTL_SECONDS: z.coerce.number().int().positive().default(900),
+  JWT_REFRESH_TTL_SECONDS: z.coerce.number().int().positive().default(2_592_000),
+  COOKIE_DOMAIN: z.string().default('localhost'),
+  /** 32 字节 base64，用于租户 BYO 凭据的信封加密 */
+  MASTER_ENCRYPTION_KEY: z
+    .string()
+    .optional()
+    .refine((v) => v === undefined || v === '' || Buffer.from(v, 'base64').length === 32, {
+      message: 'MASTER_ENCRYPTION_KEY 必须是 32 字节的 base64 字符串',
+    }),
+
+  OPENAI_API_KEY: z.string().optional(),
+  OPENAI_BASE_URL: z.string().url().optional(),
+  ANTHROPIC_API_KEY: z.string().optional(),
+  GOOGLE_AI_API_KEY: z.string().optional(),
+  DEEPSEEK_API_KEY: z.string().optional(),
+  DASHSCOPE_API_KEY: z.string().optional(),
+  MOONSHOT_API_KEY: z.string().optional(),
+  LOCAL_OPENAI_COMPAT_BASE_URL: z.string().url().optional(),
+
+  SMTP_HOST: z.string().default('localhost'),
+  SMTP_PORT: z.coerce.number().int().positive().default(1025),
+  SMTP_USER: z.string().optional(),
+  SMTP_PASSWORD: z.string().optional(),
+  SMTP_FROM: z.string().default('Orbit <no-reply@orbit.local>'),
+
+  STRIPE_SECRET_KEY: z.string().optional(),
+  STRIPE_WEBHOOK_SECRET: z.string().optional(),
+  BILLING_MODE: z.enum(['mock', 'stripe']).default('mock'),
+
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
+  OTEL_SERVICE_NAME: z.string().default('orbit'),
+  SENTRY_DSN: z.string().optional(),
+
+  RATE_LIMIT_GLOBAL_PER_MIN: z.coerce.number().int().positive().default(600),
+  RATE_LIMIT_AUTH_PER_MIN: z.coerce.number().int().positive().default(20),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+function formatIssues(error: z.ZodError): string {
+  return error.issues
+    .map((issue) => `  - ${issue.path.join('.') || '(root)'}: ${issue.message}`)
+    .join('\n');
+}
+
+/**
+ * 解析并冻结环境变量。任何调用方拿到的都是同一份已校验对象。
+ */
+export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
+  const parsed = envSchema.safeParse(source);
+  if (!parsed.success) {
+    const message = `环境变量校验失败：\n${formatIssues(parsed.error)}`;
+    // 配置错误必须让进程立刻退出，不能静默降级
+    throw new Error(message);
+  }
+  return Object.freeze(parsed.data);
+}
+
+let cached: Env | undefined;
+
+/** 懒加载单例，方便测试里替换 process.env */
+export function getEnv(): Env {
+  cached ??= loadEnv();
+  return cached;
+}
+
+/** 测试专用：清掉缓存，让下次 getEnv() 重新读取 process.env */
+export function resetEnvCache(): void {
+  cached = undefined;
+}
+
+export const isProduction = (): boolean => getEnv().NODE_ENV === 'production';
+export const isDevelopment = (): boolean => getEnv().NODE_ENV === 'development';
+export const isTest = (): boolean => getEnv().NODE_ENV === 'test';

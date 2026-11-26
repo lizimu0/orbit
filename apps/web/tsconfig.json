@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "allowJs": true,
+    "plugins": [{ "name": "next" }],
+    // 注意：extend 后 paths 会整体覆盖父级，必须把 @orbit/* 全量复制过来（相对本文件解析）
+    "paths": {
+      "@/*": ["./src/*"],
+      "@orbit/config": ["../../packages/config/src/index.ts"],
+      "@orbit/contracts": ["../../packages/contracts/src/index.ts"],
+      "@orbit/crypto": ["../../packages/crypto/src/index.ts"],
+      "@orbit/db": ["../../packages/db/src/index.ts"],
+      "@orbit/llm": ["../../packages/llm/src/index.ts"],
+      "@orbit/rag": ["../../packages/rag/src/index.ts"],
+      "@orbit/ui": ["../../packages/ui/src/index.ts"]
+    }
+  },
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "exclude": ["node_modules", ".next", ".turbo"]
+}
