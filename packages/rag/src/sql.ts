@@ -70,12 +70,21 @@ LIMIT $4
 `;
 
 /**
- * 关键词路兜底（pg_trgm）。
+ * 关键词路兜底（pg_trgm / ILIKE 子串匹配）。
  *
- * 中文用 `simple` 分词后，`退款政策` 会被切成单字，tsquery 几乎匹配不到连续短语。
- * 这里用 trigram 相似度补一刀：对短查询与专有名词（型号、错误码）效果明显。
+ * 为什么这条路径对中文是**刚需**而不是可选优化：
+ *   `to_tsvector('simple','退款政策：七天无理由退货')` 会产出词条 `退款政策`、`七天无理由退货`
+ *   —— 按标点切，整段中文是一个词条。所以查询「退款」的 tsquery `'退款'` 匹配不到 `退款政策`。
+ *   实测该匹配返回 false。而 `content ILIKE '%退款%'` 能命中。
+ *   结论：中文场景下真正起作用的是这条 ILIKE 路（见 docs/04 §2.3.1）。
  *
- * 参数：$1 = tenantId, $2 = knowledgeBaseIds[], $3 = queryText（前后加 %）, $4 = limit
+ * 为什么用 ILIKE 而不是 similarity()：
+ *   ILIKE 命中子串（「退款」→「退款政策」），语义正确；
+ *   similarity() 衡量整体相似度，短查询 vs 长段落分数很低，
+ *   反而容易把「长度相近但无关」的内容排到前面。
+ *   pg_trgm 的 GIN 索引同样能加速 ILIKE，性能可接受。
+ *
+ * 参数：$1 = tenantId, $2 = knowledgeBaseIds[], $3 = 子串模式（已带 %）, $4 = limit
  */
 export const TRIGRAM_SEARCH_SQL = `
 SELECT
@@ -84,15 +93,16 @@ SELECT
   d.name          AS document_name,
   c.content       AS content,
   c.metadata      AS metadata,
-  similarity(c.content, $3) AS keyword_score
+  -- 用命中位置给一个粗分：越靠前越可能相关（0.5~1.0）
+  GREATEST(0.5, 1.0 - (position(lower($3) in lower(c.content)) - 1) * 0.01) AS keyword_score
 FROM document_chunks c
 JOIN documents d ON d.id = c.document_id
 WHERE c.tenant_id = $1
   AND c.knowledge_base_id = ANY($2::text[])
-  AND c.content ILIKE $4
-ORDER BY keyword_score DESC
+  AND c.content ILIKE $3
+ORDER BY keyword_score DESC, length(c.content) ASC
 LIMIT $4
-`.replace(/\$4/g, '$5');
+`;
 
 /** 设置 HNSW 召回参数（必须在事务内执行） */
 export const SET_EF_SEARCH_SQL = (efSearch: number): string =>

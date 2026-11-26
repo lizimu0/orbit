@@ -12,7 +12,17 @@ export {
   chunkDocument,
   normalizeText,
 } from './chunker.js';
-
+export {
+  createInMemoryExecutor,
+  createRetriever,
+  DbRetriever,
+  type DbRetrieverOptions,
+  type EmbedQuery,
+  type PrismaLikeTx,
+  prismaExecutor,
+  type SearchExecutor,
+  type SearchRow,
+} from './db-retriever.js';
 export {
   buildContextBlock,
   dedupeChunks,
@@ -24,3 +34,11 @@ export {
   reciprocalRankFusion,
   selectWithinBudget,
 } from './retriever.js';
+export {
+  KEYWORD_SEARCH_SQL,
+  SET_EF_SEARCH_SQL,
+  shouldTrigramSearch,
+  shouldVectorSearch,
+  TRIGRAM_SEARCH_SQL,
+  VECTOR_SEARCH_SQL,
+} from './sql.js';

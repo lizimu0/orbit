@@ -200,6 +200,55 @@ interface CallTelemetry {
 为什么不用加权分数和：两路分数量纲完全不同（cosine ∈ [0,1]，ts_rank 是无界正数），
 归一化会引入对分布形状的假设，RRF 只看排名，鲁棒得多。
 
+### 2.3.1 ⚠️ 实测：中文 tsvector 基本不可用
+
+这是本项目在真实 PostgreSQL 上实测出来的结论，**推翻了「tsvector 能处理中文」的直觉**。
+
+```
+to_tsvector('simple', '退款政策：七天无理由退货')
+  → '退款政策':1  '七天无理由退货':2      ← 按标点切，整段中文是一个词条
+
+websearch_to_tsquery('simple', '退款')
+  → '退款'
+
+匹配结果：false                            ← 子串「退款」匹配不到词条「退款政策」
+```
+
+对照英文（`english` 配置有词干化与分词）：
+
+```
+to_tsvector('english','refund policy seven days') → 'refund':1 'polici':2 'seven':3 'day':4
+websearch_to_tsquery('english','refund')          → 'refund'
+匹配结果：true
+```
+
+**结论**：
+
+| 语言 | tsvector 效果                       | 实际可用的路径                |
+| ---- | ----------------------------------- | ----------------------------- |
+| 英文 | ✅ 正常（有词干化与分词）           | tsvector                      |
+| 中文 | ❌ 几乎只能匹配「完整词条完全一致」 | **trigram（ILIKE 子串匹配）** |
+
+所以混合检索的三条路里，**中文场景下真正起作用的是 trigram，不是 tsvector**：
+
+```
+查询「退款」
+  ├─ 向量路      ✅ 召回语义相关段落
+  ├─ tsvector 路  ❌ 0 条（中文整段成词条）
+  └─ trigram 路   ✅ 命中「退款政策」「退款流程」等含该子串的段落
+```
+
+**工程含义**：
+
+1. `pg_trgm` 扩展**不是可选优化，是中文检索的刚需**。缺失时必须**显式告警**，
+   否则中文检索会静默退化为纯向量检索，质量下降而不自知（`db-retriever.ts` 里已加 warn）。
+2. 生产要显著提升中文质量，需装 `zhparser`（真正的中文分词）或接 Elasticsearch，
+   届时 tsvector 路才名副其实。已在 `03-roadmap.md` M3 记录。
+3. `TRIGRAM_SEARCH_SQL` 用 `ILIKE '%q%'` 而非 `similarity()`：
+   前者能命中子串（「退款」→「退款政策」），后者衡量的是整体相似度，
+   对短查询 vs 长段落会给出很低的分甚至优先返回长度相近的无关内容。
+   `pg_trgm` 的 GIN 索引同样能加速 `ILIKE`，代价可控。
+
 ### 2.4 向量索引与租户过滤的矛盾
 
 **问题**：HNSW 索引不支持「先按 tenant_id 过滤再检索」的高效执行。
