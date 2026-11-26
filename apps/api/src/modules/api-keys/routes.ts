@@ -38,6 +38,7 @@ const createInputSchema = z.object({
         'documents:write',
         'knowledge-bases:read',
         'runs:read',
+        'runs:write',
       ]),
     )
     .max(10)

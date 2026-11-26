@@ -1,47 +1,412 @@
-import { withTenant } from '@orbit/db';
+import { QUEUE_NAMES } from '@orbit/config';
+import { broadcastEvent, type TenantTx, withTenant } from '@orbit/db';
+import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
+import {
+  buildContextBlock,
+  createRetriever,
+  type DbRetriever,
+  prismaExecutor,
+  RAG_SYSTEM_PROMPT,
+} from '@orbit/rag';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
+import { getQueue } from '../queues.js';
+import { evaluateExpression } from './expression.js';
+import {
+  type EngineStep,
+  evalCondition,
+  executeGraph,
+  type GraphDefinition,
+  type GraphNode,
+  type NodeExecution,
+  type NodeExecutor,
+  type RunVariables,
+} from './graph-engine.js';
 
 /**
- * Agent 运行执行器。
+ * Agent 运行执行器 —— 图的遍历与边界保护由 graph-engine 负责，
+ * 这里是**适配层**：把节点接到模型网关 / 检索器 / 数据库。
  *
- * 图执行引擎的完整实现属于 M3，这里先把「状态机骨架 + 节点分发」立起来：
- *   QUEUED → RUNNING → (SUCCEEDED | FAILED | AWAITING_APPROVAL)
+ * 职责边界：
+ *   - graph-engine.ts：纯逻辑（遍历、循环保护、变量作用域）→ 可单测
+ *   - 本文件：副作用（调模型、查知识库、写 run_steps、计费）
  *
- * 为什么先立骨架：run 的生命周期与 run_steps 的记录格式是**对外可观测契约**，
- * 先把它们固定下来，M3 填节点实现时就不用改数据库与前端。
+ * 为什么这样拆：执行语义的 bug（死循环、分支选错）靠集成测试很难复现，
+ * 而副作用层的 bug（写错表、漏计费）只看代码就能发现。
+ * 把前者变成纯函数后，用内存测试就能覆盖全部边界。
  */
 
 export interface AgentRunJob {
   runId: string;
   tenantId: string;
+  /** 审批通过后重新入队时带上：从哪个节点继续 */
+  resumeFromNodeId?: string;
 }
 
-/** 支持的节点类型（与 StepKind 对齐） */
-type NodeType = 'llm' | 'tool' | 'retrieve' | 'condition' | 'loop' | 'approval' | 'transform';
-
-interface GraphNode {
-  id: string;
-  type: NodeType;
-  config?: Record<string, unknown>;
-}
-
-interface GraphEdge {
-  from: string;
-  to: string;
-  /** 条件边的判定结果：'true' | 'false'，省略表示无条件 */
-  when?: string;
-  /** 该边最多走几次（防止死循环） */
-  maxIterations?: number;
-}
-
-interface GraphDefinition {
-  entry: string;
-  nodes: GraphNode[];
-  edges: GraphEdge[];
-}
-
+/** 单次运行允许的最大步数（防配置写错导致跑飞） */
 const DEFAULT_MAX_STEPS = 20;
+/** 单节点 LLM 调用的输出上限 */
+const DEFAULT_MAX_TOKENS = 2048;
+/** RAG 检索的上下文预算 */
+const CONTEXT_BUDGET_TOKENS = 4000;
+
+// ---------------------------------------------------------------------------
+// 依赖单例（与 document-ingest 同一模式：惰性构造，避免启动期就要求密钥齐全）
+// ---------------------------------------------------------------------------
+
+let gateway: LlmGateway | null = null;
+let retriever: DbRetriever | null = null;
+
+function getGateway(): LlmGateway {
+  gateway ??= createGateway();
+  return gateway;
+}
+
+function getRetriever(): DbRetriever {
+  if (retriever) return retriever;
+  const gw = getGateway();
+  retriever = createRetriever({
+    embedQuery: async (text) => {
+      const result = await gw.embed('embed', [text]);
+      const vector = result.embeddings[0];
+      if (!vector) throw new Error('嵌入服务未返回向量');
+      return vector;
+    },
+  });
+  return retriever;
+}
+
+/** 测试注入用 */
+export function __setAgentDepsForTests(
+  deps: { gateway?: LlmGateway; retriever?: DbRetriever } | null,
+): void {
+  gateway = deps?.gateway ?? null;
+  retriever = deps?.retriever ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// 节点执行器
+// ---------------------------------------------------------------------------
+
+interface ExecutorContext {
+  tenantId: string;
+  runId: string;
+  projectId: string;
+  systemPrompt: string | null;
+}
+
+/**
+ * 构造节点执行器。
+ *
+ * 每个节点返回 NodeExecution，其中 usage 字段用于计费——
+ * 计费在**节点粒度**记录，这样「哪个步骤花了多少钱」是精确的，
+ * 而不是只知道整个 run 的总成本。
+ */
+function createNodeExecutor(context: ExecutorContext): NodeExecutor {
+  return async (node: GraphNode, variables: RunVariables): Promise<NodeExecution> => {
+    switch (node.type) {
+      case 'retrieve':
+        return executeRetrieve(node, variables, context);
+      case 'llm':
+        return executeLlm(node, variables, context);
+      case 'transform':
+        return executeTransform(node, variables);
+      case 'condition': {
+        const expression = typeof node.config?.expr === 'string' ? node.config.expr : undefined;
+        if (!expression) {
+          return { ok: false, error: `${node.id} 缺少 config.expr` };
+        }
+        const result = evalCondition(expression, variables);
+        if (!result.ok) {
+          // 表达式写错 → 节点失败（而不是静默走 false 分支）
+          return { ok: false, error: `条件表达式错误：${result.error}` };
+        }
+        return {
+          ok: true,
+          output: { expr: expression, branch: result.branch },
+          branch: result.branch,
+        };
+      }
+      case 'approval':
+        return { ok: true, output: { awaiting: true }, awaitingApproval: true };
+      case 'tool':
+        return {
+          ok: false,
+          error:
+            `${node.id}：HTTP 工具调用尚未实现（M3 后续）。` +
+            '当前可用节点：llm / retrieve / transform / condition / approval。',
+        };
+      case 'loop':
+        return {
+          ok: false,
+          error: `${node.id}：loop 节点尚未实现。循环请用 condition + 边上的 maxIterations 表达。`,
+        };
+      default:
+        return { ok: false, error: `未知节点类型：${String((node as GraphNode).type)}` };
+    }
+  };
+}
+
+/** retrieve 节点：从知识库召回上下文 */
+async function executeRetrieve(
+  node: GraphNode,
+  variables: RunVariables,
+  context: ExecutorContext,
+): Promise<NodeExecution> {
+  const knowledgeBaseId =
+    typeof node.config?.knowledgeBaseId === 'string' ? node.config.knowledgeBaseId : undefined;
+  if (!knowledgeBaseId) {
+    return { ok: false, error: `${node.id} 缺少 config.knowledgeBaseId` };
+  }
+
+  // 查询文本：优先取上一节点的文本输出，否则用原始 input.query
+  const query = extractQuery(variables);
+  if (!query) {
+    return { ok: false, error: `${node.id} 无法确定查询文本：input.query 与上游节点输出都为空` };
+  }
+
+  const topK = typeof node.config?.topK === 'number' ? node.config.topK : 6;
+  const r = getRetriever();
+
+  try {
+    const chunks = await withTenant(context.tenantId, async (tx) =>
+      r.retrieve({
+        tenantId: context.tenantId,
+        knowledgeBaseIds: [knowledgeBaseId],
+        query,
+        topK,
+        executor: prismaExecutor(tx as unknown as Parameters<typeof prismaExecutor>[0]),
+      }),
+    );
+
+    // 预算裁剪：塞太多反而降低质量（lost in the middle）
+    let used = 0;
+    const selected = [];
+    for (const chunk of chunks) {
+      const cost = estimateTokens(chunk.content);
+      if (used + cost > CONTEXT_BUDGET_TOKENS) break;
+      selected.push(chunk);
+      used += cost;
+    }
+
+    return {
+      ok: true,
+      output: {
+        query,
+        contextBlock: selected.length > 0 ? buildContextBlock(selected) : '',
+        chunkCount: selected.length,
+        citations: selected.map((chunk) => ({
+          chunkId: chunk.chunkId,
+          documentId: chunk.documentId,
+          documentName: chunk.documentName,
+          page: chunk.page ?? null,
+          score: chunk.score,
+        })),
+      },
+    };
+  } catch (error) {
+    // 检索失败不阻断：LLM 节点可以无上下文回答
+    return {
+      ok: true,
+      output: {
+        query,
+        contextBlock: '',
+        chunkCount: 0,
+        citations: [],
+        degraded: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+}
+
+/** llm 节点：调模型生成 */
+async function executeLlm(
+  node: GraphNode,
+  variables: RunVariables,
+  context: ExecutorContext,
+): Promise<NodeExecution> {
+  const route = typeof node.config?.route === 'string' ? node.config.route : 'smart';
+  const prompt = buildLlmPrompt(node, variables, context);
+
+  const gw = getGateway();
+
+  try {
+    const result = await gw.complete(route, {
+      messages: [
+        { role: 'system', content: context.systemPrompt ?? '你是 Orbit 的 AI 助手。' },
+        { role: 'user', content: prompt },
+      ],
+      ...(typeof node.config?.temperature === 'number'
+        ? { temperature: node.config.temperature }
+        : {}),
+      maxTokens:
+        typeof node.config?.maxTokens === 'number' ? node.config.maxTokens : DEFAULT_MAX_TOKENS,
+    });
+
+    return {
+      ok: true,
+      output: {
+        text: result.text,
+        model: result.model,
+        provider: result.provider,
+        finishReason: result.finishReason,
+      },
+      usage: {
+        inputTokens: result.usage.inputTokens,
+        outputTokens: result.usage.outputTokens,
+        provider: result.provider,
+        model: result.model,
+        costUsd: result.costUsd,
+      },
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * 拼 prompt。
+ *
+ * 优先级：
+ *   1. config.prompt 是模板（支持 {{context}} / {{input}} 占位）
+ *   2. 有 retrieve 节点的输出 → 用 RAG 系统提示词格式
+ *   3. 都没有 → 直接用用户的 query
+ */
+function buildLlmPrompt(
+  node: GraphNode,
+  variables: RunVariables,
+  context: ExecutorContext,
+): string {
+  const template = typeof node.config?.prompt === 'string' ? node.config.prompt : undefined;
+  const inputText = stringifyForPrompt(variables.input);
+
+  // 找最近一个 retrieve 节点的输出（按 steps 的插入顺序，最后写入的就是最近的）
+  const contextBlock = findLatestContextBlock(variables);
+
+  if (template) {
+    return template
+      .replace(/\{\{\s*context\s*\}\}/g, contextBlock || '（无参考资料）')
+      .replace(/\{\{\s*input\s*\}\}/g, inputText);
+  }
+
+  if (contextBlock) {
+    return RAG_SYSTEM_PROMPT.replace('{{context}}', contextBlock) + `\n\n用户问题：${inputText}`;
+  }
+
+  void context;
+  return inputText || '（输入为空）';
+}
+
+function findLatestContextBlock(variables: RunVariables): string {
+  // 从后往前找带 contextBlock 的步骤（最近一次检索最有价值）
+  const entries = Object.entries(variables.steps).reverse();
+  for (const [, output] of entries) {
+    if (output && typeof output === 'object' && 'contextBlock' in output) {
+      const block = (output as { contextBlock?: unknown }).contextBlock;
+      if (typeof block === 'string' && block.length > 0) return block;
+    }
+  }
+  return '';
+}
+
+/** transform 节点：纯数据变换，不调外部服务 */
+function executeTransform(node: GraphNode, variables: RunVariables): NodeExecution {
+  const operation = typeof node.config?.operation === 'string' ? node.config.operation : undefined;
+
+  switch (operation) {
+    case 'set': {
+      // 写入自定义变量：config.set = { key: 'expr' }
+      const assignments = node.config?.set;
+      if (!assignments || typeof assignments !== 'object') {
+        return { ok: false, error: `${node.id} 的 transform.set 必须是对象` };
+      }
+      const written: Record<string, unknown> = {};
+      for (const [key, expression] of Object.entries(assignments as Record<string, unknown>)) {
+        if (typeof expression !== 'string') {
+          written[key] = expression;
+          continue;
+        }
+        // 用表达式求值，让 set 也能引用 steps.*
+        try {
+          written[key] = evaluateExpression(
+            expression,
+            variables as unknown as Record<string, unknown>,
+          );
+        } catch (error) {
+          return {
+            ok: false,
+            error: `${node.id} 设置变量 ${key} 失败：${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+      }
+      Object.assign(variables.vars, written);
+      return { ok: true, output: { vars: written } };
+    }
+
+    case 'pick': {
+      // 从上游输出里取字段：config.from = 'steps.plan', config.path = 'text'
+      const from = typeof node.config?.from === 'string' ? node.config.from : undefined;
+      const path = typeof node.config?.path === 'string' ? node.config.path : undefined;
+      if (!from) return { ok: false, error: `${node.id} 缺少 config.from` };
+
+      const value = resolvePath(from, variables);
+      const picked = path ? resolvePath(path, value as Record<string, unknown>) : value;
+      return { ok: true, output: picked };
+    }
+
+    default:
+      return {
+        ok: false,
+        error: `${node.id}：不支持的 transform.operation "${String(operation)}"。支持：set / pick`,
+      };
+  }
+}
+
+function resolvePath(path: string, scope: unknown): unknown {
+  const segments = path.split('.').filter(Boolean);
+  let current: unknown = scope;
+  for (const segment of segments) {
+    if (current === null || current === undefined || typeof current !== 'object') return undefined;
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current;
+}
+
+/** 从变量里提取查询文本 */
+function extractQuery(variables: RunVariables): string | null {
+  // 1. 原始输入里的 query 字段
+  if (variables.input && typeof variables.input === 'object' && 'query' in variables.input) {
+    const query = (variables.input as { query?: unknown }).query;
+    if (typeof query === 'string' && query.trim().length > 0) return query.trim();
+  }
+  // 2. input 本身就是字符串
+  if (typeof variables.input === 'string' && variables.input.trim().length > 0) {
+    return variables.input.trim();
+  }
+  // 3. 上一个 LLM 节点的 text 输出（多跳检索场景）
+  const entries = Object.entries(variables.steps).reverse();
+  for (const [, output] of entries) {
+    if (output && typeof output === 'object') {
+      const text = (output as { text?: unknown }).text;
+      if (typeof text === 'string' && text.trim().length > 0) return text.trim();
+    }
+  }
+  return null;
+}
+
+function stringifyForPrompt(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 主流程
+// ---------------------------------------------------------------------------
 
 export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
   const { runId, tenantId } = job.data;
@@ -49,15 +414,19 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
 
   log.info('agent-run 开始');
 
+  const started = Date.now();
+
   const run = await withTenant(tenantId, async (tx) => {
     await tx.run.update({
       where: { id: runId },
       data: { status: 'RUNNING', startedAt: new Date() },
     });
+
     return tx.run.findFirst({
       where: { id: runId, tenantId },
       select: {
         id: true,
+        projectId: true,
         input: true,
         agentVersionId: true,
         agentVersion: { select: { graph: true, config: true, systemPrompt: true } },
@@ -76,157 +445,237 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
   }
 
   const graph = run.agentVersion.graph as unknown as GraphDefinition;
-  const maxSteps =
-    typeof (run.agentVersion.config as { maxSteps?: unknown }).maxSteps === 'number'
-      ? (run.agentVersion.config as { maxSteps: number }).maxSteps
-      : DEFAULT_MAX_STEPS;
+  const config = (run.agentVersion.config ?? {}) as { maxSteps?: number };
+  const maxSteps = typeof config.maxSteps === 'number' ? config.maxSteps : DEFAULT_MAX_STEPS;
 
-  if (!graph || typeof graph !== 'object' || !graph.entry || !Array.isArray(graph.nodes)) {
-    await failRun(tenantId, runId, 'INVALID_GRAPH', 'Agent 图定义非法：缺少 entry 或 nodes');
-    return;
-  }
+  const executor = createNodeExecutor({
+    tenantId,
+    runId,
+    projectId: run.projectId,
+    systemPrompt: run.agentVersion.systemPrompt,
+  });
 
-  // 拓扑校验：入口存在、边指向的节点都存在
-  const nodeMap = new Map(graph.nodes.map((node) => [node.id, node]));
-  if (!nodeMap.has(graph.entry)) {
-    await failRun(tenantId, runId, 'INVALID_GRAPH', `入口节点 "${graph.entry}" 不存在`);
-    return;
-  }
-  for (const edge of graph.edges ?? []) {
-    if (!nodeMap.has(edge.from) || !nodeMap.has(edge.to)) {
-      await failRun(
-        tenantId,
-        runId,
-        'INVALID_GRAPH',
-        `边 ${edge.from}→${edge.to} 指向了不存在的节点`,
-      );
-      return;
-    }
-  }
+  // run_steps 的记录与引擎执行解耦：引擎只返回步骤列表，
+  // 这里统一落库（避免每个节点执行器都要关心 DB 结构）。
+  const result = await executeGraph(
+    graph,
+    run.input,
+    async (node, variables) => {
+      const execution = await executor(node, variables);
+      // 每个节点执行后立刻写一条 run_step：即使后面崩溃，已执行的步骤也在库里
+      await persistStep(tenantId, runId, node, execution);
+      return execution;
+    },
+    { maxSteps },
+  );
 
-  const edgeVisits = new Map<string, number>();
-  const startedAt = Date.now();
-  let currentNode = nodeMap.get(graph.entry);
+  // 汇总成本与用量：把节点级 usage 累加到 run 上
+  const totals = sumUsage(result.steps);
 
-  try {
-    for (let step = 0; step < maxSteps && currentNode; step += 1) {
-      // 快照到局部常量：闭包里 TS 不会保留 currentNode 的非空收窄
-      const node = currentNode;
-
-      // 记录步骤开始（PENDING → RUNNING 两步走，便于前端展示进度）
-      const stepRow = await withTenant(tenantId, async (tx) =>
-        tx.runStep.create({
-          data: {
-            tenantId,
-            runId,
-            nodeId: node.id,
-            kind: mapStepKind(node.type),
-            status: 'RUNNING',
-            attempt: 1,
-            input: { config: node.config ?? {} } as never,
-            startedAt: new Date(),
-          },
-          select: { id: true },
-        }),
-      );
-
-      const outcome = await executeNode(node, {
-        tenantId,
-        runId,
-        input: run.input,
-        systemPrompt: run.agentVersion.systemPrompt,
-      });
-
-      await withTenant(tenantId, async (tx) => {
-        await tx.runStep.update({
-          where: { id: stepRow.id },
-          data: {
-            status: outcome.ok ? 'SUCCEEDED' : 'FAILED',
-            output: outcome.output as never,
-            latencyMs: outcome.latencyMs,
-            ...(outcome.ok ? {} : { errorMessage: outcome.error ?? '节点执行失败' }),
-            endedAt: new Date(),
-          },
-        });
-      });
-
-      if (!outcome.ok) {
-        await failRun(
-          tenantId,
-          runId,
-          'STEP_FAILED',
-          outcome.error ?? `节点 ${currentNode.id} 执行失败`,
-        );
-        return;
-      }
-
-      // 需要人工审批：挂起，等审批接口重新入队
-      if (outcome.awaitingApproval) {
-        await withTenant(tenantId, async (tx) => {
-          await tx.run.update({
-            where: { id: runId },
-            data: { status: 'AWAITING_APPROVAL', endedAt: new Date() },
-          });
-        });
-        log.info({ nodeId: currentNode.id }, 'run 进入待审批状态');
-        return;
-      }
-
-      // 选择下一条边
-      const decision = outcome.branchResult;
-      const nextEdge = (graph.edges ?? []).find((edge) => {
-        if (edge.from !== currentNode?.id) return false;
-        if (edge.when === undefined) return true;
-        return edge.when === decision;
-      });
-
-      if (!nextEdge) {
-        currentNode = undefined;
-        break;
-      }
-
-      const visits = (edgeVisits.get(`${nextEdge.from}->${nextEdge.to}`) ?? 0) + 1;
-      edgeVisits.set(`${nextEdge.from}->${nextEdge.to}`, visits);
-      if (nextEdge.maxIterations !== undefined && visits > nextEdge.maxIterations) {
-        await failRun(
-          tenantId,
-          runId,
-          'LOOP_LIMIT_EXCEEDED',
-          `边 ${nextEdge.from}→${nextEdge.to} 超过最大循环次数 ${nextEdge.maxIterations}`,
-        );
-        return;
-      }
-
-      currentNode = nodeMap.get(nextEdge.to);
-    }
-
-    if (currentNode && currentNode.type !== 'approval') {
-      // 循环用完 maxSteps 还没结束：判定失败，避免「卡在中间但显示成功」
-      await failRun(tenantId, runId, 'MAX_STEPS_EXCEEDED', `执行步数超过上限 ${maxSteps}`);
-      return;
-    }
-
+  if (totals.inputTokens > 0 || totals.outputTokens > 0) {
     await withTenant(tenantId, async (tx) => {
-      await tx.run.update({
-        where: { id: runId },
-        data: {
-          status: 'SUCCEEDED',
-          endedAt: new Date(),
-          latencyMs: Date.now() - startedAt,
-        },
+      await recordRunUsage(tx, {
+        tenantId,
+        projectId: run.projectId,
+        runId,
+        provider: totals.provider,
+        model: totals.model,
+        inputTokens: totals.inputTokens,
+        outputTokens: totals.outputTokens,
       });
+    }).catch((error: unknown) => {
+      // 计费失败不应让已完成的运行变成失败
+      log.error({ err: error }, '记录 run 用量失败');
     });
-    log.info({ latencyMs: Date.now() - startedAt }, 'agent-run 完成');
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.error({ err: message }, 'agent-run 异常');
-    await failRun(tenantId, runId, 'INTERNAL', message);
-    throw error;
   }
+
+  const deliveryIds = await withTenant(tenantId, async (tx) => {
+    await tx.run.update({
+      where: { id: runId },
+      data: {
+        status:
+          result.status === 'succeeded'
+            ? 'SUCCEEDED'
+            : result.status === 'awaiting_approval'
+              ? 'AWAITING_APPROVAL'
+              : 'FAILED',
+        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+        ...(result.errorMessage ? { errorMessage: result.errorMessage.slice(0, 1000) } : {}),
+        inputTokens: totals.inputTokens,
+        outputTokens: totals.outputTokens,
+        costUsd: totals.costUsd,
+        latencyMs: Date.now() - started,
+        endedAt: new Date(),
+        output: {
+          finalSteps: result.steps.map((s) => s.nodeId),
+          vars: result.variables.vars,
+        } as never,
+      },
+    });
+
+    // 终态才广播事件（awaiting_approval 不是终态，审批后还会继续）
+    if (result.status === 'awaiting_approval') return [] as string[];
+
+    const event = result.status === 'succeeded' ? 'run.succeeded' : 'run.failed';
+    const broadcast = await broadcastEvent(tx, tenantId, {
+      event,
+      occurredAt: new Date().toISOString(),
+      idempotencyKey: `run:${runId}:${event}`,
+      data: {
+        runId,
+        agentVersionId: run.agentVersionId,
+        status: result.status,
+        inputTokens: totals.inputTokens,
+        outputTokens: totals.outputTokens,
+        costUsd: totals.costUsd,
+        latencyMs: Date.now() - started,
+        ...(result.errorMessage ? { error: result.errorMessage } : {}),
+      },
+    });
+    return broadcast.deliveryIds;
+  });
+
+  for (const deliveryId of deliveryIds) {
+    await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
+      .add('deliver', { deliveryId, tenantId }, { jobId: `wh:${deliveryId}` })
+      .catch(() => undefined);
+  }
+
+  log.info(
+    { status: result.status, steps: result.steps.length, costUsd: totals.costUsd },
+    'agent-run 结束',
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 落库与汇总
+// ---------------------------------------------------------------------------
+
+async function persistStep(
+  tenantId: string,
+  runId: string,
+  node: GraphNode,
+  execution: NodeExecution,
+): Promise<void> {
+  await withTenant(tenantId, async (tx) => {
+    await tx.runStep.create({
+      data: {
+        tenantId,
+        runId,
+        nodeId: node.id,
+        kind: mapStepKind(node.type),
+        status: execution.ok ? (execution.awaitingApproval ? 'PENDING' : 'SUCCEEDED') : 'FAILED',
+        attempt: 1,
+        input: { config: node.config ?? {} } as never,
+        output: (execution.output ?? null) as never,
+        ...(execution.usage
+          ? {
+              provider: execution.usage.provider,
+              model: execution.usage.model,
+              inputTokens: execution.usage.inputTokens,
+              outputTokens: execution.usage.outputTokens,
+              costUsd: execution.usage.costUsd,
+            }
+          : {}),
+        ...(execution.error ? { errorMessage: execution.error.slice(0, 1000) } : {}),
+        startedAt: new Date(),
+        endedAt: new Date(),
+      },
+    });
+  }).catch((error: unknown) => {
+    logger.error({ err: error, runId, nodeId: node.id }, '写入 run_step 失败');
+  });
+}
+
+interface UsageTotals {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  provider: string;
+  model: string;
+}
+
+function sumUsage(steps: EngineStep[]): UsageTotals {
+  const totals: UsageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    costUsd: 0,
+    provider: 'openai',
+    model: 'unknown',
+  };
+
+  for (const step of steps) {
+    const usage = step.execution.usage;
+    if (!usage) continue;
+    totals.inputTokens += usage.inputTokens;
+    totals.outputTokens += usage.outputTokens;
+    totals.costUsd += usage.costUsd;
+    // 多节点可能用不同模型：取最后一个用于展示（精确的成本已累加）
+    totals.provider = usage.provider;
+    totals.model = usage.model;
+  }
+
+  return totals;
+}
+
+/**
+ * 记录 run 的用量。
+ *
+ * 价格由网关在调用时算好并带在 usage.costUsd 里，
+ * 所以这里直接写成本，不再重复查价格表（避免两处口径不一致）。
+ */
+async function recordRunUsage(
+  tx: TenantTx,
+  params: {
+    tenantId: string;
+    projectId: string;
+    runId: string;
+    provider: string;
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+  },
+): Promise<void> {
+  // ⚠️ 当前限制：网关只返回「整次调用的总成本」，没有按输入/输出拆分。
+  // 所以这里记录用量事实（供配额与趋势使用），但单条成本写 0，
+  // 精确成本由 run.costUsd 承载（run_steps 里有节点级 costUsd）。
+  // TODO(M4): 让 LlmGateway 返回 inputCostUsd / outputCostUsd 后在此拆分。
+
+  await tx.usageEvent.createMany({
+    data: [
+      {
+        tenantId: params.tenantId,
+        projectId: params.projectId,
+        kind: 'LLM_INPUT_TOKENS',
+        quantity: params.inputTokens,
+        unitCostUsd: 0,
+        costUsd: 0,
+        provider: params.provider,
+        model: params.model,
+        runId: params.runId,
+        idempotencyKey: `run:${params.runId}:input`,
+        metadata: { costRecordedOnRun: true } as never,
+      },
+      {
+        tenantId: params.tenantId,
+        projectId: params.projectId,
+        kind: 'LLM_OUTPUT_TOKENS',
+        quantity: params.outputTokens,
+        unitCostUsd: 0,
+        costUsd: 0,
+        provider: params.provider,
+        model: params.model,
+        runId: params.runId,
+        idempotencyKey: `run:${params.runId}:output`,
+        metadata: { costRecordedOnRun: true } as never,
+      },
+    ],
+    skipDuplicates: true,
+  });
 }
 
 function mapStepKind(
-  type: NodeType,
+  type: GraphNode['type'],
 ): 'LLM' | 'TOOL' | 'RETRIEVE' | 'CONDITION' | 'LOOP' | 'APPROVAL' | 'TRANSFORM' {
   switch (type) {
     case 'llm':
@@ -243,73 +692,6 @@ function mapStepKind(
       return 'APPROVAL';
     case 'transform':
       return 'TRANSFORM';
-  }
-}
-
-interface NodeContext {
-  tenantId: string;
-  runId: string;
-  input: unknown;
-  systemPrompt: string | null;
-}
-
-interface NodeOutcome {
-  ok: boolean;
-  output?: unknown;
-  error?: string;
-  latencyMs: number;
-  /** 条件节点用：'true' | 'false' */
-  branchResult?: string;
-  awaitingApproval?: boolean;
-}
-
-/**
- * 节点执行分发。
- *
- * M3 之前只实现 condition / approval（纯控制流，不依赖上游），
- * 其余节点返回明确错误——比「假装成功」安全得多。
- */
-async function executeNode(node: GraphNode, _context: NodeContext): Promise<NodeOutcome> {
-  const startedAt = Date.now();
-
-  switch (node.type) {
-    case 'condition': {
-      const expression = typeof node.config?.expr === 'string' ? node.config.expr : undefined;
-      if (!expression) {
-        return {
-          ok: false,
-          error: 'condition 节点缺少 config.expr',
-          latencyMs: Date.now() - startedAt,
-        };
-      }
-      // TODO(M3): 接入受限表达式求值器（不要用 eval）。当前只支持字面量 true/false。
-      const result = expression.trim() === 'true' ? 'true' : 'false';
-      return {
-        ok: true,
-        output: { expr: expression, result },
-        branchResult: result,
-        latencyMs: Date.now() - startedAt,
-      };
-    }
-
-    case 'approval':
-      return {
-        ok: true,
-        output: { awaiting: true },
-        awaitingApproval: true,
-        latencyMs: Date.now() - startedAt,
-      };
-
-    case 'retrieve':
-    case 'llm':
-    case 'tool':
-    case 'loop':
-    case 'transform':
-      return {
-        ok: false,
-        error: `节点类型 "${node.type}" 尚未实现（计划 M3）。当前可用：condition / approval。`,
-        latencyMs: Date.now() - startedAt,
-      };
   }
 }
 

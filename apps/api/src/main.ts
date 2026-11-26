@@ -1,6 +1,7 @@
 import { prisma } from '@orbit/db';
 import { API_HOST, env } from './lib/env.js';
 import { logger } from './lib/logger.js';
+import { closeQueues } from './lib/queue.js';
 import { closeRedis } from './lib/redis.js';
 import { buildServer } from './server.js';
 
@@ -30,6 +31,7 @@ async function main(): Promise<void> {
       // 1. 先停止接新请求，并等待在途请求完成（Fastify 默认 10s 超时）
       await app.close();
       // 2. 再断开依赖连接
+      await closeQueues();
       await closeRedis();
       await prisma.$disconnect();
       logger.info('shutdown complete');

@@ -1,0 +1,568 @@
+import { QUEUE_NAMES } from '@orbit/config';
+import { withTenant } from '@orbit/db';
+import type { FastifyPluginAsync } from 'fastify';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import { z } from 'zod';
+import { AppError, NotFoundError } from '../../lib/errors.js';
+import { getQueue } from '../../lib/queue.js';
+import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
+import { requireRole, requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+
+/**
+ * Agent 与运行管理。
+ *
+ * 核心约束：
+ *   1. **运行必须异步**：Agent 可能要跑几十秒到几分钟（多轮模型调用 + 工具），
+ *      同步等待会让 HTTP 连接超时、也无法重试。所以入队后立刻返回 202 + runId。
+ *   2. **版本不可变**：发布后不能改；运行锁定版本，保证可复现。
+ *      「改了 Agent 导致历史 run 无法重放」是这类产品最典型的翻车方式。
+ *   3. **幂等键**：客户端重试用同一 idempotencyKey，不会重复执行、重复计费。
+ */
+
+// ---------------------------------------------------------------------------
+// 图定义校验（与 worker 的 graph-engine 保持一致的最小校验）
+// ---------------------------------------------------------------------------
+
+const NODE_TYPES = [
+  'llm',
+  'tool',
+  'retrieve',
+  'condition',
+  'loop',
+  'approval',
+  'transform',
+] as const;
+
+const graphNodeSchema = z.object({
+  id: z.string().min(1).max(64),
+  type: z.enum(NODE_TYPES),
+  config: z.record(z.unknown()).optional(),
+});
+
+const graphEdgeSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  when: z.enum(['true', 'false']).optional(),
+  maxIterations: z.number().int().min(1).max(50).optional(),
+});
+
+const graphSchema = z
+  .object({
+    entry: z.string().min(1),
+    nodes: z.array(graphNodeSchema).min(1).max(50),
+    edges: z.array(graphEdgeSchema).max(100),
+  })
+  .superRefine((graph, ctx) => {
+    const ids = new Set<string>();
+    for (const node of graph.nodes) {
+      if (ids.has(node.id)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `节点 id 重复：${node.id}` });
+      }
+      ids.add(node.id);
+    }
+    if (!ids.has(graph.entry)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `入口节点 ${graph.entry} 不存在` });
+    }
+    for (const edge of graph.edges) {
+      if (!ids.has(edge.from)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `边 ${edge.from}→${edge.to} 的起点不存在`,
+        });
+      }
+      if (!ids.has(edge.to)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `边 ${edge.from}→${edge.to} 的终点不存在`,
+        });
+      }
+    }
+  });
+
+// ---------------------------------------------------------------------------
+// 请求/响应契约
+// ---------------------------------------------------------------------------
+
+const createAgentSchema = z.object({
+  projectId: z.string().min(1),
+  name: z.string().min(1).max(80),
+  description: z.string().max(500).optional(),
+  /** 可同时发布首版：给了 graph 就直接建 v1 并激活 */
+  graph: graphSchema.optional(),
+  systemPrompt: z.string().max(8000).optional(),
+});
+
+const publishVersionSchema = z.object({
+  graph: graphSchema,
+  systemPrompt: z.string().max(8000).optional(),
+  /** 透传给执行引擎的配置（如 maxSteps） */
+  config: z
+    .object({
+      maxSteps: z.number().int().min(1).max(100).optional(),
+    })
+    .optional(),
+});
+
+const agentSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  status: z.enum(['DRAFT', 'ACTIVE', 'ARCHIVED']),
+  activeVersionId: z.string().nullable(),
+  activeVersion: z.number().int().nullable(),
+  createdAt: z.string().datetime(),
+});
+
+const agentIdSchema = z.object({ agentId: z.string().min(1) });
+
+const startRunSchema = z.object({
+  agentId: z.string().min(1),
+  input: z.record(z.unknown()).default({}),
+  /** 客户端幂等键：重试不会重复执行、重复计费 */
+  idempotencyKey: z.string().min(1).max(128).optional(),
+  /** 指定版本（默认用当前激活版本） */
+  versionId: z.string().min(1).optional(),
+});
+
+const runViewSchema = z.object({
+  id: z.string(),
+  status: z.enum(['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'AWAITING_APPROVAL']),
+  agentVersionId: z.string().nullable(),
+  inputTokens: z.number().int(),
+  outputTokens: z.number().int(),
+  costUsd: z.number(),
+  latencyMs: z.number().int().nullable(),
+  output: z.unknown().nullable(),
+  errorCode: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  createdAt: z.string().datetime(),
+  endedAt: z.string().datetime().nullable(),
+  steps: z
+    .array(
+      z.object({
+        nodeId: z.string(),
+        kind: z.string(),
+        status: z.string(),
+        inputTokens: z.number().int(),
+        outputTokens: z.number().int(),
+        costUsd: z.number(),
+        latencyMs: z.number().int().nullable(),
+        errorMessage: z.string().nullable(),
+        output: z.unknown().nullable(),
+      }),
+    )
+    .optional(),
+});
+
+export const agentRoutes: FastifyPluginAsync = async (app) => {
+  const router = app.withTypeProvider<ZodTypeProvider>();
+
+  // -------------------------------------------------------------------------
+  // 列表
+  // -------------------------------------------------------------------------
+  router.get(
+    '/agents',
+    {
+      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      schema: {
+        tags: ['agents'],
+        summary: 'Agent 列表',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        querystring: z.object({
+          projectId: z.string().min(1).optional(),
+          limit: z.coerce.number().int().min(1).max(100).default(50),
+        }),
+        response: {
+          200: z.object({ items: z.array(agentSummarySchema), total: z.number().int() }),
+        },
+      },
+    },
+    async (request) => {
+      const tenantId = requireTenantId(request);
+      const { projectId, limit } = request.query;
+
+      return withTenant(tenantId, async (tx) => {
+        const where = { tenantId, ...(projectId ? { projectId } : {}) };
+
+        const [total, rows] = await Promise.all([
+          tx.agent.count({ where }),
+          tx.agent.findMany({
+            where,
+            take: limit,
+            orderBy: { createdAt: 'desc' },
+            select: {
+              id: true,
+              name: true,
+              description: true,
+              status: true,
+              activeVersionId: true,
+              createdAt: true,
+              versions: {
+                where: { id: { not: undefined } },
+                orderBy: { version: 'desc' },
+                take: 1,
+                select: { id: true, version: true },
+              },
+            },
+          }),
+        ]);
+
+        return {
+          items: rows.map((row) => {
+            const activeVersion = row.activeVersionId
+              ? row.versions.find((v) => v.id === row.activeVersionId)
+              : undefined;
+            return {
+              id: row.id,
+              name: row.name,
+              description: row.description,
+              status: row.status as 'DRAFT' | 'ACTIVE' | 'ARCHIVED',
+              activeVersionId: row.activeVersionId,
+              activeVersion: activeVersion?.version ?? null,
+              createdAt: row.createdAt.toISOString(),
+            };
+          }),
+          total,
+        };
+      });
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // 创建（可选同时发布首版）
+  // -------------------------------------------------------------------------
+  router.post(
+    '/agents',
+    {
+      preHandler: [authenticate, requireRole('OWNER', 'ADMIN', 'MEMBER')],
+      schema: {
+        tags: ['agents'],
+        summary: '创建 Agent',
+        description: '给了 graph 会直接发布 v1 并激活，否则创建为 DRAFT。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        body: createAgentSchema,
+        response: { 201: agentSummarySchema },
+      },
+    },
+    async (request, reply) => {
+      const tenantId = request.tenantId;
+      if (!tenantId) throw new AppError('TENANT_REQUIRED', '缺少租户上下文', 400);
+
+      const input = request.body;
+
+      const created = await withTenant(tenantId, async (tx) => {
+        const project = await tx.project.findFirst({
+          where: { id: input.projectId, tenantId },
+          select: { id: true },
+        });
+        if (!project) throw new NotFoundError('项目不存在');
+
+        const duplicate = await tx.agent.findFirst({
+          where: { projectId: input.projectId, name: input.name },
+          select: { id: true },
+        });
+        if (duplicate) {
+          throw new AppError('CONFLICT', `该项目下已存在名为「${input.name}」的 Agent`, 409);
+        }
+
+        const agent = await tx.agent.create({
+          data: {
+            tenantId,
+            projectId: input.projectId,
+            name: input.name,
+            description: input.description ?? null,
+            status: input.graph ? 'ACTIVE' : 'DRAFT',
+          },
+          select: { id: true, createdAt: true },
+        });
+
+        let activeVersionId: string | null = null;
+        let activeVersion: number | null = null;
+
+        if (input.graph) {
+          const version = await tx.agentVersion.create({
+            data: {
+              tenantId,
+              agentId: agent.id,
+              version: 1,
+              graph: input.graph as never,
+              systemPrompt: input.systemPrompt ?? null,
+              config: {},
+              publishedAt: new Date(),
+            },
+            select: { id: true, version: true },
+          });
+          await tx.agent.update({
+            where: { id: agent.id },
+            data: { activeVersionId: version.id },
+          });
+          activeVersionId = version.id;
+          activeVersion = version.version;
+        }
+
+        return {
+          id: agent.id,
+          name: input.name,
+          description: input.description ?? null,
+          status: (input.graph ? 'ACTIVE' : 'DRAFT') as 'DRAFT' | 'ACTIVE',
+          activeVersionId,
+          activeVersion,
+          createdAt: agent.createdAt.toISOString(),
+        };
+      });
+
+      return reply.status(201).send(created);
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // 发布新版本（版本不可变）
+  // -------------------------------------------------------------------------
+  router.post(
+    '/agents/:agentId/versions',
+    {
+      preHandler: [authenticate, requireRole('OWNER', 'ADMIN', 'MEMBER')],
+      schema: {
+        tags: ['agents'],
+        summary: '发布新版本',
+        description:
+          '版本发布后**不可修改**；运行会锁定版本，保证历史 run 可复现。\n\n' +
+          '发布即激活：后续运行使用新版本，已入队的运行仍用旧版本。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: agentIdSchema,
+        body: publishVersionSchema,
+        response: { 201: agentSummarySchema },
+      },
+    },
+    async (request, reply) => {
+      const tenantId = request.tenantId;
+      if (!tenantId) throw new AppError('TENANT_REQUIRED', '缺少租户上下文', 400);
+
+      const created = await withTenant(tenantId, async (tx) => {
+        const agent = await tx.agent.findFirst({
+          where: { id: request.params.agentId, tenantId },
+          select: { id: true, name: true, description: true, createdAt: true },
+        });
+        if (!agent) throw new NotFoundError('Agent 不存在');
+
+        // 取当前最大版本号 + 1
+        const latest = await tx.agentVersion.findFirst({
+          where: { agentId: agent.id },
+          orderBy: { version: 'desc' },
+          select: { version: true },
+        });
+
+        const version = await tx.agentVersion.create({
+          data: {
+            tenantId,
+            agentId: agent.id,
+            version: (latest?.version ?? 0) + 1,
+            graph: request.body.graph as never,
+            systemPrompt: request.body.systemPrompt ?? null,
+            config: (request.body.config ?? {}) as never,
+            publishedAt: new Date(),
+          },
+          select: { id: true, version: true },
+        });
+
+        await tx.agent.update({
+          where: { id: agent.id },
+          data: { activeVersionId: version.id, status: 'ACTIVE' },
+        });
+
+        return {
+          id: agent.id,
+          name: agent.name,
+          description: agent.description,
+          status: 'ACTIVE' as const,
+          activeVersionId: version.id,
+          activeVersion: version.version,
+          createdAt: agent.createdAt.toISOString(),
+        };
+      });
+
+      return reply.status(201).send(created);
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // 启动运行（异步）
+  // -------------------------------------------------------------------------
+  router.post(
+    '/runs',
+    {
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('runs:write')],
+      schema: {
+        tags: ['runs'],
+        summary: '启动 Agent 运行',
+        description:
+          '**异步**：返回 202 + runId，实际执行在 worker。\n\n' +
+          '幂等：同一 idempotencyKey 重复调用返回同一个 run，不会重复执行或计费。\n' +
+          '用 `GET /v1/runs/:runId` 轮询状态，或订阅 `run.succeeded` / `run.failed` Webhook。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        body: startRunSchema,
+        response: {
+          202: z.object({ runId: z.string(), status: z.string(), deduplicated: z.boolean() }),
+          200: z.object({ runId: z.string(), status: z.string(), deduplicated: z.boolean() }),
+        },
+      },
+      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      const tenantId = requireTenantId(request);
+      const input = request.body;
+
+      const result = await withTenant(tenantId, async (tx) => {
+        const agent = await tx.agent.findFirst({
+          where: { id: input.agentId, tenantId },
+          select: {
+            id: true,
+            projectId: true,
+            activeVersionId: true,
+            status: true,
+          },
+        });
+        if (!agent) throw new NotFoundError('Agent 不存在');
+
+        const versionId = input.versionId ?? agent.activeVersionId;
+        if (!versionId) {
+          throw new AppError(
+            'AGENT_NOT_PUBLISHED',
+            '该 Agent 还没有已发布的版本，请先发布一个版本',
+            409,
+          );
+        }
+
+        const version = await tx.agentVersion.findFirst({
+          where: { id: versionId, agentId: agent.id },
+          select: { id: true },
+        });
+        if (!version) throw new NotFoundError('指定的版本不存在');
+
+        // 幂等：同 key 直接返回已有 run
+        if (input.idempotencyKey) {
+          const existing = await tx.run.findFirst({
+            where: { tenantId, idempotencyKey: input.idempotencyKey },
+            select: { id: true, status: true },
+          });
+          if (existing) {
+            return { runId: existing.id, status: existing.status, deduplicated: true };
+          }
+        }
+
+        const run = await tx.run.create({
+          data: {
+            tenantId,
+            projectId: agent.projectId,
+            agentId: agent.id,
+            agentVersionId: version.id,
+            ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+            status: 'QUEUED',
+            input: input.input as never,
+          },
+          select: { id: true },
+        });
+
+        return { runId: run.id, status: 'QUEUED', deduplicated: false };
+      });
+
+      // 入队在事务外：事务回滚时不该有任务发出
+      if (!result.deduplicated) {
+        await getQueue(QUEUE_NAMES.AGENT_RUN).add(
+          'run',
+          { runId: result.runId, tenantId },
+          { jobId: `run:${result.runId}` },
+        );
+      }
+
+      return reply.status(result.deduplicated ? 200 : 202).send(result);
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // 查询运行（含步骤）
+  // -------------------------------------------------------------------------
+  router.get(
+    '/runs/:runId',
+    {
+      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      schema: {
+        tags: ['runs'],
+        summary: '运行详情（含每步用量与成本）',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: z.object({ runId: z.string().min(1) }),
+        querystring: z.object({ includeSteps: z.coerce.boolean().default(true) }),
+        response: { 200: runViewSchema },
+      },
+    },
+    async (request) => {
+      const tenantId = requireTenantId(request);
+      const { runId } = request.params;
+
+      return withTenant(tenantId, async (tx) => {
+        const run = await tx.run.findFirst({
+          where: { id: runId, tenantId },
+          select: {
+            id: true,
+            status: true,
+            agentVersionId: true,
+            inputTokens: true,
+            outputTokens: true,
+            costUsd: true,
+            latencyMs: true,
+            output: true,
+            errorCode: true,
+            errorMessage: true,
+            createdAt: true,
+            endedAt: true,
+          },
+        });
+        if (!run) throw new NotFoundError('运行不存在');
+
+        const steps = request.query.includeSteps
+          ? await tx.runStep.findMany({
+              where: { runId, tenantId },
+              orderBy: { createdAt: 'asc' },
+              select: {
+                nodeId: true,
+                kind: true,
+                status: true,
+                inputTokens: true,
+                outputTokens: true,
+                costUsd: true,
+                latencyMs: true,
+                errorMessage: true,
+                output: true,
+              },
+            })
+          : [];
+
+        return {
+          id: run.id,
+          status: run.status as z.infer<typeof runViewSchema>['status'],
+          agentVersionId: run.agentVersionId,
+          inputTokens: run.inputTokens,
+          outputTokens: run.outputTokens,
+          costUsd: Number(run.costUsd),
+          latencyMs: run.latencyMs,
+          output: run.output,
+          errorCode: run.errorCode,
+          errorMessage: run.errorMessage,
+          createdAt: run.createdAt.toISOString(),
+          endedAt: run.endedAt?.toISOString() ?? null,
+          steps: steps.map((step) => ({
+            nodeId: step.nodeId,
+            kind: step.kind,
+            status: step.status,
+            inputTokens: step.inputTokens,
+            outputTokens: step.outputTokens,
+            costUsd: Number(step.costUsd),
+            latencyMs: step.latencyMs,
+            errorMessage: step.errorMessage,
+            output: step.output,
+          })),
+        };
+      });
+    },
+  );
+};

@@ -104,6 +104,9 @@ importers:
       argon2:
         specifier: ^0.44.0
         version: 0.44.0
+      bullmq:
+        specifier: ^5.58.5
+        version: 5.81.6
       fastify:
         specifier: ^5.6.0
         version: 5.12.8

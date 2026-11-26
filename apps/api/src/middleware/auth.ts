@@ -53,6 +53,7 @@ export const API_KEY_SCOPES = [
   'documents:write',
   'knowledge-bases:read',
   'runs:read',
+  'runs:write',
 ] as const;
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
 
