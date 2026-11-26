@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // tsup 的 DTS 构建与 incremental 冲突（TS5074），SDK 需要 d.ts 所以关掉
+    "incremental": false,
+    "types": ["node"],
+    "lib": ["ES2023", "DOM"]
+  },
+  "include": ["src/**/*.ts", "tsup.config.ts"]
+}

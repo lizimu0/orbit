@@ -38,6 +38,7 @@
       "@orbit/db": ["./packages/db/src/index.ts"],
       "@orbit/llm": ["./packages/llm/src/index.ts"],
       "@orbit/rag": ["./packages/rag/src/index.ts"],
+      "@orbit/sdk": ["./packages/sdk/src/index.ts"],
       "@orbit/storage": ["./packages/storage/src/exports.ts"],
       "@orbit/ui": ["./packages/ui/src/index.ts"]
     }
