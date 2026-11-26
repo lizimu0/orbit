@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isAsyncFormat,
   parseCsv,
   parseHtml,
   parseJson,
   parseMarkdown,
   parsePlainText,
   resolveParser,
-  UnsupportedFormatError,
 } from './parsers.js';
 
 /**
@@ -36,9 +36,16 @@ describe('resolveParser', () => {
     ).toBe('csv');
   });
 
-  it('PDF 给出明确的不支持提示（而不是静默失败）', () => {
-    expect(() => resolveParser('application/pdf', 'a.pdf')).toThrow(UnsupportedFormatError);
-    expect(() => resolveParser('application/pdf', 'a.pdf')).toThrow(/PDF 解析尚未实现/);
+  it('PDF 是异步解析器，同步入口会明确拒绝（防止误用）', () => {
+    // PDF 现在已支持，但必须走 parseDocumentAsync（unpdf 需要 await）。
+    // 同步的 resolveParser 直接抛错，避免调用方拿到一个不完整的解析器。
+    expect(() => resolveParser('application/pdf', 'a.pdf')).toThrow(/异步解析器/);
+  });
+
+  it('isAsyncFormat 正确识别 PDF', () => {
+    expect(isAsyncFormat('application/pdf', 'a.pdf')).toBe(true);
+    expect(isAsyncFormat('', 'report.PDF')).toBe(true);
+    expect(isAsyncFormat('text/markdown', 'a.md')).toBe(false);
   });
 
   it('DOCX 给出明确的不支持提示', () => {

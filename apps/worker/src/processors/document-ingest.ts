@@ -125,7 +125,7 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
     }
 
     // 解析 → 清洗 → 切分（纯逻辑，见 ingest-pipeline.ts）
-    const prepared = prepareChunks(body, {
+    const prepared = await prepareChunks(body, {
       knowledgeBase: document.knowledgeBase,
       fileName: document.name,
       mimeType: document.mimeType,
@@ -221,7 +221,9 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             status: 'READY',
             indexedAt: new Date(),
             tokenCount: totalTokens,
-            pageCount: null,
+            // PDF 才有页数；其他格式为 null。之前这里写死 null，白丢了信息
+            pageCount: prepared.pageCount,
+            metadata: prepared.documentMetadata as never,
             errorMessage: null,
           },
         });

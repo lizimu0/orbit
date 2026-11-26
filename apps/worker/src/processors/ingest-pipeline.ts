@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chunkDocument, normalizeText, resolveParser } from '@orbit/rag';
+import { chunkDocument, normalizeText, pageForOffset, parseDocumentAsync } from '@orbit/rag';
 import { InMemoryStorage } from '@orbit/storage';
 
 /**
@@ -26,6 +26,8 @@ export interface PreparedChunks {
   totalTokens: number;
   /** 解析器产出的结构化元信息（标题、列数等），写进 document.metadata */
   documentMetadata: Record<string, unknown>;
+  /** PDF 才有页数；其他格式为 null */
+  pageCount: number | null;
 }
 
 export interface PrepareOptions {
@@ -42,14 +44,20 @@ export interface PrepareOptions {
 /**
  * 从字节到 chunk 列表。
  *
+ * **异步**：PDF 解析需要 await（unpdf 的 WASM 初始化）。
+ * 其余格式内部仍是同步的，不影响行为。
+ *
  * 会抛出的错误（都会被 processor 转成 document.status=FAILED + 可读 message）：
- *   - 不支持的格式（PDF/DOCX）→ UnsupportedFormatError
- *   - 解析后没有内容
- *   - 切分后没有 chunk
+ *   - 不支持/未实现（DOCX）→ UnsupportedFormatError
+ *   - PDF 加密 → PdfEncryptedError
+ *   - PDF 是扫描件 → PdfNoTextError（明确提示需要 OCR）
+ *   - 解析后没有内容 / 切分后没有 chunk
  */
-export function prepareChunks(body: Buffer, options: PrepareOptions): PreparedChunks {
-  const parser = resolveParser(options.mimeType ?? '', options.fileName);
-  const parsed = parser(body, options.fileName);
+export async function prepareChunks(
+  body: Buffer,
+  options: PrepareOptions,
+): Promise<PreparedChunks> {
+  const parsed = await parseDocumentAsync(body, options.mimeType ?? '', options.fileName);
 
   const cleaned = normalizeText(parsed.text);
   if (cleaned.trim().length === 0) {
@@ -67,18 +75,69 @@ export function prepareChunks(body: Buffer, options: PrepareOptions): PreparedCh
     throw new Error(`「${options.fileName}」切分后没有得到任何片段（文本长度 ${cleaned.length}）`);
   }
 
+  // PDF 的页码回填：切分器只看整篇文本，不知道页边界。
+  // 用 chunk 内容反查页码，这样引用能显示「第 N 页」。
+  const pages = parsed.pages ?? [];
+  const lookup = pages.length > 0 ? buildPageLookup(pages) : null;
+
   return {
     parser: parsed.parser,
     textLength: cleaned.length,
-    chunks: chunks.map((chunk) => ({
-      ordinal: chunk.ordinal,
-      content: chunk.content,
-      tokenCount: chunk.tokenCount,
-      metadata: chunk.metadata,
-    })),
+    chunks: chunks.map((chunk) => {
+      const page = lookup ? pageForChunk(chunk.content, lookup) : null;
+      return {
+        ordinal: chunk.ordinal,
+        content: chunk.content,
+        tokenCount: chunk.tokenCount,
+        metadata: {
+          ...chunk.metadata,
+          ...(page !== null ? { page } : {}),
+        },
+      };
+    }),
     totalTokens: chunks.reduce((sum, chunk) => sum + chunk.tokenCount, 0),
     documentMetadata: parsed.metadata,
+    pageCount: lookup ? pages.length : null,
   };
+}
+
+interface PageLookup {
+  pages: string[];
+  starts: number[];
+}
+
+function buildPageLookup(pages: string[]): PageLookup {
+  const starts: number[] = [];
+  let cursor = 0;
+  for (const page of pages) {
+    starts.push(cursor);
+    cursor += page.length + 2; // 拼接时用 '\n\n'
+  }
+  return { pages, starts };
+}
+
+/**
+ * 用 chunk 的开头片段在「按页拼接的全文」里定位页码。
+ *
+ * 为什么用前缀匹配而不是 chunk 的绝对偏移：
+ *   切分器内部做了 normalizeText 与重叠拼接，偏移量对不上原文。
+ *   chunk 的前 40 个字符通常足够唯一，用它去搜页码更可靠。
+ *
+ * 找不到时回退到全量估算，仍失败则返回 null——
+ * 宁可不显示页码，也不要显示错误的页码。
+ */
+function pageForChunk(content: string, lookup: PageLookup): number | null {
+  const probe = content.replace(/\s+/g, ' ').trim().slice(0, 40);
+  if (probe.length === 0) return null;
+
+  for (let index = 0; index < lookup.pages.length; index += 1) {
+    const page = (lookup.pages[index] ?? '').replace(/\s+/g, ' ');
+    if (page.includes(probe)) return index + 1;
+  }
+
+  const firstStart = lookup.starts[0];
+  if (firstStart === undefined) return null;
+  return pageForOffset(lookup.pages, firstStart);
 }
 
 function normalizeStrategy(value: string): 'recursive' | 'semantic' | 'markdown' | 'fixed' {

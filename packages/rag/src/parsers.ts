@@ -30,10 +30,9 @@ export function resolveParser(mimeType: string, fileName: string): ParserFn {
   const ext = /\.([a-z0-9]+)$/i.exec(fileName)?.[1]?.toLowerCase() ?? '';
 
   if (mimeType === 'application/pdf' || ext === 'pdf') {
-    throw new UnsupportedFormatError(
-      'PDF 解析尚未实现。当前支持：txt / md / html / csv / json。' +
-        'PDF 需要额外依赖（如 pdf-parse），计划在下一轮加入。',
-    );
+    // PDF 是异步解析器（unpdf 需要 await），不能在这里返回同步 ParserFn。
+    // 调用方应使用 resolveParserAsync()。这里抛错是为了防止误用。
+    throw new Error('PDF 是异步解析器，请使用 resolveParserAsync() 或 parseDocumentAsync()。');
   }
   if (
     mimeType.includes('officedocument.wordprocessingml') ||
@@ -42,8 +41,8 @@ export function resolveParser(mimeType: string, fileName: string): ParserFn {
     ext === 'doc'
   ) {
     throw new UnsupportedFormatError(
-      'Word 解析尚未实现。当前支持：txt / md / html / csv / json。' +
-        'DOCX 需要额外依赖（如 mammoth），计划在下一轮加入。',
+      'Word 解析尚未实现。当前支持：txt / md / html / csv / json / pdf。' +
+        'DOCX 需要额外依赖（如 mammoth），计划在后续版本加入。',
     );
   }
 
@@ -55,8 +54,37 @@ export function resolveParser(mimeType: string, fileName: string): ParserFn {
 
   throw new UnsupportedFormatError(
     `不支持的文件类型：${mimeType || '(未知)'}（文件：${fileName}）。` +
-      '当前支持：txt / md / html / csv / json。',
+      '当前支持：txt / md / html / csv / json / pdf。',
   );
+}
+
+/** 是否为需要异步解析的格式 */
+export function isAsyncFormat(mimeType: string, fileName: string): boolean {
+  const ext = /\.([a-z0-9]+)$/i.exec(fileName)?.[1]?.toLowerCase() ?? '';
+  return mimeType === 'application/pdf' || ext === 'pdf';
+}
+
+/**
+ * 统一入口：同步解析器与异步解析器都走这里。
+ *
+ * 为什么不让所有解析器都改异步：
+ *   同步的那几个（txt/md/html/csv/json）在测试里用起来更简单，
+ *   而且它们确实不需要 await。只在边界上做一次统一，成本最低。
+ *
+ * 返回值多一个 pages 字段：只有 PDF 会填充（用于引用定位页码）。
+ */
+export async function parseDocumentAsync(
+  body: Buffer,
+  mimeType: string,
+  fileName: string,
+): Promise<ParsedDocument & { pages?: string[] }> {
+  if (isAsyncFormat(mimeType, fileName)) {
+    const { parsePdf } = await import('./pdf.js');
+    return parsePdf(body, fileName);
+  }
+
+  const parser = resolveParser(mimeType, fileName);
+  return parser(body, fileName);
 }
 
 export class UnsupportedFormatError extends Error {

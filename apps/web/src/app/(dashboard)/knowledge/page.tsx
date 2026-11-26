@@ -277,7 +277,7 @@ export default function KnowledgePage() {
                       ref={fileInputRef}
                       type="file"
                       className="hidden"
-                      accept=".txt,.md,.markdown,.html,.htm,.csv,.json"
+                      accept=".txt,.md,.markdown,.html,.htm,.csv,.json,.pdf"
                       onChange={(event) => {
                         const file = event.target.files?.[0];
                         if (file) void handleUpload(file);
@@ -306,7 +306,8 @@ export default function KnowledgePage() {
                 </div>
 
                 <p className="text-xs text-muted-foreground">
-                  支持 txt / md / html / csv / json。PDF 与 Word 解析尚未实现。
+                  支持 txt / md / html / csv / json / PDF。Word（docx）解析尚未实现；扫描件 PDF
+                  需先做 OCR。
                 </p>
 
                 {loadingDocs && documents === null ? (

@@ -24,9 +24,11 @@ export {
   type SearchRow,
 } from './db-retriever.js';
 export {
+  isAsyncFormat,
   type ParsedDocument,
   type ParserFn,
   parseCsv,
+  parseDocumentAsync,
   parseHtml,
   parseJson,
   parseMarkdown,
@@ -35,6 +37,13 @@ export {
   type SupportedMimeType,
   UnsupportedFormatError,
 } from './parsers.js';
+export {
+  PdfEncryptedError,
+  PdfNoTextError,
+  type PdfParseResult,
+  pageForOffset,
+  parsePdf,
+} from './pdf.js';
 export {
   buildContextBlock,
   dedupeChunks,
