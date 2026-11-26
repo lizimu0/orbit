@@ -480,6 +480,107 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
   );
 
   // -------------------------------------------------------------------------
+  // 运行列表
+  //
+  // 为什么需要它：详情接口要 runId，但用户从「这个 Agent 最近跑得怎么样」
+  // 出发时并不知道 runId。列表页是排障与观察的入口。
+  // -------------------------------------------------------------------------
+  router.get(
+    '/runs',
+    {
+      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      schema: {
+        tags: ['runs'],
+        summary: '运行列表',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        querystring: z.object({
+          agentId: z.string().min(1).optional(),
+          status: z
+            .enum(['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'AWAITING_APPROVAL'])
+            .optional(),
+          limit: z.coerce.number().int().min(1).max(100).default(30),
+          cursor: z.string().optional(),
+        }),
+        response: {
+          200: z.object({
+            items: z.array(
+              z.object({
+                id: z.string(),
+                agentId: z.string().nullable(),
+                agentName: z.string().nullable(),
+                status: z.string(),
+                inputTokens: z.number().int(),
+                outputTokens: z.number().int(),
+                costUsd: z.number(),
+                latencyMs: z.number().int().nullable(),
+                createdAt: z.string().datetime(),
+                endedAt: z.string().datetime().nullable(),
+                errorMessage: z.string().nullable(),
+              }),
+            ),
+            nextCursor: z.string().nullable(),
+            total: z.number().int(),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const tenantId = requireTenantId(request);
+      const { agentId, status, limit, cursor } = request.query;
+
+      return withTenant(tenantId, async (tx) => {
+        const where = {
+          tenantId,
+          ...(agentId ? { agentId } : {}),
+          ...(status ? { status } : {}),
+        };
+
+        const [total, rows] = await Promise.all([
+          tx.run.count({ where }),
+          tx.run.findMany({
+            where,
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: limit,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: {
+              id: true,
+              agentId: true,
+              status: true,
+              inputTokens: true,
+              outputTokens: true,
+              costUsd: true,
+              latencyMs: true,
+              createdAt: true,
+              endedAt: true,
+              errorMessage: true,
+              agent: { select: { name: true } },
+            },
+          }),
+        ]);
+
+        const last = rows[rows.length - 1];
+        return {
+          items: rows.map((row) => ({
+            id: row.id,
+            agentId: row.agentId,
+            agentName: row.agent?.name ?? null,
+            status: row.status,
+            inputTokens: row.inputTokens,
+            outputTokens: row.outputTokens,
+            costUsd: Number(row.costUsd),
+            latencyMs: row.latencyMs,
+            createdAt: row.createdAt.toISOString(),
+            endedAt: row.endedAt?.toISOString() ?? null,
+            errorMessage: row.errorMessage,
+          })),
+          nextCursor: rows.length === limit && last ? last.id : null,
+          total,
+        };
+      });
+    },
+  );
+
+  // -------------------------------------------------------------------------
   // 查询运行（含步骤）
   // -------------------------------------------------------------------------
   router.get(

@@ -37,8 +37,8 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { href: '/playground', label: '对话', icon: MessageSquare, ready: true },
   { href: '/projects', label: '项目', icon: FolderKanban, ready: true },
   { href: '/knowledge', label: '知识库', icon: Database, ready: true },
-  { href: '/agents', label: 'Agent', icon: Bot, ready: false },
-  { href: '/runs', label: '运行记录', icon: ListChecks, ready: false },
+  { href: '/agents', label: 'Agent', icon: Bot, ready: true },
+  { href: '/runs', label: '运行记录', icon: ListChecks, ready: true },
   { href: '/usage', label: '用量', icon: BarChart3, ready: false },
   { href: '/settings', label: '设置', icon: Settings, ready: false },
 ] as const;
