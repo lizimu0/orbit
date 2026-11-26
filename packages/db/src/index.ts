@@ -99,3 +99,16 @@ export {
 } from '@prisma/client';
 
 export { currentTenantId, type TenantTx, withBypass, withTenant } from './tenant-context.js';
+export {
+  type BroadcastResult,
+  broadcastEvent,
+  hasSubscribers,
+  signPayload,
+  verifySignature,
+  type WebhookEnvelope,
+} from './webhook-broadcast.js';
+export {
+  WEBHOOK_EVENT_DESCRIPTIONS,
+  WEBHOOK_EVENT_NAMES,
+  type WebhookEventName,
+} from './webhook-events.js';

@@ -1,5 +1,5 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import { withTenant } from '@orbit/db';
+import { timingSafeEqual } from 'node:crypto';
+import { signPayload, withTenant } from '@orbit/db';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
 
@@ -24,9 +24,10 @@ export interface WebhookDeliverJob {
 const DELIVERY_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_SNIPPET = 500;
 
-export function signPayload(secret: string, timestamp: number, rawBody: string): string {
-  return createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
-}
+// 签名算法由 @orbit/db 提供（与接收方验证函数成对存在）。
+// 不在这里重复实现：两份实现会让「算法漂移」变成可能，
+// 而那类 bug 的表现是「所有 webhook 验签失败」。
+export { signPayload };
 
 /** 常量时间比较，防时序侧信道 */
 function safeEqualHex(a: string, b: string): boolean {

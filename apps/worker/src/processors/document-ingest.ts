@@ -1,9 +1,11 @@
 import { join } from 'node:path';
-import { prisma, withTenant } from '@orbit/db';
+import { QUEUE_NAMES } from '@orbit/config';
+import { broadcastEvent, prisma, withTenant } from '@orbit/db';
 import { createGateway, type LlmGateway } from '@orbit/llm';
 import { InMemoryStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
+import { getQueue } from '../queues.js';
 import { prepareChunks } from './ingest-pipeline.js';
 
 /**
@@ -184,7 +186,7 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
     // 5) 事务内替换 chunks（先删后写 = 幂等）
     const totalTokens = chunks.reduce((sum, chunk) => sum + chunk.tokenCount, 0);
 
-    await withTenant(
+    const deliveryIds = await withTenant<string[]>(
       tenantId,
       async (tx) => {
         await tx.documentChunk.deleteMany({ where: { documentId, tenantId } });
@@ -227,9 +229,41 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             errorMessage: null,
           },
         });
+
+        // 在**同一个事务内**创建投递记录：
+        // 业务成功但事件没写成 = 事件永久丢失；拆成两步中间崩溃同样会丢。
+        const broadcast = await broadcastEvent(tx, tenantId, {
+          event: 'document.indexed',
+          occurredAt: new Date().toISOString(),
+          idempotencyKey: `document:${documentId}:indexed`,
+          data: {
+            documentId,
+            knowledgeBaseId: document.knowledgeBase.id,
+            name: document.name,
+            chunkCount: chunks.length,
+            tokenCount: totalTokens,
+            pageCount: prepared.pageCount,
+            parser: prepared.parser,
+          },
+        });
+
+        return broadcast.deliveryIds;
       },
       { timeoutMs: 300_000 },
     );
+
+    // ⚠️ 入队必须在事务**提交之后**：
+    // 在事务内入队会导致「事务回滚了但任务已发出」→ 投递一个不存在的事件。
+    for (const deliveryId of deliveryIds) {
+      await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
+        'deliver',
+        { deliveryId, tenantId },
+        { jobId: `wh:${deliveryId}` },
+      );
+    }
+    if (deliveryIds.length > 0) {
+      log.info({ deliveries: deliveryIds.length }, 'document.indexed 事件已入队投递');
+    }
 
     log.info({ chunkCount: chunks.length, totalTokens }, 'document-ingest 完成');
   } catch (error) {
@@ -242,14 +276,40 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
 }
 
 async function markFailed(tenantId: string, documentId: string, message: string): Promise<void> {
-  await withTenant(tenantId, async (tx) => {
-    await tx.document.update({
+  const deliveryIds = await withTenant<string[]>(tenantId, async (tx) => {
+    const updated = await tx.document.update({
       where: { id: documentId },
       data: { status: 'FAILED', errorMessage: message.slice(0, 1000) },
+      select: { name: true, knowledgeBaseId: true },
     });
+
+    return (
+      await broadcastEvent(tx, tenantId, {
+        event: 'document.failed',
+        occurredAt: new Date().toISOString(),
+        idempotencyKey: `document:${documentId}:failed`,
+        data: {
+          documentId,
+          knowledgeBaseId: updated.knowledgeBaseId,
+          name: updated.name,
+          // 失败原因对外可见：接收方据此决定是否重试或告警
+          error: message.slice(0, 500),
+        },
+      })
+    ).deliveryIds;
   }).catch((error: unknown) => {
     logger.error({ err: error, documentId }, '标记文档失败状态时出错');
+    return [] as string[];
   });
+
+  // 失败事件同样要在提交后入队；这里即便文件已失败，通知也要发出去
+  for (const deliveryId of deliveryIds) {
+    await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
+      .add('deliver', { deliveryId, tenantId }, { jobId: `wh:${deliveryId}` })
+      .catch((error: unknown) => {
+        logger.warn({ err: error, deliveryId }, '失败事件入队失败，投递记录会留在 PENDING');
+      });
+  }
 }
 
 /** 供其它模块复用的健康检查：确认 worker 能连上库 */
