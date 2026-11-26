@@ -79,6 +79,16 @@
           }
         }
       }
+    },
+    {
+      "includes": ["**/verify-db.ts"],
+      "linter": {
+        "rules": {
+          "complexity": {
+            "noExcessiveCognitiveComplexity": "off"
+          }
+        }
+      }
     }
   ]
 }

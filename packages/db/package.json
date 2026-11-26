@@ -17,6 +17,7 @@
     "studio": "prisma studio",
     "validate": "prisma validate",
     "sql:apply": "tsx src/apply-sql.ts",
+    "verify:db": "tsx src/verify-db.ts",
     "seed": "tsx src/seed.ts",
     "typecheck": "tsc --noEmit",
     "clean": "rimraf .turbo dist"
@@ -27,6 +28,8 @@
     "pg": "^8.16.3"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.0",
+    "@electric-sql/pglite-pgvector": "0.1.0",
     "@types/pg": "^8.15.5",
     "prisma": "^6.16.2",
     "rimraf": "^6.0.1",

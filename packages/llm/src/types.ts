@@ -209,10 +209,20 @@ export interface GatewayOptions {
   fallbackEnabled?: boolean;
 }
 
+/**
+ * 价格信息。
+ *
+ * 各字段可选是有意设计：嵌入模型只有 `embeddingPerMtok`，对话模型才有 input/output。
+ * **不要**用 0 表示「不适用」——0 的语义是「免费」，会让成本核算与对账混淆。
+ */
 export interface ModelPricing {
-  inputPerMtok: number;
-  outputPerMtok: number;
+  /** USD / 1M input tokens；嵌入模型无此字段 */
+  inputPerMtok?: number;
+  /** USD / 1M output tokens */
+  outputPerMtok?: number;
+  /** 命中提示词缓存的输入 token 单价 */
   cachedPerMtok?: number;
+  /** USD / 1M embedding tokens */
   embeddingPerMtok?: number;
 }
 

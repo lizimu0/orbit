@@ -27,23 +27,27 @@ Orbit 解决的是「AI 功能 POC 很快，上生产很难」的问题：
 
 **M0（地基）已完成并通过验证。**
 
-| 项                     | 状态                                                 |
-| ---------------------- | ---------------------------------------------------- |
-| 10 个 tsc 项目类型检查 | ✅ 全部通过                                          |
-| 单元测试               | ✅ 112 个通过（含 14 条 SQL 不变量检查）             |
-| Biome lint             | ✅ 0 error（4 个已知复杂度 warning）                 |
-| API 构建与启动         | ✅ 构建成功，HTTP 服务实测正常                       |
-| Worker 构建            | ✅ 构建成功                                          |
-| Web 构建               | ✅ Next.js 生产构建成功（13 个路由）                 |
-| Prisma schema          | ✅ 通过校验，Client 生成成功                         |
-| OpenAPI 契约生成       | ✅ 11 个路由 + 2 种鉴权方案                          |
-| 原生 SQL 静态解析      | ✅ 21 条通过 AST 解析，13 条为解析器不支持的 PG 特性 |
-| **数据库迁移实跑**     | ⚠️ **未验证**（当前环境无 Docker/PG/Redis）          |
+| 项                     | 状态                                              |
+| ---------------------- | ------------------------------------------------- |
+| 10 个 tsc 项目类型检查 | ✅ 全部通过                                       |
+| 单元测试               | ✅ 116 个通过（含 14 条 SQL 不变量检查）          |
+| Biome lint             | ✅ 0 error（4 个已知复杂度 warning）              |
+| API 构建与启动         | ✅ 构建成功，HTTP 服务实测正常                    |
+| Worker 构建            | ✅ 构建成功                                       |
+| Web 构建               | ✅ Next.js 生产构建成功（13 个路由）              |
+| Prisma schema          | ✅ 通过校验，Client 生成成功                      |
+| OpenAPI 契约生成       | ✅ 11 个路由 + 2 种鉴权方案                       |
+| **数据库层验证**       | ✅ **20/20 通过，真实 PostgreSQL 语义（PGlite）** |
 
-> ⚠️ **重要**：本机没有 Docker、PostgreSQL、Redis，所以迁移、RLS 策略、种子数据
-> **都没有在真实数据库上跑过**。SQL 已按 Postgres 16 + pgvector 语法编写，
-> 通过 AST 静态解析与 14 条不变量测试，但**首次在有 Docker 的机器上执行时，
-> 请预期需要修几个小问题**（详见「快速开始」后的排查表）。
+> ✅ **数据库层已在真实 PG 语义下验证过**。本机没有 Docker，所以用 PGlite
+> （PostgreSQL 编译为 WASM）执行了真实 DDL 与 SQL：31 张表建成、5 个原生 SQL 全部应用、
+> RLS 四个方向的租户隔离全部生效、append-only 触发器与 NULL-safe 唯一约束均按预期工作。
+>
+> 一条命令复现：`pnpm --filter @orbit/db verify:db`
+>
+> **它不覆盖什么**：性能与索引选择（需要真实数据量 + `EXPLAIN`）、并发与锁、
+> `pg_trgm` / `pg_stat_statements`（PGlite 不提供这两个扩展）。
+> 首次在 Docker 环境跑 `db:migrate` 时，仍需留意这几项。
 
 ### 已验证的行为
 
@@ -53,15 +57,29 @@ Orbit 解决的是「AI 功能 POC 很快，上生产很难」的问题：
 - 不存在的路由 → 404 + 统一错误结构
 - `/openapi.json` 正确生成完整 spec
 - `seed.ts` 在无数据库时给出清晰错误（`P1001 无法连接`），不会误报配置问题
+- RLS：跨租户 SELECT 返回 0 行、DELETE/UPDATE 影响 0 行、INSERT 被拒绝
+- 无租户上下文时任何租户表都读不到数据
 
-### 建模阶段修掉的一个真实缺陷
+### 验证过程中修掉的真实缺陷
 
-**可空列参与唯一约束导致账单算错**（详见 [05-billing §9.1](docs/05-billing-and-metering.md)）：
+这三个 bug **都不是**靠读代码发现的，而是被真实执行暴露出来的：
+
+**1. 可空列参与唯一约束导致账单算错**（详见 [05-billing §9.1](docs/05-billing-and-metering.md)）
 
 `usage_daily` 的 `@@unique([tenantId, projectId, kind, day])` 中 `projectId` 可空，
-而 PostgreSQL 视 `NULL != NULL`，导致唯一约束对租户级用量**完全失效**，
-`ON CONFLICT` 永不命中，汇总重复累加。已改用 NULL-safe 表达式索引修复，
-并加 14 条 SQL 不变量测试锁定该行为。
+PostgreSQL 视 `NULL != NULL`，唯一约束对租户级用量**完全失效**，`ON CONFLICT` 永不命中，
+汇总重复累加。已改用 NULL-safe 表达式索引，且验证脚本会**反证**旧写法确实失效。
+
+**2. `ModelPrice` 非空字段卡住价格种子**
+
+`inputPerMtok` / `outputPerMtok` 原本非空，但嵌入模型只有 embedding 价格。
+插入时只能填 0——而 0 表示「免费」，与「此概念不适用」混淆，会让对账出错。
+已改为可空，并让 `ModelPricing` 接口与成本核算正确处理缺失值。
+
+**3. `normalizeText` 破坏 Markdown 结构**
+
+原本无差别合并所有换行，会把 `## 标题\n正文` 吞成一行，
+导致 markdown 切分策略静默退化为普通切分。已改为按行判断结构语义，并补 7 条保护测试。
 
 ---
 

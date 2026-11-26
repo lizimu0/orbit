@@ -244,18 +244,56 @@ it('租户不匹配时解密失败（AAD 绑定）', () => {});
 it('decryptSecret 返回 throw', () => {});
 ```
 
-### 7.4 本次实测结果
+### 7.4 数据库层验证（不需要 Docker）
+
+CI 与很多开发机没有 Docker，但**迁移与 RLS 恰恰是最不能靠「看代码」验证的部分**。
+
+用 PGlite（PostgreSQL 编译为 WASM）跑真实 PG 语义：
+
+```bash
+pnpm --filter @orbit/db verify:db
+```
+
+它做 20 项检查，覆盖：
+
+| 类别           | 检查内容                                                           |
+| -------------- | ------------------------------------------------------------------ |
+| Schema         | Prisma 生成的 DDL 能否建表（31 张表）                              |
+| 原生 SQL       | 5 个 SQL 文件能否全部执行                                          |
+| RLS            | SELECT / INSERT / UPDATE / DELETE 四个方向的租户隔离               |
+| 隔离正确性     | 跨租户 DELETE 必须影响 0 行、UPDATE 必须影响 0 行、INSERT 必须报错 |
+| append-only    | `audit_logs` / `usage_events` 的改写必须被触发器拒绝               |
+| NULL-safe 约束 | UPSERT 累加正确，并**反证**旧写法确实失效                          |
+| 索引与种子     | HNSW 索引、FORCE RLS 覆盖表数、套餐与价格种子                      |
+
+**关键坑（已踩）**：RLS 要生效，连接用户必须是非超级用户。超级用户（含表 owner）会绕过所有策略。
+脚本里专门创建 `orbit_app`（`NOSUPERUSER NOBYPASSRLS`）并用 `SET ROLE` 切换。
+
+**它不验证什么**：性能与索引选择（需要真实数据量 + `EXPLAIN`）、并发与锁行为、
+`pg_trgm` / `pg_stat_statements`（PGlite 不提供这两个扩展）。
+
+**这条路线的价值**：本项目的两个真实 bug —— 可空列唯一约束失效、`ModelPrice` 非空字段卡住种子数据 ——
+都是它发现的，而不是类型检查或单元测试。
+
+### 7.5 测试的优先级
+
+按「出错代价 × 出错概率」排序：
+
+1. **计费与成本核算** —— 错了是真金白银
+2. **加密** —— 错了是数据泄露
+3. **数据库层（迁移 / RLS / 约束）** —— 错了是静默错误，最难发现
+4. **网关的降级与重试** —— 错了难复现
+5. **切分与检索** —— 错了是质量问题，可迭代
+
+### 7.6 本次实测结果
 
 ```
-Test Files  5 passed (5)
-     Tests  98 passed (98)
+单元测试   116 passed
+SQL 不变量  14 条（静态检查 schema 与 SQL 一致性）
+数据库验证  20 项全部通过（真实 PG 语义）
+typecheck  10/10
+lint       0 error
 ```
-
-覆盖：crypto（加密/篡改/上下文绑定）、rag（切分/归一化/RRF/去重/预算）、
-llm pricing（成本/缓存/边界）、llm gateway（重试/降级/流式/遥测）。
-
-**测试发现过真实 bug**：`normalizeText` 原本无差别合并所有换行，
-会破坏 Markdown 标题结构，导致 markdown 切分策略静默失效。已修复并补了 7 条结构保护测试。
 
 ---
 

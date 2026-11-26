@@ -455,13 +455,17 @@ model ModelRoute {
   @@map("model_routes")
 }
 
-/// 平台级价格表（USD / 1M tokens 等），用于成本核算。按 effectiveFrom 取最新。
+/// 平台级价格表（USD / 1M tokens），用于成本核算。按 effectiveFrom 取最新。
+///
+/// 为什么 input/output 可空：嵌入模型只有 `embeddingPerMtok`，没有对话价格。
+/// 早先设为非空，插入嵌入模型价格时只能填 0 —— 而 0 表示「免费」，
+/// NULL 才表示「此概念不适用」，两者混淆会让成本核算与对账出错。
 model ModelPrice {
   id             String   @id @default(cuid())
   provider       ProviderKind
   model          String
-  inputPerMtok   Decimal  @map("input_per_mtok") @db.Decimal(18, 6)
-  outputPerMtok  Decimal  @map("output_per_mtok") @db.Decimal(18, 6)
+  inputPerMtok   Decimal? @map("input_per_mtok") @db.Decimal(18, 6)
+  outputPerMtok  Decimal? @map("output_per_mtok") @db.Decimal(18, 6)
   cachedPerMtok  Decimal? @map("cached_per_mtok") @db.Decimal(18, 6)
   embeddingPerMtok Decimal? @map("embedding_per_mtok") @db.Decimal(18, 6)
   effectiveFrom  DateTime @map("effective_from") @db.Timestamptz(3)

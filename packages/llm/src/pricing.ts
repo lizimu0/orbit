@@ -50,11 +50,16 @@ export function computeCompletionCost(
 
   const cached = Math.min(usage.cachedInputTokens ?? 0, usage.inputTokens);
   const uncached = Math.max(usage.inputTokens - cached, 0);
-  const cachedRate = pricing.cachedPerMtok ?? pricing.inputPerMtok;
 
-  const inputCost = (uncached / 1_000_000) * pricing.inputPerMtok;
+  // 价格字段可选（嵌入模型没有 input/output 价）。缺失按 0 计，但要注意：
+  // 这是「该模型不按此维度计费」，不是「免费」——真正的免费应显式写 0。
+  const inputRate = pricing.inputPerMtok ?? 0;
+  const cachedRate = pricing.cachedPerMtok ?? inputRate;
+  const outputRate = pricing.outputPerMtok ?? 0;
+
+  const inputCost = (uncached / 1_000_000) * inputRate;
   const cachedCost = (cached / 1_000_000) * cachedRate;
-  const outputCost = (usage.outputTokens / 1_000_000) * pricing.outputPerMtok;
+  const outputCost = (usage.outputTokens / 1_000_000) * outputRate;
 
   // 保留 6 位小数，与 Decimal(18,6) 对齐，避免浮点尾差累积
   return roundUsd(inputCost + cachedCost + outputCost);
@@ -65,6 +70,8 @@ export function computeEmbeddingCost(
   pricing: ModelPricing | null | undefined,
 ): number {
   if (!pricing) return 0;
+  // 嵌入模型若误配了对话价格而漏了嵌入价格，说明是配置错误：
+  // 返回 0 而不是拿 inputPerMtok 顶替，避免把错误的单价算进账单。
   const rate = pricing.embeddingPerMtok ?? 0;
   return roundUsd((inputTokens / 1_000_000) * rate);
 }

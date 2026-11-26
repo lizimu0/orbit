@@ -68,6 +68,37 @@ describe('computeCompletionCost', () => {
     expect(computeCompletionCost({ inputTokens: 1000, outputTokens: 1000 }, undefined)).toBe(0);
   });
 
+  it('价格字段可选：只有嵌入价时不影响对话成本计算', () => {
+    // 嵌入模型的价格行没有 input/output 价（DB 里是 NULL，不是 0）
+    const embeddingOnly = { embeddingPerMtok: 0.02 };
+    expect(computeCompletionCost({ inputTokens: 1_000_000, outputTokens: 0 }, embeddingOnly)).toBe(
+      0,
+    );
+  });
+
+  it('缺少 cachedPerMtok 时 cached 按 inputPerMtok 计（不少收）', () => {
+    const price = { inputPerMtok: 4 };
+    const cost = computeCompletionCost(
+      { inputTokens: 1_000_000, outputTokens: 0, cachedInputTokens: 1_000_000 },
+      price,
+    );
+    expect(cost).toBeCloseTo(4, 6);
+  });
+
+  it('缺少 outputPerMtok 时输出不计费，但输入照常计费', () => {
+    const cost = computeCompletionCost(
+      { inputTokens: 1_000_000, outputTokens: 500_000 },
+      { inputPerMtok: 2 },
+    );
+    expect(cost).toBeCloseTo(2, 6);
+  });
+
+  it('空价格对象（全字段缺失）返回 0 而不是 NaN', () => {
+    const cost = computeCompletionCost({ inputTokens: 1000, outputTokens: 1000 }, {});
+    expect(cost).toBe(0);
+    expect(Number.isNaN(cost)).toBe(false);
+  });
+
   it('零用量返回 0', () => {
     expect(computeCompletionCost({ inputTokens: 0, outputTokens: 0 }, pricing)).toBe(0);
   });
