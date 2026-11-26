@@ -177,7 +177,12 @@ async function main(): Promise<void> {
         throw new Error('unused');
       },
       async *stream() {
-        const meta = { alias: 'smart', provider: 'openai' as const, model: 'gpt-4o-mini' };
+        const meta = {
+          alias: 'smart',
+          provider: 'openai' as const,
+          model: 'gpt-4o-mini',
+          credentialLabel: 'platform:openai',
+        };
         yield { type: 'text' as const, delta: '根据', ...meta };
         yield { type: 'text' as const, delta: '退款政策', ...meta };
         yield { type: 'usage' as const, usage: { inputTokens: 120, outputTokens: 18 }, ...meta };

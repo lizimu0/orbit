@@ -242,6 +242,11 @@ export interface GatewayCompletion extends CompletionResult {
   /** 实际命中的逻辑别名 */
   alias: string;
   provider: ProviderKind;
+  /**
+   * 凭据来源标识（`platform:*` 或 `tenant:*`）。
+   * 账单据此决定是否收模型费 —— BYO 由客户直接付给供应商，平台不该再收一遍。
+   */
+  credentialLabel: string;
   /** 成本（USD），无价格表时为 0 */
   costUsd: number;
   /** 第几次尝试成功（从 1 开始） */
@@ -260,7 +265,18 @@ export interface LlmGateway {
     alias: string,
     request: Omit<CompletionRequest, 'model'>,
     signal?: AbortSignal,
-  ): AsyncIterable<StreamChunk & { alias: string; provider: ProviderKind; model: string }>;
+  ): AsyncIterable<
+    StreamChunk & {
+      alias: string;
+      provider: ProviderKind;
+      model: string;
+      /**
+       * 凭据来源标识。计费必须据此区分 BYO 与平台承担——
+       * 流式路径也要带，否则账单会把 BYO 调用按平台收费。
+       */
+      credentialLabel: string;
+    }
+  >;
   embed(
     alias: string,
     input: string[],

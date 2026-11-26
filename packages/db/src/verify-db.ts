@@ -273,13 +273,13 @@ async function main(): Promise<void> {
     console.log('\n— NULL-safe 唯一约束 —');
     await asTenant('tA');
     await db.exec(
-      `INSERT INTO usage_daily (id,tenant_id,project_id,kind,day,quantity,cost_usd,updated_at)
-       VALUES ('u1','tA',NULL,'LLM_INPUT_TOKENS','2026-01-01',100,1.5,now())`,
+      `INSERT INTO usage_daily (id,tenant_id,project_id,kind,credential_source,day,quantity,cost_usd,updated_at)
+       VALUES ('u1','tA',NULL,'LLM_INPUT_TOKENS','PLATFORM','2026-01-01',100,1.5,now())`,
     );
     await db.exec(
-      `INSERT INTO usage_daily (id,tenant_id,project_id,kind,day,quantity,cost_usd,updated_at)
-       VALUES ('u2','tA',NULL,'LLM_INPUT_TOKENS','2026-01-01',50,0.5,now())
-       ON CONFLICT (tenant_id, COALESCE(project_id,''), kind, day)
+      `INSERT INTO usage_daily (id,tenant_id,project_id,kind,credential_source,day,quantity,cost_usd,updated_at)
+       VALUES ('u2','tA',NULL,'LLM_INPUT_TOKENS','PLATFORM','2026-01-01',50,0.5,now())
+       ON CONFLICT (tenant_id, COALESCE(project_id,''), kind, credential_source, day)
        DO UPDATE SET quantity = usage_daily.quantity + EXCLUDED.quantity,
                      cost_usd = usage_daily.cost_usd + EXCLUDED.cost_usd,
                      updated_at = now()`,
@@ -342,6 +342,31 @@ async function main(): Promise<void> {
        JOIN pg_namespace n ON n.oid=c.relnamespace
        WHERE n.nspname='public' AND c.relrowsecurity AND c.relforcerowsecurity`,
     );
+    // --- 凭据来源计费（曾导致 BYO 客户被重复收费） ---
+    const credCols = await q<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_name IN ('usage_events','usage_daily') AND column_name = 'credential_source'`,
+    );
+    record('凭据来源字段已就位', credCols.length === 2, `${credCols.length}/2 张表`);
+
+    // 同一天两种来源必须能共存（否则账单会把 BYO 成本并进平台部分重复收费）
+    await asTenant('tA');
+    await db.exec(
+      `INSERT INTO usage_daily (id,tenant_id,project_id,kind,credential_source,day,quantity,cost_usd,updated_at)
+       VALUES ('uByo','tA',NULL,'LLM_INPUT_TOKENS','BYO','2026-02-01',1000,2,now())`,
+    );
+    await db.exec(
+      `INSERT INTO usage_daily (id,tenant_id,project_id,kind,credential_source,day,quantity,cost_usd,updated_at)
+       VALUES ('uPlat','tA',NULL,'LLM_INPUT_TOKENS','PLATFORM','2026-02-01',1000,1,now())`,
+    );
+    const bothSources = await q<{ c: number }>(
+      `SELECT count(*)::int AS c FROM usage_daily
+       WHERE tenant_id='tA' AND day='2026-02-01'`,
+    );
+    record('PLATFORM 与 BYO 可共存（不合并）', bothSources[0]?.c === 2, `${bothSources[0]?.c} 行`);
+
+    await asSuper();
+
     record('FORCE RLS 覆盖表数', (rlsTables[0]?.c ?? 0) >= 20, `${rlsTables[0]?.c} 张表`);
 
     // -----------------------------------------------------------------------

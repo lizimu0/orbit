@@ -126,6 +126,16 @@ export function __setChatDepsForTests(deps: ChatDeps | null): void {
   cachedPriceResolver = deps?.priceResolver ?? null;
 }
 
+/**
+ * 判断凭据是否为租户 BYO。
+ *
+ * 约定：Provider.credentialLabel 形如 	enant:xxx（BYO）或 platform:xxx（平台）。
+ * 这个约定来自 @orbit/llm 的 providers/index.ts，改动时必须同步。
+ */
+function isByoLabel(label: string): boolean {
+  return label.startsWith('tenant:');
+}
+
 // ---------------------------------------------------------------------------
 // 检索与 prompt 组装
 // ---------------------------------------------------------------------------
@@ -286,6 +296,8 @@ async function persistAssistantTurn(params: {
   model: string;
   /** 实际命中的供应商，用于价格查询（不同供应商同名模型价格可能不同） */
   provider: string;
+  /** 凭据来源标识：	enant:* 表示 BYO，不应收模型费 */
+  credentialLabel: string;
   latencyMs: number;
   aborted: boolean;
 }): Promise<void> {
@@ -336,6 +348,7 @@ async function persistAssistantTurn(params: {
             quantity: params.inputTokens,
             provider: params.provider,
             model: params.model,
+            credentialSource: isByoLabel(params.credentialLabel) ? 'BYO' : 'PLATFORM',
             idempotencyKey: `run:${params.runId}:input`,
           },
           { pricing: await getPriceResolver()(params.provider, params.model, new Date()) },
@@ -354,6 +367,7 @@ async function persistAssistantTurn(params: {
             quantity: params.outputTokens,
             provider: params.provider,
             model: params.model,
+            credentialSource: isByoLabel(params.credentialLabel) ? 'BYO' : 'PLATFORM',
             idempotencyKey: `run:${params.runId}:output`,
           },
           { pricing: await getPriceResolver()(params.provider, params.model, new Date()) },
@@ -471,6 +485,8 @@ export async function* runChat(
   // 供应商必须在流式过程中跟踪：价格表按 (provider, model) 定位，
   // 同一模型在不同供应商下价格可能不同（如 AZURE_OPENAI 与 OPENAI）。
   let providerKind = 'openai';
+  // 凭据来源：计费据此判断是否收模型费（BYO 由客户自付）
+  let credentialLabel = 'platform:unknown';
   let aborted = false;
   let failed: { code: string; message: string } | null = null;
 
@@ -488,6 +504,7 @@ export async function* runChat(
     for await (const chunk of stream) {
       model = chunk.model;
       providerKind = chunk.provider;
+      credentialLabel = chunk.credentialLabel;
       if (chunk.type === 'text') {
         text += chunk.delta;
         yield { type: 'token', delta: chunk.delta };
@@ -521,6 +538,7 @@ export async function* runChat(
       outputTokens,
       model,
       provider: providerKind,
+      credentialLabel,
       latencyMs: Date.now() - startedAt,
       aborted: aborted || failed !== null,
     });

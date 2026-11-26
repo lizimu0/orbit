@@ -146,6 +146,86 @@ describe('可空列唯一约束（曾导致账单错误的真实 bug）', () => 
   });
 });
 
+describe('凭据来源计费（曾导致 BYO 客户被重复收费的真实 bug）', () => {
+  const sqlFiles = readAllSql();
+
+  it('schema 定义了 CredentialSource 枚举', () => {
+    const schema = readSchema();
+    expect(schema, '缺少 CredentialSource 枚举，账单无法区分平台承担与客户自付').toMatch(
+      /enum CredentialSource\s*\{[\s\S]*?PLATFORM[\s\S]*?BYO[\s\S]*?\}/,
+    );
+  });
+
+  it('usage_events 与 usage_daily 都带 credentialSource', () => {
+    const schema = readSchema();
+    // 事实表与汇总表都要有：只有事实表的话账单汇总时拿不到来源
+    const matches = schema.match(/credentialSource\s+CredentialSource/g) ?? [];
+    expect(
+      matches.length,
+      'usage_events 与 usage_daily 都必须有 credentialSource 字段',
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it('usage_daily 的函数唯一索引包含 credential_source', () => {
+    // 这是本 bug 的核心：索引不含来源维度时，PLATFORM 与 BYO 会被合并成一行，
+    // 账单按「全部平台承担」收费 → BYO 客户被重复收钱。
+    const found = sqlFiles.some((f) =>
+      /CREATE UNIQUE INDEX[\s\S]*?usage_daily[\s\S]*?COALESCE\(project_id,\s*''\)[\s\S]*?credential_source[\s\S]*?day/i.test(
+        f.content,
+      ),
+    );
+    expect(
+      found,
+      'usage_daily 的唯一索引必须同时包含 COALESCE(project_id) 与 credential_source，' +
+        '否则两种来源被合并、BYO 部分被重复收费（见 07_credential_source_billing.sql）',
+    ).toBe(true);
+  });
+
+  it('schema 的唯一约束与 SQL 索引一致（两处必须同步）', () => {
+    const schema = readSchema();
+    // Prisma 侧约束变了但 SQL 索引没跟上 → ON CONFLICT 失效 → 汇总重复累加
+    expect(schema).toMatch(/@@unique\(\[tenantId, projectId, kind, credentialSource, day\]\)/);
+  });
+
+  it('usage-rollup 的 ON CONFLICT 目标与索引完全一致', () => {
+    const rollup = readFileSync(
+      join(here, '..', '..', '..', 'apps', 'worker', 'src', 'processors', 'usage-rollup.ts'),
+      'utf8',
+    );
+    // ON CONFLICT 的表达式必须与索引定义逐字一致，否则永不命中
+    expect(
+      rollup,
+      'usage-rollup 的 ON CONFLICT 必须包含 credential_source，否则 ON CONFLICT 不命中',
+    ).toMatch(
+      /ON CONFLICT \(tenant_id, COALESCE\(project_id,\s*''\), kind, credential_source, day\)/,
+    );
+  });
+
+  it('提供按来源拆分的视图（账单口径单一真相）', () => {
+    const found = sqlFiles.some((f) =>
+      /CREATE OR REPLACE VIEW app\.usage_cost_by_source/i.test(f.content),
+    );
+    expect(
+      found,
+      '账单/仪表盘/对账都要按来源拆分，三处各写 SQL 必然漂移，需要一个视图统一口径',
+    ).toBe(true);
+  });
+
+  it('credentialSource 有默认值（历史数据兼容）', () => {
+    const found = sqlFiles.some(
+      (f) =>
+        /ADD COLUMN IF NOT EXISTS credential_source[\s\S]*?DEFAULT 'PLATFORM'/i.test(f.content) ||
+        /ALTER TABLE usage_daily[\s\S]*?credential_source[\s\S]*?DEFAULT 'PLATFORM'/i.test(
+          f.content,
+        ),
+    );
+    expect(
+      found,
+      '加字段前已存在的用量记录没有来源信息，必须默认 PLATFORM（与当时计费口径一致）',
+    ).toBe(true);
+  });
+});
+
 describe('索引脚本', () => {
   const sqlFiles = readAllSql();
 

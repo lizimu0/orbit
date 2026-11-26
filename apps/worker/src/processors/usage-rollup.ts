@@ -29,6 +29,7 @@ interface AggregatedRow {
   tenant_id: string;
   project_id: string | null;
   kind: string;
+  credential_source: string;
   day: string;
   quantity: string;
   cost_usd: string;
@@ -55,13 +56,14 @@ export async function usageRollupProcessor(job: Job<UsageRollupJob>): Promise<vo
           ue.tenant_id,
           ue.project_id,
           ue.kind::text AS kind,
+          ue.credential_source::text AS credential_source,
           to_char(date_trunc('day', ue.occurred_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
           SUM(ue.quantity)::text AS quantity,
           SUM(ue.cost_usd)::text AS cost_usd,
           MAX(ue.created_at) AS max_created_at
         FROM usage_events ue
         WHERE ue.created_at >= ${from} AND ue.created_at < ${to}
-        GROUP BY 1, 2, 3, 4
+        GROUP BY 1, 2, 3, 4, 5
       `,
     { timeoutMs: 120_000 },
   );
@@ -76,23 +78,23 @@ export async function usageRollupProcessor(job: Job<UsageRollupJob>): Promise<vo
     async (tx) => {
       for (const row of rows) {
         await tx.$executeRaw`
-          INSERT INTO usage_daily (id, tenant_id, project_id, kind, day, quantity, cost_usd, updated_at)
+          INSERT INTO usage_daily (id, tenant_id, project_id, kind, credential_source, day, quantity, cost_usd, updated_at)
           VALUES (
             gen_random_uuid()::text,
             ${row.tenant_id},
             ${row.project_id},
             ${row.kind}::usage_kind,
+            ${row.credential_source}::credential_source,
             ${row.day}::date,
             ${row.quantity}::numeric,
             ${row.cost_usd}::numeric,
             now()
           )
-          -- ⚠️ 必须用 NULL-safe 的表达式作为冲突目标。
-          -- project_id 可空，而 PostgreSQL 的 UNIQUE 把 NULL 视为互不相等，
-          -- 所以 ON CONFLICT (tenant_id, project_id, kind, day) 对 NULL 行**永不命中**，
-          -- 每次都会插入新行，汇总被重复累加 → 账单算错。
-          -- 对应的唯一索引见 prisma/sql/05_usage_daily_null_fix.sql。
-          ON CONFLICT (tenant_id, COALESCE(project_id, ''), kind, day)
+          -- ⚠️ 冲突目标必须与唯一索引**完全一致**，两处约束同时影响它：
+          --   1. project_id 可空 → 必须用 COALESCE（见 05 号文件）
+          --   2. 凭据来源必须区分 → 否则 PLATFORM 与 BYO 被合并、重复收费（见 07 号文件）
+          -- 对应的唯一索引见 prisma/sql/05_usage_daily_null_fix.sql 与 07。
+          ON CONFLICT (tenant_id, COALESCE(project_id, ''), kind, credential_source, day)
           DO UPDATE SET
             quantity = usage_daily.quantity + EXCLUDED.quantity,
             cost_usd = usage_daily.cost_usd + EXCLUDED.cost_usd,

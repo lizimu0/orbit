@@ -146,6 +146,15 @@ export interface RecordUsageParams {
   quantity: number;
   provider?: string | null;
   model?: string | null;
+  /**
+   * 凭据来源：决定这笔成本由谁承担。
+   *
+   * 默认 PLATFORM（平台密钥）。写入 BYO 时必须显式传入，
+   * 否则账单会按平台承担来算 —— 客户被重复收费。
+   */
+  credentialSource?: 'PLATFORM' | 'BYO';
+  /** 实际使用的 BYO 凭据 id（可追溯） */
+  providerCredentialId?: string | null;
   /** 幂等键：同一次运行的重试不能重复计费 */
   idempotencyKey: string;
   occurredAt?: Date;
@@ -250,6 +259,12 @@ export async function recordUsageEvent(
         ...(params.runId ? { runId: params.runId } : {}),
         idempotencyKey: params.idempotencyKey,
         metadata: { priced: cost.priced } as never,
+        // 凭据来源：决定账单是否对这笔成本加价。
+        // 缺省 PLATFORM —— 与 schema 默认值一致。
+        credentialSource: params.credentialSource ?? 'PLATFORM',
+        ...(params.providerCredentialId
+          ? { providerCredentialId: params.providerCredentialId }
+          : {}),
         ...(params.occurredAt ? { occurredAt: params.occurredAt } : {}),
       },
     ],

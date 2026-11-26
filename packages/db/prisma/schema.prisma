@@ -773,6 +773,22 @@ model Message {
 // 计量与计费
 // =============================================================================
 
+/// 凭据来源：决定这次调用的成本由谁承担。
+///
+/// 为什么不是布尔 isByo：
+///   1. 语义更清晰（`BYO` 一眼看出是「租户自带」）；
+///   2. 将来可能多出 PLATFORM_ENTERPRISE（平台为企业客户采购的专属额度），
+///      布尔值无法表达第三种来源；
+///   3. 计费逻辑直接按枚举分支，不需要 `if (isByo) ... else if (isByoPool)` 这种猜测。
+enum CredentialSource {
+  /// 平台密钥：平台承担成本，按倍率向客户收费
+  PLATFORM
+  /// 租户自带密钥（BYO）：成本由客户直接付给供应商，平台**不收模型费**
+  BYO
+
+  @@map("credential_source")
+}
+
 /// 追加写入的计量事实表。idempotencyKey 保证重试不重复计费。
 /// 规模上去后按 occurredAt 月度分区（见 docs/05-billing-and-metering.md）。
 model UsageEvent {
@@ -786,6 +802,11 @@ model UsageEvent {
   costUsd        Decimal   @default(0) @map("cost_usd") @db.Decimal(18, 6)
   provider       String?
   model          String?
+  /// 凭据来源：账单按此区分「平台承担」与「客户自付」
+  /// 历史数据（加此字段之前）一律视为 PLATFORM（默认值），与当时的计费口径一致
+  credentialSource CredentialSource @default(PLATFORM) @map("credential_source")
+  /// 实际使用的 BYO 凭据（可追溯「是哪把密钥花的钱」）
+  providerCredentialId String? @map("provider_credential_id")
   runId          String?   @map("run_id")
   /// 幂等键：run_step 维度
   idempotencyKey String    @unique @map("idempotency_key")
@@ -807,6 +828,8 @@ model UsageDaily {
   tenantId   String    @map("tenant_id")
   projectId  String?   @map("project_id")
   kind       UsageKind
+  /// 凭据来源：账单需要按来源拆分成本（BYO 部分不收模型费）
+  credentialSource CredentialSource @default(PLATFORM) @map("credential_source")
   day        DateTime  @db.Date
   quantity   Decimal   @default(0) @db.Decimal(20, 6)
   costUsd    Decimal   @default(0) @map("cost_usd") @db.Decimal(18, 6)
@@ -815,7 +838,7 @@ model UsageDaily {
   tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
-  @@unique([tenantId, projectId, kind, day])
+  @@unique([tenantId, projectId, kind, credentialSource, day])
   @@index([tenantId, day])
   @@map("usage_daily")
 }

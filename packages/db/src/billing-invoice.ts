@@ -126,18 +126,34 @@ export async function generateInvoice(
   const tenant = await loadTenantBillingRow(tenantId);
   if (!tenant) return { created: false, reason: '租户不存在' };
 
-  // --- 3) 汇总用量 ---
+  // --- 3) 汇总用量（按凭据来源拆分） ---
+  //
+  // 为什么必须按来源拆分：BYO 客户自己买了 token，平台不能再收一遍模型费。
+  // 拆分后账单只对 PLATFORM 部分加价——这是本轮修复的核心。
   const usage = await withTenant(tenantId, async (tx) => {
-    const byKind = await tx.usageDaily.groupBy({
-      by: ['kind'],
+    const byKindAndSource = await tx.usageDaily.groupBy({
+      by: ['kind', 'credentialSource'],
       where: { tenantId, day: { gte: period.start, lt: period.end } },
       _sum: { quantity: true, costUsd: true },
     });
 
+    const platformCostUsd = byKindAndSource
+      .filter((row) => row.credentialSource === 'PLATFORM')
+      .reduce((sum, row) => sum + Number(row._sum.costUsd ?? 0), 0);
+
+    const byoCostUsd = byKindAndSource
+      .filter((row) => row.credentialSource === 'BYO')
+      .reduce((sum, row) => sum + Number(row._sum.costUsd ?? 0), 0);
+
+    const totalCostUsd = platformCostUsd + byoCostUsd;
+
     return {
-      totalCostUsd: byKind.reduce((sum, row) => sum + Number(row._sum.costUsd ?? 0), 0),
-      byKind: byKind.map((row) => ({
+      platformCostUsd,
+      byoCostUsd,
+      totalCostUsd,
+      byKind: byKindAndSource.map((row) => ({
         kind: row.kind,
+        credentialSource: row.credentialSource,
         quantity: Number(row._sum.quantity ?? 0),
         costUsd: Number(row._sum.costUsd ?? 0),
       })),
@@ -148,10 +164,11 @@ export async function generateInvoice(
   const planTier = (tenant.plan_tier as BillingInput['planTier']) ?? 'FREE';
   const monthlyUsd = tenant.monthly_usd !== null ? Number(tenant.monthly_usd) : 0;
 
-  // TODO(M4): BYO 用量占比。当前未记录「哪次调用用了 BYO 密钥」，
-  // 先按 0 处理（全部视为平台承担）。这会让 BYO 客户被多收模型费——
-  // 已知缺陷，需要在 usage_events 增加 provider_credential_id 后修正。
   const overrides = (tenant.overrides ?? {}) as { overagePerMtokUsd?: number; taxRate?: number };
+
+  // BYO 占比由真实数据算出，而不是猜测。
+  // 若该周期完全没有用量，占比无意义（0 即可，账单里也不会有模型费项）。
+  const byoUsageRatio = usage.totalCostUsd > 0 ? usage.byoCostUsd / usage.totalCostUsd : 0;
 
   const calculation = calculateInvoice({
     planTier,
@@ -159,7 +176,7 @@ export async function generateInvoice(
     seats: Number(tenant.seats),
     markupMultiplier: DEFAULT_MARKUP[planTier] ?? 2.2,
     modelCostUsd: usage.totalCostUsd,
-    byoUsageRatio: 0,
+    byoUsageRatio,
     ...(overrides.overagePerMtokUsd !== undefined
       ? { overagePerMtokUsd: overrides.overagePerMtokUsd }
       : {}),

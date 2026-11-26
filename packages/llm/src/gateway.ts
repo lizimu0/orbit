@@ -175,6 +175,7 @@ export class DefaultLlmGateway implements LlmGateway {
             ...result,
             alias,
             provider: candidate.provider,
+            credentialLabel: provider.credentialLabel,
             costUsd,
             attempts: attemptCounter,
             latencyMs: Date.now() - startedAt,
@@ -240,7 +241,9 @@ export class DefaultLlmGateway implements LlmGateway {
     alias: string,
     request: Omit<CompletionRequest, 'model'>,
     signal?: AbortSignal,
-  ): AsyncIterable<StreamChunk & { alias: string; provider: ProviderKind; model: string }> {
+  ): AsyncIterable<
+    StreamChunk & { alias: string; provider: ProviderKind; model: string; credentialLabel: string }
+  > {
     const candidates = this.candidatesFor(alias);
     let lastError: unknown;
 
@@ -273,7 +276,13 @@ export class DefaultLlmGateway implements LlmGateway {
             }
           }
           if (chunk.type === 'text' || chunk.type === 'tool_call') emitted = true;
-          yield { ...chunk, alias, provider: candidate.provider, model: candidate.model };
+          yield {
+            ...chunk,
+            alias,
+            provider: candidate.provider,
+            model: candidate.model,
+            credentialLabel: provider.credentialLabel,
+          };
         }
 
         const pricing = await this.pricingFor(candidate.provider, candidate.model);
