@@ -5,7 +5,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { MAX_UPLOAD_BYTES } from '../../lib/storage.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
 import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 import { deleteDocument, uploadDocument } from './service.js';
 
@@ -28,7 +28,7 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/knowledge-bases/:knowledgeBaseId/documents',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('documents:write')],
       schema: {
         tags: ['documents'],
         summary: '上传文档到知识库',
@@ -100,7 +100,7 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/knowledge-bases/:knowledgeBaseId/documents',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('documents:read')],
       schema: {
         tags: ['documents'],
         summary: '知识库下的文档列表',
@@ -177,7 +177,7 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
   router.delete(
     '/documents/:documentId',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('documents:write')],
       schema: {
         tags: ['documents'],
         summary: '删除文档',

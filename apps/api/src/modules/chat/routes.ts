@@ -4,7 +4,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { NotFoundError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
 import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 import { chatBodySchema } from './schemas.js';
 import { assertGatewayConfigured, runChat } from './service.js';
@@ -45,7 +45,7 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/chat',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('chat:write')],
       schema: {
         tags: ['chat'],
         summary: '问答（默认流式 SSE）',

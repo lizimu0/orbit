@@ -8,7 +8,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError, ConflictError, NotFoundError } from '../../lib/errors.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
 import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 
 /**
@@ -69,7 +69,7 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/knowledge-bases',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('knowledge-bases:read')],
       schema: {
         tags: ['knowledge-bases'],
         summary: '知识库列表',
@@ -217,7 +217,7 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/knowledge-bases/:knowledgeBaseId',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('knowledge-bases:read')],
       schema: {
         tags: ['knowledge-bases'],
         summary: '知识库详情',
