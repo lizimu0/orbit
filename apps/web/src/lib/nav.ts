@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   ListChecks,
   MessageSquare,
+  Receipt,
   Settings,
 } from 'lucide-react';
 
@@ -19,6 +20,7 @@ export interface NavItem {
     | '/agents'
     | '/runs'
     | '/usage'
+    | '/billing'
     | '/settings';
   label: string;
   icon: LucideIcon;
@@ -39,6 +41,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { href: '/knowledge', label: '知识库', icon: Database, ready: true },
   { href: '/agents', label: 'Agent', icon: Bot, ready: true },
   { href: '/runs', label: '运行记录', icon: ListChecks, ready: true },
-  { href: '/usage', label: '用量', icon: BarChart3, ready: false },
+  { href: '/usage', label: '用量', icon: BarChart3, ready: true },
+  { href: '/billing', label: '账单', icon: Receipt, ready: true },
   { href: '/settings', label: '设置', icon: Settings, ready: false },
 ] as const;

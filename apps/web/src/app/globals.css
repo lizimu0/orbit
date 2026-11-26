@@ -33,8 +33,28 @@
   --color-border: #e2e8f0;
   --color-ring: #6366f1;
 
+  /* 语义色：页面层（apps/web）大量使用，必须与 @orbit/ui 的设计语言对齐。
+     缺这些 token 时 Tailwind 会静默丢掉对应工具类，
+     表现是「按钮没有主色、危险提示与普通文字同色」——很难发现有错。
+     TODO: 应把这些下沉到 @orbit/ui 的共享样式，避免每个 app 各定义一份。 */
+  --color-primary: #4f46e5;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f1f5f9;
+  --color-secondary-foreground: #0f172a;
+  --color-accent: #eef2ff;
+  --color-accent-foreground: #312e81;
+  --color-destructive: #dc2626;
+  --color-destructive-foreground: #ffffff;
+  --color-card: #ffffff;
+  --color-card-foreground: #0f172a;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #0f172a;
+  --color-input: #e2e8f0;
+
   --radius-card: 0.875rem;
   --radius-panel: 1rem;
+  --radius-md: 0.5rem;
+  --radius-sm: 0.375rem;
 }
 
 @layer base {
