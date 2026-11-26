@@ -428,6 +428,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
         id: true,
         projectId: true,
         input: true,
+        output: true,
         agentVersionId: true,
         agentVersion: { select: { graph: true, config: true, systemPrompt: true } },
       },
@@ -457,6 +458,21 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
 
   // run_steps 的记录与引擎执行解耦：引擎只返回步骤列表，
   // 这里统一落库（避免每个节点执行器都要关心 DB 结构）。
+  // 恢复模式：job 里带 resumeFromNodeId 说明这是审批通过后的续跑。
+  // 快照存在 run.output.resume 里（挂起时写入），必须读回才能还原表达式作用域。
+  const resumeSnapshot = readResumeSnapshot(run.output);
+  const resumeMode = job.data.resumeFromNodeId !== undefined;
+
+  if (resumeMode && !resumeSnapshot) {
+    await failRun(
+      tenantId,
+      runId,
+      'RESUME_SNAPSHOT_MISSING',
+      '找不到挂起时的执行快照，无法恢复。请重新发起运行。',
+    );
+    return;
+  }
+
   const result = await executeGraph(
     graph,
     run.input,
@@ -466,7 +482,19 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
       await persistStep(tenantId, runId, node, execution);
       return execution;
     },
-    { maxSteps },
+    {
+      maxSteps,
+      ...(resumeMode && resumeSnapshot && job.data.resumeFromNodeId
+        ? {
+            resume: {
+              fromNodeId: job.data.resumeFromNodeId,
+              steps: resumeSnapshot.steps,
+              vars: resumeSnapshot.vars,
+              input: resumeSnapshot.input,
+            },
+          }
+        : {}),
+    },
   );
 
   // 汇总成本与用量：把节点级 usage 累加到 run 上
@@ -509,6 +537,20 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
         output: {
           finalSteps: result.steps.map((s) => s.nodeId),
           vars: result.variables.vars,
+          // 挂起时保存**完整快照**：恢复执行需要它还原表达式作用域。
+          // 只保存 nextNodeId 不够——没有 steps 的话，
+          // 恢复后所有 `steps.xxx` 引用都是 undefined，条件判断会全错。
+          ...(result.status === 'awaiting_approval'
+            ? {
+                resume: {
+                  awaitingNodeId: result.awaitingNodeId ?? null,
+                  nextNodeId: result.nextNodeId ?? null,
+                  steps: result.variables.steps,
+                  vars: result.variables.vars,
+                  input: result.variables.input,
+                },
+              }
+            : {}),
         } as never,
       },
     });
@@ -545,6 +587,51 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
     { status: result.status, steps: result.steps.length, costUsd: totals.costUsd },
     'agent-run 结束',
   );
+}
+
+// ---------------------------------------------------------------------------
+// 恢复快照
+// ---------------------------------------------------------------------------
+
+interface ResumeSnapshot {
+  steps: Record<string, unknown>;
+  vars: Record<string, unknown>;
+  input: unknown;
+}
+
+/**
+ * 从 run.output 读取恢复快照。
+ *
+ * 为什么用 output 字段而不是新建表：
+ *   快照只在「挂起 → 恢复」之间有效，属于运行状态而非业务数据。
+ *   放进 output 里避免了为新状态加一张表与一次迁移。
+ *   缺点是不便于查询——但我们不需要按快照内容查询。
+ *
+ * 格式校验必须严格：output 是 JSONB，可能是任何形状（历史版本、手工修改）。
+ * 结构不对就当作「没有快照」，让调用方失败而不是带着残缺状态继续跑。
+ */
+function readResumeSnapshot(output: unknown): ResumeSnapshot | null {
+  if (!output || typeof output !== 'object') return null;
+
+  const resume = (output as { resume?: unknown }).resume;
+  if (!resume || typeof resume !== 'object') return null;
+
+  const candidate = resume as {
+    steps?: unknown;
+    vars?: unknown;
+    input?: unknown;
+  };
+
+  if (!candidate.steps || typeof candidate.steps !== 'object') return null;
+
+  return {
+    steps: candidate.steps as Record<string, unknown>,
+    vars: (candidate.vars && typeof candidate.vars === 'object' ? candidate.vars : {}) as Record<
+      string,
+      unknown
+    >,
+    input: candidate.input,
+  };
 }
 
 // ---------------------------------------------------------------------------

@@ -200,6 +200,19 @@ export interface EngineOptions {
   maxSteps?: number;
   /** 单个边链的循环上限（当边未声明 maxIterations 时的默认值） */
   defaultMaxIterations?: number;
+  /**
+   * 恢复执行：从挂起的审批节点之后继续。
+   *
+   * 必须提供快照（steps / vars / input），否则表达式作用域会是空的，
+   * 后续节点的条件判断会全部失败。
+   */
+  resume?: {
+    /** 从哪个节点开始执行（审批节点的出边目标） */
+    fromNodeId: string;
+    steps: Record<string, unknown>;
+    vars: Record<string, unknown>;
+    input: unknown;
+  };
 }
 
 export interface EngineStep {
@@ -216,6 +229,35 @@ export interface EngineResult {
   errorMessage?: string;
   /** 最终变量（便于排障与重放） */
   variables: RunVariables;
+  /**
+   * 挂起时：审批节点 id。
+   *
+   * 恢复执行时需要知道「从哪继续」——但注意，**不是从这个节点继续**，
+   * 而是从它的出边目标继续（审批节点本身已经执行完成了）。
+   * 所以同时给出 nextNodeId。
+   */
+  awaitingNodeId?: string;
+  /** 挂起时：审批通过后应该执行的第一个节点（审批节点的出边目标） */
+  nextNodeId?: string;
+}
+
+/**
+ * 运行快照：挂起/恢复时用于保存与还原执行状态。
+ *
+ * 为什么需要快照而不是「从头重跑」：
+ *   审批可能等待几小时，期间模型价格、上游状态都可能变。
+ *   从头重跑会产生重复的模型调用（重复计费）且结果不可复现。
+ *   保存 variables 与已执行步骤，恢复时接着跑即可。
+ */
+export interface RunSnapshot {
+  /** 已执行过的节点 id 列表（用于恢复时避免重复执行副作用） */
+  completedNodeIds: string[];
+  /** 各节点输出（恢复后可作为表达式作用域） */
+  steps: Record<string, unknown>;
+  /** 自定义变量 */
+  vars: Record<string, unknown>;
+  /** 原始输入 */
+  input: unknown;
 }
 
 const DEFAULT_MAX_STEPS = 20;
@@ -248,11 +290,33 @@ export async function executeGraph(
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
   const defaultMaxIterations = options.defaultMaxIterations ?? DEFAULT_MAX_ITERATIONS;
 
-  const variables = createVariables(input);
+  // 恢复模式：从快照还原变量，并从指定节点继续
+  const resume = options.resume;
+  const variables = resume
+    ? {
+        input: resume.input ?? input,
+        steps: { ...resume.steps },
+        vars: { ...resume.vars },
+      }
+    : createVariables(input);
+
   const steps: EngineStep[] = [];
   const edgeVisits = new Map<string, number>();
 
-  let current: GraphNode | undefined = validation.nodes.get(graph.entry);
+  // 恢复时：起始节点是「审批节点的出边目标」，而不是 entry
+  let current: GraphNode | undefined = resume?.fromNodeId
+    ? validation.nodes.get(resume.fromNodeId)
+    : validation.nodes.get(graph.entry);
+
+  if (resume?.fromNodeId && !current) {
+    return {
+      status: 'failed',
+      steps,
+      errorCode: 'RESUME_NODE_MISSING',
+      errorMessage: `恢复起点节点 ${resume.fromNodeId} 在图中不存在（图定义可能已变更）`,
+      variables,
+    };
+  }
 
   for (let stepIndex = 0; stepIndex < maxSteps && current; stepIndex += 1) {
     const node = current;
@@ -283,7 +347,18 @@ export async function executeGraph(
     variables.steps[node.id] = execution.output;
 
     if (execution.awaitingApproval) {
-      return { status: 'awaiting_approval', steps, variables };
+      // 记录挂起位置与「恢复后从哪继续」。
+      // 注意 nextNodeId 是**审批节点的出边目标**，不是审批节点本身：
+      // 审批节点已经执行完成（它的作用就是占位等待），恢复时应从下游开始，
+      // 否则会再次立即挂起，形成死循环。
+      const nextEdge = pickEdge(graph.edges, node.id, execution.branch);
+      return {
+        status: 'awaiting_approval',
+        steps,
+        variables,
+        awaitingNodeId: node.id,
+        ...(nextEdge ? { nextNodeId: nextEdge.to } : {}),
+      };
     }
 
     // 选择下一条边

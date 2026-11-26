@@ -10,6 +10,7 @@
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
     "verify:agent": "tsx src/processors/verify-agent.ts",
+    "verify:approval": "tsx src/processors/verify-approval.ts",
     "clean": "rimraf dist .turbo *.tsbuildinfo"
   },
   "dependencies": {
