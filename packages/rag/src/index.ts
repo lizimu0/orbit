@@ -24,6 +24,18 @@ export {
   type SearchRow,
 } from './db-retriever.js';
 export {
+  type ParsedDocument,
+  type ParserFn,
+  parseCsv,
+  parseHtml,
+  parseJson,
+  parseMarkdown,
+  parsePlainText,
+  resolveParser,
+  type SupportedMimeType,
+  UnsupportedFormatError,
+} from './parsers.js';
+export {
   buildContextBlock,
   dedupeChunks,
   jaccardSimilarity,

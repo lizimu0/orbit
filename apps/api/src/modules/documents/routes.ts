@@ -1,0 +1,196 @@
+import { documentSchema, listDocumentsQuerySchema } from '@orbit/contracts';
+import { withTenant } from '@orbit/db';
+import type { FastifyPluginAsync } from 'fastify';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import { z } from 'zod';
+import { AppError, NotFoundError } from '../../lib/errors.js';
+import { MAX_UPLOAD_BYTES } from '../../lib/storage.js';
+import { authenticate } from '../../middleware/auth.js';
+import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+import { deleteDocument, uploadDocument } from './service.js';
+
+const kbParamSchema = z.object({ knowledgeBaseId: z.string().min(1) });
+const docParamSchema = z.object({ documentId: z.string().min(1) });
+
+export const uploadResponseSchema = z.object({
+  documentId: z.string(),
+  /** true 表示内容重复（同 KB 内 checksum 相同），未重新入库 */
+  deduplicated: z.boolean(),
+  status: z.enum(['PENDING', 'PROCESSING', 'READY', 'FAILED']),
+});
+
+export const documentRoutes: FastifyPluginAsync = async (app) => {
+  const router = app.withTypeProvider<ZodTypeProvider>();
+
+  // -------------------------------------------------------------------------
+  // 上传
+  // -------------------------------------------------------------------------
+  router.post(
+    '/knowledge-bases/:knowledgeBaseId/documents',
+    {
+      preHandler: [authenticate, resolveTenant],
+      schema: {
+        tags: ['documents'],
+        summary: '上传文档到知识库',
+        description:
+          'multipart/form-data，字段名 `file`。单文件 ≤ 50MB。\n\n' +
+          '同知识库内相同内容（sha256）会去重：返回已有 documentId 且 `deduplicated: true`，不会重复入库。\n\n' +
+          '入库是异步的：接口返回 202 + PENDING，实际解析/切分/嵌入由 worker 完成。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: kbParamSchema,
+        response: { 202: uploadResponseSchema, 200: uploadResponseSchema },
+      },
+      config: { rateLimit: { max: 60, timeWindow: '1 hour' } },
+    },
+    async (request, reply) => {
+      const tenantId = requireTenantId(request);
+      const userId = request.auth?.userId;
+      if (!userId) throw new NotFoundError('未认证');
+
+      let part: Awaited<ReturnType<typeof request.file>>;
+      try {
+        part = await request.file();
+      } catch (error) {
+        throw new AppError(
+          'VALIDATION_FAILED',
+          `文件解析失败：${error instanceof Error ? error.message : String(error)}`,
+          422,
+        );
+      }
+
+      if (!part) {
+        throw new AppError('VALIDATION_FAILED', '缺少上传文件（字段名应为 file）', 422);
+      }
+
+      let body: Buffer;
+      try {
+        // toBuffer 会尊重 multipart 的 fileSize 限制；超限时抛错
+        body = await part.toBuffer();
+      } catch (error) {
+        throw new AppError(
+          'PAYLOAD_TOO_LARGE',
+          `文件读取失败（可能超过 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB 上限）：${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          413,
+        );
+      }
+
+      const result = await uploadDocument({
+        tenantId,
+        userId,
+        knowledgeBaseId: request.params.knowledgeBaseId,
+        fileName: part.filename ?? 'unnamed',
+        mimeType: part.mimetype ?? 'application/octet-stream',
+        body,
+      });
+
+      // 去重命中返回 200（不是新建），否则 202（已受理，待异步处理）
+      return reply.status(result.deduplicated ? 200 : 202).send({
+        documentId: result.documentId,
+        deduplicated: result.deduplicated,
+        status: result.status as 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED',
+      });
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // 列表
+  // -------------------------------------------------------------------------
+  router.get(
+    '/knowledge-bases/:knowledgeBaseId/documents',
+    {
+      preHandler: [authenticate, resolveTenant],
+      schema: {
+        tags: ['documents'],
+        summary: '知识库下的文档列表',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: kbParamSchema,
+        querystring: listDocumentsQuerySchema,
+        response: {
+          200: z.object({
+            items: z.array(documentSchema),
+            nextCursor: z.string().nullable(),
+            total: z.number().int(),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const tenantId = requireTenantId(request);
+      const { knowledgeBaseId } = request.params;
+      const { cursor, limit, status } = request.query;
+
+      return withTenant(tenantId, async (tx) => {
+        const where = {
+          tenantId,
+          knowledgeBaseId,
+          ...(status ? { status } : {}),
+        };
+
+        const [total, rows] = await Promise.all([
+          tx.document.count({ where }),
+          tx.document.findMany({
+            where,
+            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            take: limit,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: {
+              id: true,
+              name: true,
+              mimeType: true,
+              sizeBytes: true,
+              status: true,
+              errorMessage: true,
+              pageCount: true,
+              tokenCount: true,
+              indexedAt: true,
+              createdAt: true,
+            },
+          }),
+        ]);
+
+        const last = rows[rows.length - 1];
+        return {
+          items: rows.map((row) => ({
+            id: row.id,
+            name: row.name,
+            mimeType: row.mimeType,
+            sizeBytes: row.sizeBytes !== null ? Number(row.sizeBytes) : null,
+            status: row.status as 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED',
+            errorMessage: row.errorMessage,
+            pageCount: row.pageCount,
+            tokenCount: row.tokenCount,
+            indexedAt: row.indexedAt?.toISOString() ?? null,
+            createdAt: row.createdAt.toISOString(),
+          })),
+          nextCursor: rows.length === limit && last ? last.id : null,
+          total,
+        };
+      });
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // 删除
+  // -------------------------------------------------------------------------
+  router.delete(
+    '/documents/:documentId',
+    {
+      preHandler: [authenticate, resolveTenant],
+      schema: {
+        tags: ['documents'],
+        summary: '删除文档',
+        description: '级联删除 chunk 与对象存储文件。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: docParamSchema,
+        response: { 204: z.null() },
+      },
+    },
+    async (request, reply) => {
+      const tenantId = requireTenantId(request);
+      await deleteDocument({ tenantId, documentId: request.params.documentId });
+      return reply.status(204).send(null);
+    },
+  );
+};

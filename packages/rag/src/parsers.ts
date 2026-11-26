@@ -1,0 +1,365 @@
+/**
+ * 文档正文抽取。
+ *
+ * 设计原则：
+ *   1. **零外部依赖**：纯文本 / Markdown / HTML / CSV 自己解析。
+ *      PDF/DOCX 需要专门库，留到独立 PR（见 resolveParser 的抛错信息）。
+ *   2. 每个解析器返回**纯文本 + 结构化元信息**（页数、标题），
+ *      元信息会被切分器写进 chunk.metadata，用于引用回链。
+ *   3. 不在这里做清洗（normalizeText）；解析与清洗分开，
+ *      这样「解析器输出质量」与「清洗规则」可以独立测试与迭代。
+ */
+
+export interface ParsedDocument {
+  text: string;
+  /** 结构化元信息：标题、页数、行数等，会进 document.metadata */
+  metadata: Record<string, unknown>;
+  /** 解析器标识，便于排障（"是哪个解析器出的问题"） */
+  parser: string;
+}
+
+export type SupportedMimeType =
+  | 'text/plain'
+  | 'text/markdown'
+  | 'text/html'
+  | 'text/csv'
+  | 'application/json';
+
+/** 根据扩展名/mime 决定用哪个解析器 */
+export function resolveParser(mimeType: string, fileName: string): ParserFn {
+  const ext = /\.([a-z0-9]+)$/i.exec(fileName)?.[1]?.toLowerCase() ?? '';
+
+  if (mimeType === 'application/pdf' || ext === 'pdf') {
+    throw new UnsupportedFormatError(
+      'PDF 解析尚未实现。当前支持：txt / md / html / csv / json。' +
+        'PDF 需要额外依赖（如 pdf-parse），计划在下一轮加入。',
+    );
+  }
+  if (
+    mimeType.includes('officedocument.wordprocessingml') ||
+    mimeType === 'application/msword' ||
+    ext === 'docx' ||
+    ext === 'doc'
+  ) {
+    throw new UnsupportedFormatError(
+      'Word 解析尚未实现。当前支持：txt / md / html / csv / json。' +
+        'DOCX 需要额外依赖（如 mammoth），计划在下一轮加入。',
+    );
+  }
+
+  if (mimeType === 'text/html' || ext === 'html' || ext === 'htm') return parseHtml;
+  if (mimeType === 'text/markdown' || ext === 'md' || ext === 'markdown') return parseMarkdown;
+  if (mimeType === 'text/csv' || ext === 'csv') return parseCsv;
+  if (mimeType === 'application/json' || ext === 'json') return parseJson;
+  if (mimeType.startsWith('text/') || ext === 'txt') return parsePlainText;
+
+  throw new UnsupportedFormatError(
+    `不支持的文件类型：${mimeType || '(未知)'}（文件：${fileName}）。` +
+      '当前支持：txt / md / html / csv / json。',
+  );
+}
+
+export class UnsupportedFormatError extends Error {
+  readonly code = 'UNSUPPORTED_FORMAT';
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsupportedFormatError';
+  }
+}
+
+export type ParserFn = (body: Buffer, fileName: string) => ParsedDocument;
+
+// ---------------------------------------------------------------------------
+// 纯文本
+// ---------------------------------------------------------------------------
+
+export const parsePlainText: ParserFn = (body) => {
+  const text = body.toString('utf8');
+  const lines = text.split('\n').length;
+  return {
+    text,
+    metadata: { lines },
+    parser: 'plain-text',
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Markdown
+// ---------------------------------------------------------------------------
+
+/**
+ * Markdown 解析：**保留原始标记**。
+ *
+ * 为什么不去掉 `#`、`**` 等标记：
+ *   切分器的 markdown 策略依赖 `#` 来识别标题层级，剥掉标记会让它退化为普通切分。
+ *   RAG 场景下，标题路径（`产品文档 > 退款 > 时效`）对检索质量帮助很大。
+ */
+export const parseMarkdown: ParserFn = (body) => {
+  const text = body.toString('utf8');
+  const headings = [...text.matchAll(/^(#{1,6})\s+(.+)$/gm)].map((m) => ({
+    level: m[1]?.length ?? 1,
+    title: m[2]?.trim() ?? '',
+  }));
+
+  return {
+    text,
+    metadata: {
+      headingCount: headings.length,
+      firstHeading: headings[0]?.title ?? null,
+      wordCount: text.length,
+    },
+    parser: 'markdown',
+  };
+};
+
+// ---------------------------------------------------------------------------
+// HTML
+// ---------------------------------------------------------------------------
+
+/** 需要整块丢弃的标签（内容无意义或会污染检索） */
+const DROP_TAGS = ['script', 'style', 'noscript', 'iframe', 'svg', 'template'];
+
+/**
+ * HTML → 纯文本。
+ *
+ * 用正则而非解析器：为了零依赖。
+ * 这不是通用的 HTML 解析器（不处理畸形嵌套），但对「网页正文抽取」够用——
+ * 我们要的是文字内容，不是 DOM 结构。
+ *
+ * 关键处理：
+ *   - 丢 script/style（否则 JS 代码会混进向量，严重拉低质量）
+ *   - 保留标题为 Markdown `#`（让下游 markdown 切分器能识别层级）
+ *   - 块级标签转成换行，保证段落边界
+ *   - 解码常见实体
+ */
+export const parseHtml: ParserFn = (body, fileName) => {
+  let html = body.toString('utf8');
+
+  for (const tag of DROP_TAGS) {
+    html = html.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, 'gi'), '');
+  }
+
+  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ?? null;
+
+  // 标题 → Markdown 井号，保留层级信息
+  html = html.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level: string, inner: string) => {
+    const text = stripTags(inner).trim();
+    return `\n\n${'#'.repeat(Number(level))} ${text}\n\n`;
+  });
+
+  // 列表项加前缀，保留结构
+  html = html.replace(
+    /<li[^>]*>([\s\S]*?)<\/li>/gi,
+    (_m, inner: string) => `\n- ${stripTags(inner).trim()}`,
+  );
+
+  // 块级元素 → 换行
+  html = html.replace(/<\/?(p|div|section|article|br|hr|tr|table|ul|ol|blockquote)[^>]*>/gi, '\n');
+
+  const text = decodeEntities(stripTags(html))
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (text.length === 0) {
+    throw new Error(`HTML 解析后没有任何文本内容（文件：${fileName}）。可能是纯脚本渲染的页面。`);
+  }
+
+  return {
+    text,
+    metadata: {
+      title,
+      chars: text.length,
+    },
+    parser: 'html',
+  };
+};
+
+function stripTags(html: string): string {
+  return html.replace(/<[^>]+>/g, '');
+}
+
+/** 常见 HTML 实体解码（够用即可，不引第三方） */
+function decodeEntities(text: string): string {
+  const map: Record<string, string> = {
+    '&nbsp;': ' ',
+    '&amp;': '&',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+    '&apos;': "'",
+    '&mdash;': '—',
+    '&ndash;': '–',
+    '&hellip;': '…',
+  };
+  return text
+    .replace(/&[a-z]+;|&#\d+;/gi, (entity) => {
+      const named = map[entity.toLowerCase()];
+      if (named) return named;
+      const code = /^&#(\d+);$/.exec(entity)?.[1];
+      return code ? String.fromCodePoint(Number(code)) : entity;
+    })
+    .replace(/&nbsp;/g, ' ');
+}
+
+// ---------------------------------------------------------------------------
+// CSV
+// ---------------------------------------------------------------------------
+
+/**
+ * CSV → 文本。
+ *
+ * 为什么转成「每行一个 `列名: 值` 的段落」而不是保留逗号分隔：
+ *   向量化时保留原始 CSV 会让模型难以理解「这一列是什么含义」。
+ *   转成键值对后，检索「某产品的退款天数」能命中 `退款天数: 7` 这样的片段。
+ *
+ * 首行视为表头。不做类型推断——那是数据管道的事，不是 RAG 的事。
+ */
+export const parseCsv: ParserFn = (body, fileName) => {
+  const raw = body.toString('utf8').trim();
+  if (!raw) throw new Error(`CSV 文件为空：${fileName}`);
+
+  const rows = parseCsvRows(raw);
+  if (rows.length === 0) throw new Error(`CSV 解析后没有数据行：${fileName}`);
+
+  const header = rows[0] ?? [];
+  const dataRows = rows.slice(1);
+
+  // 只有表头没有数据行：这是**真实的用户错误**（常见于导出工具只导出了标题）。
+  // 必须报错而不是产出空文档——空文档会入库成 0 个 chunk，
+  // 用户以为上传成功，实际检索永远为空。
+  if (dataRows.length === 0) {
+    throw new Error(
+      `CSV 只有表头、没有数据行：${fileName}。请检查导出是否完整（表头：${header.join(', ')}）。`,
+    );
+  }
+
+  const blocks = dataRows.map((row, index) => {
+    const pairs = row.map((value, col) => {
+      const name = header[col]?.trim() || `列${col + 1}`;
+      return `${name}: ${value.trim()}`;
+    });
+    return `第 ${index + 1} 行\n${pairs.join('\n')}`;
+  });
+
+  // 所有数据行都为空（比如 `a,b\n,`）也要拒绝：没有可检索的内容
+  const nonEmpty = blocks.filter((block) => block.replace(/^第 \d+ 行\n/, '').trim().length > 0);
+  if (nonEmpty.length === 0) {
+    throw new Error(`CSV 数据行全部为空：${fileName}。没有可索引的内容。`);
+  }
+
+  return {
+    text: blocks.join('\n\n'),
+    metadata: {
+      columns: header.length,
+      rows: dataRows.length,
+      header,
+    },
+    parser: 'csv',
+  };
+};
+
+/**
+ * 简易 CSV 解析：支持引号包裹与转义引号（`""`）。
+ * 不支持多字符分隔符与自定义 quote——需要时再扩展。
+ */
+function parseCsvRows(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    const next = text[i + 1];
+
+    if (inQuotes) {
+      if (char === '"' && next === '"') {
+        field += '"';
+        i += 1;
+      } else if (char === '"') {
+        inQuotes = false;
+      } else {
+        field += char;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inQuotes = true;
+    } else if (char === ',') {
+      row.push(field);
+      field = '';
+    } else if (char === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (char !== '\r') {
+      field += char;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+// ---------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------
+
+/**
+ * JSON → 文本。
+ *
+ * 把对象展开成 `路径: 值` 的扁平列表。
+ * 直接 `JSON.stringify` 会得到一堆括号与引号，向量化后几乎不可检索。
+ */
+export const parseJson: ParserFn = (body, fileName) => {
+  let data: unknown;
+  try {
+    data = JSON.parse(body.toString('utf8'));
+  } catch (error) {
+    throw new Error(
+      `JSON 格式非法：${fileName}（${error instanceof Error ? error.message : error}）`,
+    );
+  }
+
+  const lines: string[] = [];
+  flatten('', data, lines, 0);
+
+  return {
+    text: lines.join('\n'),
+    metadata: { keys: lines.length },
+    parser: 'json',
+  };
+};
+
+const MAX_JSON_DEPTH = 20;
+const MAX_JSON_LINES = 20_000;
+
+function flatten(prefix: string, value: unknown, out: string[], depth: number): void {
+  if (out.length >= MAX_JSON_LINES) return;
+  if (depth > MAX_JSON_DEPTH) {
+    out.push(`${prefix}: (嵌套过深，已截断)`);
+    return;
+  }
+
+  if (value === null || value === undefined) {
+    out.push(`${prefix}: null`);
+  } else if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      flatten(`${prefix}[${index}]`, item, out, depth + 1);
+    }
+  } else if (typeof value === 'object') {
+    for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+      flatten(prefix ? `${prefix}.${key}` : key, inner, out, depth + 1);
+    }
+  } else {
+    out.push(`${prefix}: ${String(value)}`);
+  }
+}

@@ -17,6 +17,7 @@
     "@orbit/db": "workspace:*",
     "@orbit/llm": "workspace:*",
     "@orbit/rag": "workspace:*",
+    "@orbit/storage": "workspace:*",
     "@prisma/client": "^6.16.2",
     "bullmq": "^5.58.5",
     "ioredis": "^5.8.1",

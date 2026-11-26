@@ -1,8 +1,10 @@
+import { join } from 'node:path';
 import { prisma, withTenant } from '@orbit/db';
 import { createGateway, type LlmGateway } from '@orbit/llm';
-import { chunkDocument, normalizeText } from '@orbit/rag';
+import { InMemoryStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
+import { prepareChunks } from './ingest-pipeline.js';
 
 /**
  * 文档入库流水线。
@@ -40,20 +42,30 @@ const MAX_PARSE_BYTES = 50 * 1024 * 1024;
 const PLATFORM_EMBEDDING_DIMENSIONS = 1536;
 
 let gateway: LlmGateway | null = null;
+let storage: ObjectStorage | null = null;
+
+/**
+ * 对象存储单例。与 apps/api/src/lib/storage.ts 的选择逻辑保持一致——
+ * 两边驱动不一致会导致「API 写进去、worker 读不到」，这是常见部署事故。
+ */
+function getStorage(): ObjectStorage {
+  if (storage) return storage;
+  const baseDir = process.env.STORAGE_DIR ?? join(process.cwd(), '.data', 'storage');
+  storage =
+    process.env.NODE_ENV === 'test' || process.env.STORAGE_DRIVER === 'memory'
+      ? new InMemoryStorage()
+      : new LocalFileStorage(baseDir);
+  return storage;
+}
+
+/** 测试注入用 */
+export function __setStorageForTests(next: ObjectStorage | null): void {
+  storage = next;
+}
 
 function getGateway(): LlmGateway {
   gateway ??= createGateway();
   return gateway;
-}
-
-/**
- * 从对象存储取原文。
- * TODO(M1-1): 接 S3（@aws-sdk/client-s3），key 见 documents.storage_key。
- */
-async function fetchSourceText(_storageKey: string): Promise<string> {
-  throw new Error(
-    '尚未接入对象存储：请在 M1-1 中实现 fetchSourceText()（S3 GetObject + 按 mimeType 解析）',
-  );
 }
 
 export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Promise<void> {
@@ -100,31 +112,29 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
   }
 
   try {
-    // 2) 取原文
+    // 2) 取原文并解析
     if (!document.storageKey) {
       throw new Error('文档缺少 storageKey，无法读取原文');
     }
-    const rawText = await fetchSourceText(document.storageKey);
-
-    // 3) 清洗 + 切分
-    const cleaned = normalizeText(rawText);
-    const strategy = (document.knowledgeBase.chunkStrategy ?? 'recursive') as
-      | 'recursive'
-      | 'semantic'
-      | 'markdown'
-      | 'fixed';
-
-    const chunks = chunkDocument(cleaned, {
-      chunkSize: document.knowledgeBase.chunkSize,
-      chunkOverlap: document.knowledgeBase.chunkOverlap,
-      strategy,
-    });
-
-    if (chunks.length === 0) {
-      throw new Error('解析结果为空：可能是扫描件（需 OCR）或文件已损坏');
+    const body = await getStorage().get(document.storageKey);
+    if (!body) {
+      throw new Error(
+        `对象存储中找不到文件（key=${document.storageKey}）。` +
+          '可能已被清理，或 API 与 worker 的存储驱动配置不一致。',
+      );
     }
 
-    log.info({ chunkCount: chunks.length }, '切分完成');
+    // 解析 → 清洗 → 切分（纯逻辑，见 ingest-pipeline.ts）
+    const prepared = prepareChunks(body, {
+      knowledgeBase: document.knowledgeBase,
+      fileName: document.name,
+      mimeType: document.mimeType,
+    });
+    const chunks = prepared.chunks;
+    log.info(
+      { parser: prepared.parser, chunkCount: chunks.length, tokens: prepared.totalTokens },
+      '解析与切分完成',
+    );
 
     // 4) 批量嵌入
     // TODO(M1-2): 下面是「有凭据时可直接跑通」的写法，缺凭据会抛错并被外层捕获成 FAILED。

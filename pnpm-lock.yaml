@@ -95,6 +95,9 @@ importers:
       '@orbit/rag':
         specifier: workspace:*
         version: link:../../packages/rag
+      '@orbit/storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
       '@prisma/client':
         specifier: ^6.16.2
         version: 6.19.3(prisma@6.19.3(typescript@5.9.3))(typescript@5.9.3)
@@ -226,6 +229,9 @@ importers:
       '@orbit/rag':
         specifier: workspace:*
         version: link:../../packages/rag
+      '@orbit/storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
       '@prisma/client':
         specifier: ^6.16.2
         version: 6.19.3(prisma@6.19.3(typescript@5.9.3))(typescript@5.9.3)
@@ -366,6 +372,18 @@ importers:
         version: 6.1.4
       typescript:
         specifier: ^5.9.2
+        version: 5.9.3
+
+  packages/storage:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.18.0
+        version: 22.20.6
+      rimraf:
+        specifier: ^6.0.1
+        version: 6.1.4
+      typescript:
+        specifier: 'catalog:'
         version: 5.9.3
 
   packages/ui:

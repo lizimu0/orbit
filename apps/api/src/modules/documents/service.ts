@@ -1,0 +1,232 @@
+import { createHash } from 'node:crypto';
+import { type TenantTx, withTenant } from '@orbit/db';
+import { buildObjectKey, safeExtension } from '@orbit/storage';
+import { AppError, NotFoundError } from '../../lib/errors.js';
+import { logger } from '../../lib/logger.js';
+import { getStorage, MAX_UPLOAD_BYTES } from '../../lib/storage.js';
+
+/**
+ * 文档上传服务。
+ *
+ * 流程（同步部分，耗时操作交给 worker）：
+ *   1. 校验知识库归属与配额
+ *   2. 算 sha256 查重（同 KB 内相同内容直接返回已有文档，省一次解析与嵌入）
+ *   3. 写入对象存储
+ *   4. 建 document 记录（status=PENDING）
+ *   5. 入队 document-ingest
+ *
+ * 为什么查重在存储之前：相同文件重复上传时，连存储写入和排队都省了。
+ */
+
+export interface UploadResult {
+  documentId: string;
+  /** true 表示命中去重，返回的是已存在的文档，未重新入队 */
+  deduplicated: boolean;
+  status: string;
+}
+
+interface KnowledgeBaseRow {
+  id: string;
+  name: string;
+  dimensions: number;
+}
+
+async function loadKnowledgeBase(
+  tx: TenantTx,
+  tenantId: string,
+  knowledgeBaseId: string,
+): Promise<KnowledgeBaseRow> {
+  const kb = await tx.knowledgeBase.findFirst({
+    where: { id: knowledgeBaseId, tenantId },
+    select: { id: true, name: true, dimensions: true },
+  });
+  if (!kb) {
+    // 统一 404：不区分「不存在」与「不属于你」，避免枚举
+    throw new NotFoundError('知识库不存在');
+  }
+  return kb;
+}
+
+/**
+ * 配额校验：知识库总字节数不得超过套餐上限。
+ *
+ * TODO(M4): 接入 Plan.limits.kbBytes 做真实配额。当前是固定值占位，
+ * 并且用「已有文档字节数求和」而非计数器——文档量上万后会变慢，
+ * 届时需要在 usage_daily 里维护 STORAGE_BYTES 汇总。
+ */
+const KB_BYTES_LIMIT = 512 * 1024 * 1024; // 500MB 占位
+
+async function assertQuota(
+  tx: TenantTx,
+  tenantId: string,
+  knowledgeBaseId: string,
+  incomingBytes: number,
+): Promise<void> {
+  const agg = await tx.document.aggregate({
+    where: { tenantId, knowledgeBaseId },
+    _sum: { sizeBytes: true },
+  });
+
+  const used = Number(agg._sum.sizeBytes ?? 0);
+  if (used + incomingBytes > KB_BYTES_LIMIT) {
+    throw new AppError(
+      'QUOTA_EXCEEDED',
+      `知识库容量不足：已用 ${formatBytes(used)}，本次需 ${formatBytes(incomingBytes)}，上限 ${formatBytes(KB_BYTES_LIMIT)}`,
+      402,
+      { usedBytes: used, incomingBytes, limitBytes: KB_BYTES_LIMIT },
+    );
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export async function uploadDocument(params: {
+  tenantId: string;
+  userId: string;
+  knowledgeBaseId: string;
+  fileName: string;
+  mimeType: string;
+  body: Buffer;
+}): Promise<UploadResult> {
+  const { tenantId, knowledgeBaseId, fileName, mimeType, body } = params;
+
+  if (body.byteLength === 0) {
+    throw new AppError('VALIDATION_FAILED', '文件内容为空', 422);
+  }
+  if (body.byteLength > MAX_UPLOAD_BYTES) {
+    throw new AppError(
+      'PAYLOAD_TOO_LARGE',
+      `文件超过 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB 上限`,
+      413,
+      { sizeBytes: body.byteLength, maxBytes: MAX_UPLOAD_BYTES },
+    );
+  }
+
+  const checksum = createHash('sha256').update(body).digest('hex');
+
+  // 查重与建记录必须同一事务：避免并发上传同一文件时产生两条记录
+  const prepared = await withTenant(tenantId, async (tx) => {
+    const kb = await loadKnowledgeBase(tx, tenantId, knowledgeBaseId);
+
+    const existing = await tx.document.findFirst({
+      where: { tenantId, knowledgeBaseId, checksum },
+      select: { id: true, status: true, name: true },
+    });
+    if (existing) {
+      return { kind: 'duplicate' as const, document: existing, kb };
+    }
+
+    await assertQuota(tx, tenantId, knowledgeBaseId, body.byteLength);
+
+    // project_id 从知识库带过来：文档必须归属同一个项目，否则 RLS 与列表查询会不一致
+    const kbWithProject = await tx.knowledgeBase.findFirst({
+      where: { id: knowledgeBaseId, tenantId },
+      select: { projectId: true },
+    });
+    if (!kbWithProject) throw new NotFoundError('知识库不存在');
+
+    return { kind: 'new' as const, kb, projectId: kbWithProject.projectId };
+  });
+
+  if (prepared.kind === 'duplicate') {
+    logger.info(
+      { tenantId, knowledgeBaseId, documentId: prepared.document.id },
+      '文档内容重复，返回已有记录',
+    );
+    return {
+      documentId: prepared.document.id,
+      deduplicated: true,
+      status: prepared.document.status,
+    };
+  }
+
+  // 存储写入放在事务外：大文件写入不应长时间占着数据库事务
+  const documentId = await withTenant(tenantId, async (tx) => {
+    const created = await tx.document.create({
+      data: {
+        tenantId,
+        projectId: prepared.projectId,
+        knowledgeBaseId,
+        name: fileName,
+        sourceType: 'UPLOAD',
+        mimeType,
+        sizeBytes: BigInt(body.byteLength),
+        checksum,
+        status: 'PENDING',
+      },
+      select: { id: true },
+    });
+    return created.id;
+  });
+
+  const key = buildObjectKey({
+    tenantId,
+    knowledgeBaseId,
+    documentId,
+    extension: safeExtension(fileName, mimeType),
+  });
+
+  try {
+    await getStorage().put(key, body, {
+      contentType: mimeType || 'application/octet-stream',
+      metadata: { tenantId, documentId, originalName: encodeURIComponent(fileName) },
+    });
+  } catch (error) {
+    // 存储失败要回滚数据库记录，否则会留下一条永远无法处理的 PENDING 文档
+    await withTenant(tenantId, async (tx) => {
+      await tx.document.delete({ where: { id: documentId } });
+    }).catch((cleanupError: unknown) => {
+      logger.error({ err: cleanupError, documentId }, '清理失败的文档记录时出错');
+    });
+    throw new AppError(
+      'STORAGE_ERROR',
+      `文件存储失败：${error instanceof Error ? error.message : String(error)}`,
+      500,
+    );
+  }
+
+  await withTenant(tenantId, async (tx) => {
+    await tx.document.update({
+      where: { id: documentId },
+      data: { storageKey: key },
+    });
+  });
+
+  logger.info(
+    { tenantId, documentId, knowledgeBaseId, bytes: body.byteLength },
+    '文档已上传，待入库',
+  );
+
+  return { documentId, deduplicated: false, status: 'PENDING' };
+}
+
+/** 删除文档：对象存储 + 数据库（chunks 靠级联删除） */
+export async function deleteDocument(params: {
+  tenantId: string;
+  documentId: string;
+}): Promise<void> {
+  const doc = await withTenant(params.tenantId, async (tx) => {
+    const found = await tx.document.findFirst({
+      where: { id: params.documentId, tenantId: params.tenantId },
+      select: { id: true, storageKey: true },
+    });
+    if (!found) throw new NotFoundError('文档不存在');
+
+    await tx.document.delete({ where: { id: found.id } });
+    return found;
+  });
+
+  // 数据库已删，对象存储失败只记日志：孤儿对象比「删不掉的记录」危害小，
+  // 且可被定期清理任务扫出来（按 tenants/ 前缀比对 documents.storage_key）。
+  if (doc.storageKey) {
+    try {
+      await getStorage().delete(doc.storageKey);
+    } catch (error) {
+      logger.warn({ err: error, key: doc.storageKey }, '删除对象存储文件失败，留有孤儿对象');
+    }
+  }
+}

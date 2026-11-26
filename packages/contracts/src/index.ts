@@ -178,6 +178,12 @@ export const documentSchema = z.object({
 });
 export type DocumentDto = z.infer<typeof documentSchema>;
 
+/** 文档列表查询：在通用分页上增加状态过滤 */
+export const listDocumentsQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(['PENDING', 'PROCESSING', 'READY', 'FAILED']).optional(),
+});
+export type ListDocumentsQuery = z.infer<typeof listDocumentsQuerySchema>;
+
 // =============================================================================
 // 对话（流式）
 // =============================================================================
