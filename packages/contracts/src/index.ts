@@ -150,6 +150,8 @@ export const knowledgeBaseSchema = z.object({
   chunkSize: z.number().int().positive(),
   chunkOverlap: z.number().int().nonnegative(),
   documentCount: z.number().int().nonnegative().optional(),
+  /** chunk 总数：让用户直观看到「入库了多少内容」 */
+  chunkCount: z.number().int().nonnegative().optional(),
   createdAt: z.string().datetime(),
 });
 export type KnowledgeBase = z.infer<typeof knowledgeBaseSchema>;

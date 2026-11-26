@@ -14,6 +14,7 @@ import { authRoutes } from './modules/auth/routes.js';
 import { chatRoutes } from './modules/chat/routes.js';
 import { documentRoutes } from './modules/documents/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
+import { knowledgeBaseRoutes } from './modules/knowledge-bases/routes.js';
 import { projectRoutes } from './modules/projects/routes.js';
 import { tenantRoutes } from './modules/tenants/routes.js';
 import errorHandlerPlugin from './plugins/error-handler.js';
@@ -88,6 +89,7 @@ export async function buildServer(): Promise<OrbitServer> {
       await scope.register(tenantRoutes);
       await scope.register(projectRoutes);
       await scope.register(chatRoutes);
+      await scope.register(knowledgeBaseRoutes);
       await scope.register(documentRoutes);
     },
     { prefix: API_PREFIX },

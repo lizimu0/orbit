@@ -36,8 +36,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { href: '/dashboard', label: '概览', icon: LayoutDashboard, ready: true },
   { href: '/playground', label: '对话', icon: MessageSquare, ready: true },
   { href: '/projects', label: '项目', icon: FolderKanban, ready: true },
-  // 后端接口已有（上传/列表/删除），但页面仍是占位页 → ready:false 如实反映
-  { href: '/knowledge', label: '知识库', icon: Database, ready: false },
+  { href: '/knowledge', label: '知识库', icon: Database, ready: true },
   { href: '/agents', label: 'Agent', icon: Bot, ready: false },
   { href: '/runs', label: '运行记录', icon: ListChecks, ready: false },
   { href: '/usage', label: '用量', icon: BarChart3, ready: false },
