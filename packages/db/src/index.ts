@@ -100,6 +100,17 @@ export {
 
 export { currentTenantId, type TenantTx, withBypass, withTenant } from './tenant-context.js';
 export {
+  __clearPriceCache,
+  computeUnitCost,
+  lookupPrice,
+  type ModelPricing,
+  type RecordUsageParams,
+  recordUsage,
+  recordUsageEvent,
+  roundTo,
+  type UsageCost,
+} from './usage-pricing.js';
+export {
   type BroadcastResult,
   broadcastEvent,
   hasSubscribers,

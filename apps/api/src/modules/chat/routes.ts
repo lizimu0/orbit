@@ -1,9 +1,11 @@
 import type { SseEvent } from '@orbit/contracts';
 import { withTenant } from '@orbit/db';
+import { estimateTokens } from '@orbit/llm';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { NotFoundError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
+import { assertQuota } from '../../lib/quota.js';
 import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
 import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 import { chatBodySchema } from './schemas.js';
@@ -68,6 +70,14 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
 
       // 先确认网关可用：缺 Key 时立刻 503，而不是流到一半才崩
       assertGatewayConfigured();
+
+      // 配额校验必须在调用模型**之前**：
+      // 放在之后等于「先烧钱再告诉用户超额」，既浪费算力又体验更差。
+      // 预估用 estimateTokens（保守高估），因为调用前拿不到精确 token 数。
+      const estimatedTokens =
+        request.body.messages.reduce((sum, m) => sum + estimateTokens(m.content), 0) +
+        (request.body.maxTokens ?? 1024);
+      await assertQuota(tenantId, estimatedTokens);
 
       const projectId = request.body.projectId ?? (await resolveDefaultProject(tenantId));
 

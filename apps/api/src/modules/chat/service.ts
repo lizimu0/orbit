@@ -1,5 +1,5 @@
 import type { ChatMessageInput, SseEvent } from '@orbit/contracts';
-import { type TenantTx, withTenant } from '@orbit/db';
+import { lookupPrice, type ModelPricing, recordUsage, type TenantTx, withTenant } from '@orbit/db';
 import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
 import {
   buildContextBlock,
@@ -12,6 +12,7 @@ import {
 } from '@orbit/rag';
 import { AppError, ServiceUnavailableError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
+
 import type { ChatBody } from './schemas.js';
 
 /**
@@ -34,16 +35,39 @@ const CONTEXT_BUDGET_TOKENS = 6000;
 /** 检索召回数（融合后） */
 const RETRIEVAL_TOP_K = 8;
 
+/**
+ * 价格解析器。
+ *
+ * 抽成注入点而不是直接调 lookupPrice：
+ *   lookupPrice 走 withBypass（绑定模块级 prisma），
+ *   集成测试无法把它指向 PGlite——与 withTenant 是同一类可测试性问题。
+ *   注入后生产仍用 DB 查价，测试可给固定价格，行为完全可控。
+ */
+export type PriceResolver = (
+  provider: string,
+  model: string,
+  occurredAt: Date,
+) => Promise<ModelPricing | null>;
+
 export interface ChatDeps {
   gateway?: LlmGateway;
   retriever?: DbRetriever;
   /** 租户事务执行器：集成测试里注入 PGlite 适配器用 */
   tenantRunner?: TenantRunner;
+  /** 价格解析器：集成测试注入固定价格 */
+  priceResolver?: PriceResolver;
 }
 
 let cachedGateway: LlmGateway | null = null;
 let cachedRetriever: DbRetriever | null = null;
 let cachedTenantRunner: TenantRunner | null = null;
+let cachedPriceResolver: PriceResolver | null = null;
+
+function getPriceResolver(): PriceResolver {
+  cachedPriceResolver ??= async (provider, model, occurredAt) =>
+    lookupPrice(provider, model, occurredAt);
+  return cachedPriceResolver;
+}
 
 /**
  * 租户事务执行器。
@@ -99,6 +123,7 @@ export function __setChatDepsForTests(deps: ChatDeps | null): void {
   cachedGateway = deps?.gateway ?? null;
   cachedRetriever = deps?.retriever ?? null;
   cachedTenantRunner = deps?.tenantRunner ?? null;
+  cachedPriceResolver = deps?.priceResolver ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +284,8 @@ async function persistAssistantTurn(params: {
   inputTokens: number;
   outputTokens: number;
   model: string;
+  /** 实际命中的供应商，用于价格查询（不同供应商同名模型价格可能不同） */
+  provider: string;
   latencyMs: number;
   aborted: boolean;
 }): Promise<void> {
@@ -293,34 +320,52 @@ async function persistAssistantTurn(params: {
         },
       });
 
-      // 计费事实：幂等键按 run 维度，重放不会重复计费
-      if (params.inputTokens > 0 || params.outputTokens > 0) {
-        await tx.usageEvent.createMany({
-          data: [
-            {
-              tenantId: params.tenantId,
-              projectId: params.projectId,
-              kind: 'LLM_INPUT_TOKENS',
-              quantity: params.inputTokens,
-              unitCostUsd: 0,
-              costUsd: 0,
-              model: params.model,
-              runId: params.runId,
-              idempotencyKey: `run:${params.runId}:input`,
-            },
-            {
-              tenantId: params.tenantId,
-              projectId: params.projectId,
-              kind: 'LLM_OUTPUT_TOKENS',
-              quantity: params.outputTokens,
-              unitCostUsd: 0,
-              costUsd: 0,
-              model: params.model,
-              runId: params.runId,
-              idempotencyKey: `run:${params.runId}:output`,
-            },
-          ],
-          skipDuplicates: true,
+      // 计费事实：幂等键按 run 维度，重放不会重复计费。
+      // 成本由 usage-pricing 统一核算（查 model_prices 按调用时刻取价），
+      // 三条业务路径（chat / worker / agent）必须走同一套逻辑，否则口径会漂移。
+      let totalCostUsd = 0;
+
+      if (params.inputTokens > 0) {
+        const inputCost = await recordUsage(
+          tx,
+          {
+            tenantId: params.tenantId,
+            projectId: params.projectId,
+            runId: params.runId,
+            kind: 'LLM_INPUT_TOKENS',
+            quantity: params.inputTokens,
+            provider: params.provider,
+            model: params.model,
+            idempotencyKey: `run:${params.runId}:input`,
+          },
+          { pricing: await getPriceResolver()(params.provider, params.model, new Date()) },
+        );
+        totalCostUsd += inputCost.costUsd;
+      }
+
+      if (params.outputTokens > 0) {
+        const outputCost = await recordUsage(
+          tx,
+          {
+            tenantId: params.tenantId,
+            projectId: params.projectId,
+            runId: params.runId,
+            kind: 'LLM_OUTPUT_TOKENS',
+            quantity: params.outputTokens,
+            provider: params.provider,
+            model: params.model,
+            idempotencyKey: `run:${params.runId}:output`,
+          },
+          { pricing: await getPriceResolver()(params.provider, params.model, new Date()) },
+        );
+        totalCostUsd += outputCost.costUsd;
+      }
+
+      // 把总成本回写到 run 上：列表页与仪表盘直接读这一列，不必每次聚合
+      if (totalCostUsd > 0) {
+        await tx.run.update({
+          where: { id: params.runId },
+          data: { costUsd: totalCostUsd },
         });
       }
     },
@@ -423,6 +468,9 @@ export async function* runChat(
   let inputTokens = 0;
   let outputTokens = 0;
   let model = input.route;
+  // 供应商必须在流式过程中跟踪：价格表按 (provider, model) 定位，
+  // 同一模型在不同供应商下价格可能不同（如 AZURE_OPENAI 与 OPENAI）。
+  let providerKind = 'openai';
   let aborted = false;
   let failed: { code: string; message: string } | null = null;
 
@@ -439,6 +487,7 @@ export async function* runChat(
 
     for await (const chunk of stream) {
       model = chunk.model;
+      providerKind = chunk.provider;
       if (chunk.type === 'text') {
         text += chunk.delta;
         yield { type: 'token', delta: chunk.delta };
@@ -471,6 +520,7 @@ export async function* runChat(
       inputTokens,
       outputTokens,
       model,
+      provider: providerKind,
       latencyMs: Date.now() - startedAt,
       aborted: aborted || failed !== null,
     });

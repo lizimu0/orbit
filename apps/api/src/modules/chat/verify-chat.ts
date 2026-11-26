@@ -113,7 +113,14 @@ async function main(): Promise<void> {
     const created = {
       messages: [] as Array<{ role: string; content?: string }>,
       runs: [] as Array<Record<string, unknown>>,
-      usage: [] as Array<{ idempotencyKey: string }>,
+      usage: [] as Array<{
+        idempotencyKey: string;
+        kind?: string;
+        quantity?: number;
+        costUsd?: number;
+        unitCostUsd?: number;
+        metadata?: unknown;
+      }>,
     };
     let seq = 0;
     const nextId = (prefix: string): string => `${prefix}_${++seq}`;
@@ -201,6 +208,10 @@ async function main(): Promise<void> {
 
     svc.__setChatDepsForTests({
       gateway: fakeGateway,
+      // 注入固定价格：lookupPrice 走 withBypass（绑定模块级 prisma），
+      // 无法指向 PGlite。注入后既验证了「计费事实被写入」，
+      // 又能验证成本金额是否算对。
+      priceResolver: async () => ({ inputPerMtok: 3, outputPerMtok: 15 }),
       tenantRunner: async (_tenantId: string, fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
     });
 
@@ -271,6 +282,29 @@ async function main(): Promise<void> {
           (u) => typeof u.idempotencyKey === 'string' && u.idempotencyKey.length > 0,
         ),
       created.usage.map((u) => u.idempotencyKey).join(','),
+    );
+
+    // 成本必须真实计算，而不是写死 0（本轮改动的核心目标）
+    const inputRow = created.usage.find((u) => u.kind === 'LLM_INPUT_TOKENS');
+    const outputRow = created.usage.find((u) => u.kind === 'LLM_OUTPUT_TOKENS');
+    // 注入价格：input 3 USD/1M, output 15 USD/1M；用量 120 / 18
+    // 期望：120 * 0.000003 = 0.00036，18 * 0.000015 = 0.00027
+    const expectedInput = 0.00036;
+    const expectedOutput = 0.00027;
+    record(
+      '输入成本按价格表计算（不再是写死的 0）',
+      Math.abs(Number(inputRow?.costUsd ?? 0) - expectedInput) < 1e-9,
+      `实际=${String(inputRow?.costUsd)} 期望=${expectedInput}`,
+    );
+    record(
+      '输出成本按价格表计算',
+      Math.abs(Number(outputRow?.costUsd ?? 0) - expectedOutput) < 1e-9,
+      `实际=${String(outputRow?.costUsd)} 期望=${expectedOutput}`,
+    );
+    record(
+      'unitCostUsd 是每 token 单价（非每百万）',
+      Math.abs(Number(inputRow?.unitCostUsd ?? 0) - 0.000003) < 1e-12,
+      `实际=${String(inputRow?.unitCostUsd)}`,
     );
 
     // 幂等键必须是 run 维度：重试同一次 run 不会重复计费

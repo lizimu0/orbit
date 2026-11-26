@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { QUEUE_NAMES } from '@orbit/config';
-import { broadcastEvent, prisma, withTenant } from '@orbit/db';
+import { broadcastEvent, prisma, recordUsage, withTenant } from '@orbit/db';
 import { createGateway, type LlmGateway } from '@orbit/llm';
 import { InMemoryStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
 import type { Job } from 'bullmq';
@@ -97,6 +97,9 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             chunkOverlap: true,
             chunkStrategy: true,
             dimensions: true,
+            // 计费需要：嵌入模型的标识用于查价，projectId 用于把成本归到项目下
+            embeddingModel: true,
+            projectId: true,
           },
         },
       },
@@ -141,6 +144,7 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
     // 4) 批量嵌入
     // TODO(M1-2): 下面是「有凭据时可直接跑通」的写法，缺凭据会抛错并被外层捕获成 FAILED。
     const embeddings: number[][] = [];
+    let embeddingTokens = 0;
     for (let i = 0; i < chunks.length; i += EMBED_BATCH_SIZE) {
       const batch = chunks.slice(i, i + EMBED_BATCH_SIZE);
       const result = await getGateway().embed(
@@ -148,6 +152,8 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
         batch.map((chunk) => chunk.content),
       );
       embeddings.push(...result.embeddings);
+      // 累积嵌入用量：必须按批次累加，只记最后一批会漏掉绝大部分成本
+      embeddingTokens += result.usage.inputTokens;
       log.debug({ batch: i / EMBED_BATCH_SIZE, size: batch.length }, '嵌入批次完成');
     }
 
@@ -229,6 +235,20 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             errorMessage: null,
           },
         });
+
+        // 嵌入成本：此前完全没有记录（白丢成本）。
+        // 与 chunks 写入同事务：chunks 成功但计费没写 = 成本永久丢失。
+        if (embeddingTokens > 0) {
+          await recordUsage(tx, {
+            tenantId,
+            projectId: document.knowledgeBase.projectId,
+            kind: 'EMBEDDING_TOKENS',
+            quantity: embeddingTokens,
+            model: document.knowledgeBase.embeddingModel,
+            provider: 'openai',
+            idempotencyKey: `document:${documentId}:embedding`,
+          });
+        }
 
         // 在**同一个事务内**创建投递记录：
         // 业务成功但事件没写成 = 事件永久丢失；拆成两步中间崩溃同样会丢。

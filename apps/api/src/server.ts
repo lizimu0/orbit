@@ -18,6 +18,7 @@ import { healthRoutes } from './modules/health/routes.js';
 import { knowledgeBaseRoutes } from './modules/knowledge-bases/routes.js';
 import { projectRoutes } from './modules/projects/routes.js';
 import { tenantRoutes } from './modules/tenants/routes.js';
+import { usageRoutes } from './modules/usage/routes.js';
 import { webhookRoutes } from './modules/webhooks/routes.js';
 import errorHandlerPlugin from './plugins/error-handler.js';
 import openapiPlugin from './plugins/openapi.js';
@@ -93,6 +94,7 @@ export async function buildServer(): Promise<OrbitServer> {
       await scope.register(chatRoutes);
       await scope.register(apiKeyRoutes);
       await scope.register(webhookRoutes);
+      await scope.register(usageRoutes);
       await scope.register(knowledgeBaseRoutes);
       await scope.register(documentRoutes);
     },
