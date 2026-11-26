@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "verify:agent": "tsx src/processors/verify-agent.ts",
     "verify:approval": "tsx src/processors/verify-approval.ts",
+    "verify:tool": "tsx src/processors/verify-tool.ts",
     "clean": "rimraf dist .turbo *.tsbuildinfo"
   },
   "dependencies": {

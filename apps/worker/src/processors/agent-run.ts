@@ -22,6 +22,7 @@ import {
   type NodeExecutor,
   type RunVariables,
 } from './graph-engine.js';
+import { executeHttpTool } from './http-tool.js';
 
 /**
  * Agent 运行执行器 —— 图的遍历与边界保护由 graph-engine 负责，
@@ -130,12 +131,7 @@ function createNodeExecutor(context: ExecutorContext): NodeExecutor {
       case 'approval':
         return { ok: true, output: { awaiting: true }, awaitingApproval: true };
       case 'tool':
-        return {
-          ok: false,
-          error:
-            `${node.id}：HTTP 工具调用尚未实现（M3 后续）。` +
-            '当前可用节点：llm / retrieve / transform / condition / approval。',
-        };
+        return executeToolNode(node, variables, context);
       case 'loop':
         return {
           ok: false,
@@ -307,6 +303,117 @@ function findLatestContextBlock(variables: RunVariables): string {
     }
   }
   return '';
+}
+
+/**
+ * tool 节点：调用外部 HTTP 接口。
+ *
+ * 工具配置从数据库读（Tool 表），而不是写在图定义里：
+ *   1. 配置（URL / 请求头 / 鉴权引用）与图定义分离，改配置不用发新版本；
+ *   2. 鉴权凭据可以引用 ProviderCredential，不落进图定义的 JSONB；
+ *   3. 工具可以在多个 Agent 间复用。
+ */
+async function executeToolNode(
+  node: GraphNode,
+  variables: RunVariables,
+  context: ExecutorContext,
+): Promise<NodeExecution> {
+  const toolId = typeof node.config?.toolId === 'string' ? node.config.toolId : undefined;
+  if (!toolId) {
+    return { ok: false, error: `${node.id} 缺少 config.toolId` };
+  }
+
+  // 读工具配置：必须在租户上下文里（Tool 表有 RLS）
+  const tool = await withTenant(context.tenantId, async (tx) =>
+    tx.tool.findFirst({
+      where: { id: toolId, tenantId: context.tenantId },
+      select: {
+        id: true,
+        name: true,
+        kind: true,
+        config: true,
+        timeoutMs: true,
+        isActive: true,
+      },
+    }),
+  );
+
+  if (!tool) {
+    return { ok: false, error: `${node.id}：工具 ${toolId} 不存在或不可用` };
+  }
+  if (!tool.isActive) {
+    return { ok: false, error: `${node.id}：工具「${tool.name}」已停用` };
+  }
+  if (tool.kind !== 'HTTP') {
+    return {
+      ok: false,
+      error: `${node.id}：工具「${tool.name}」的类型为 ${tool.kind}，当前只支持 HTTP`,
+    };
+  }
+
+  const config = (tool.config ?? {}) as {
+    url?: string;
+    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+    headers?: Record<string, string>;
+    bodyTemplate?: string;
+    allowedHosts?: string[];
+  };
+
+  if (!config.url) {
+    return { ok: false, error: `${node.id}：工具「${tool.name}」缺少 config.url` };
+  }
+
+  // 参数：节点配置里的 args 模板 + 上游输出
+  const args =
+    node.config?.args && typeof node.config.args === 'object'
+      ? (node.config.args as Record<string, unknown>)
+      : {};
+
+  const result = await executeHttpTool(
+    {
+      url: config.url,
+      ...(config.method ? { method: config.method } : {}),
+      ...(config.headers ? { headers: config.headers } : {}),
+      ...(config.bodyTemplate ? { bodyTemplate: config.bodyTemplate } : {}),
+      timeoutMs: tool.timeoutMs,
+    },
+    {
+      args,
+      context: { input: variables.input, steps: variables.steps, vars: variables.vars },
+    },
+    {
+      // 工具的白名单来自它自己的配置：租户可以把工具限定到特定域
+      ...(config.allowedHosts ? { allowedHosts: config.allowedHosts } : {}),
+    },
+  );
+
+  if (!result.ok) {
+    // 工具失败不抛错：让 Agent 知道「这个工具不可用」并决定下一步
+    // （换工具 / 用已有信息回答 / 告知用户）
+    return {
+      ok: true,
+      output: {
+        tool: tool.name,
+        error: result.error ?? '工具调用失败',
+        status: result.status,
+        body: result.body,
+        finalUrl: result.finalUrl,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    output: {
+      tool: tool.name,
+      status: result.status,
+      body: result.body,
+      finalUrl: result.finalUrl,
+      // 记录经过校验的 IP：事后审计「这个工具访问了哪些地址」的关键线索
+      resolvedIps: result.resolvedIps,
+      latencyMs: result.latencyMs,
+    },
+  };
 }
 
 /** transform 节点：纯数据变换，不调外部服务 */
