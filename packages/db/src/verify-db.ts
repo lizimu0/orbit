@@ -343,6 +343,80 @@ async function main(): Promise<void> {
        WHERE n.nspname='public' AND c.relrowsecurity AND c.relforcerowsecurity`,
     );
     record('FORCE RLS 覆盖表数', (rlsTables[0]?.c ?? 0) >= 20, `${rlsTables[0]?.c} 张表`);
+
+    // -----------------------------------------------------------------------
+    // 7. 向量维度守卫（ADR-013）
+    //
+    // 这一组检查覆盖一个被真实数据库验证发现的缺陷：
+    //   KnowledgeBase.dimensions 可配置，但 document_chunks.embedding 写死 1536。
+    //   配置成 3072 时嵌入成功、写库失败，文档永久停在 FAILED。
+    // -----------------------------------------------------------------------
+    console.log('\n— 向量维度守卫 —');
+
+    const platformDims = await q<{ d: number }>(`SELECT app.embedding_dimensions() AS d`);
+    record('平台维度常量存在', platformDims[0]?.d === 1536, `${platformDims[0]?.d} 维`);
+
+    // 维度常量必须与真实列类型一致，否则 schema 与 SQL 已经漂移
+    const colDim = await q<{ d: number }>(
+      `SELECT atttypmod AS d FROM pg_attribute
+       WHERE attrelid='document_chunks'::regclass AND attname='embedding'`,
+    );
+    record(
+      '列维度与常量一致',
+      colDim[0]?.d === platformDims[0]?.d,
+      `列=${colDim[0]?.d} 常量=${platformDims[0]?.d}`,
+    );
+
+    // CHECK 约束必须拒绝不支持的维度（在创建知识库时就失败，而不是入库时）
+    await db.exec(`
+      INSERT INTO tenants (id,slug,name,status,plan_tier,settings,created_at,updated_at)
+      VALUES ('tDim','tdim','Dim','ACTIVE','FREE','{}',now(),now()) ON CONFLICT DO NOTHING;
+      INSERT INTO projects (id,tenant_id,name,slug,status,settings,created_at,updated_at)
+      VALUES ('pDim','tDim','PD','pd','ACTIVE','{}',now(),now()) ON CONFLICT DO NOTHING;
+    `);
+
+    let unsupportedRejected = false;
+    try {
+      await db.exec(
+        `INSERT INTO knowledge_bases
+           (id,tenant_id,project_id,name,embedding_model,dimensions,chunk_size,chunk_overlap,chunk_strategy,settings,created_at,updated_at)
+         VALUES ('kb3072','tDim','pDim','K3072','text-embedding-3-large',3072,800,120,'recursive','{}',now(),now())`,
+      );
+    } catch {
+      unsupportedRejected = true;
+    }
+    record(
+      '不支持的维度被 CHECK 拒绝',
+      unsupportedRejected,
+      unsupportedRejected ? '3072 维被拒' : '居然允许了',
+    );
+
+    // 支持维度必须能创建
+    let supportedAccepted = false;
+    try {
+      await db.exec(
+        `INSERT INTO knowledge_bases
+           (id,tenant_id,project_id,name,embedding_model,dimensions,chunk_size,chunk_overlap,chunk_strategy,settings,created_at,updated_at)
+         VALUES ('kb1536','tDim','pDim','K1536','text-embedding-3-small',1536,800,120,'recursive','{}',now(),now())`,
+      );
+      supportedAccepted = true;
+    } catch {
+      supportedAccepted = false;
+    }
+    record('支持的维度可创建', supportedAccepted, supportedAccepted ? '1536 维通过' : '被误拒');
+
+    // app.assert_embedding_dim() 供应用层调用，必须能明确报错
+    let assertWorks = false;
+    try {
+      await db.exec(`SELECT app.assert_embedding_dim(3072)`);
+    } catch {
+      assertWorks = true;
+    }
+    record(
+      'app.assert_embedding_dim 断言生效',
+      assertWorks,
+      assertWorks ? '3072 触发异常' : '未拦截',
+    );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

@@ -185,6 +185,60 @@ describe('索引脚本', () => {
   });
 });
 
+describe('向量维度守卫（ADR-013）', () => {
+  const sqlFiles = readAllSql();
+
+  it('存在平台维度常量函数', () => {
+    const found = sqlFiles.some((f) => /app\.embedding_dimensions\(\)/.test(f.content));
+    expect(found, '缺少 app.embedding_dimensions()，维度会散落在多处').toBe(true);
+  });
+
+  it('knowledge_bases 有维度 CHECK 约束', () => {
+    const found = sqlFiles.some(
+      (f) =>
+        /knowledge_bases_dimensions_supported/.test(f.content) &&
+        /CHECK\s*\(\s*dimensions\s*=\s*app\.embedding_dimensions\(\)/.test(f.content),
+    );
+    expect(found, 'knowledge_bases.dimensions 必须受 CHECK 约束，否则可配置成列不支持的维度').toBe(
+      true,
+    );
+  });
+
+  it('schema 里的 vector(N) 与 SQL 中的常量一致', () => {
+    const schema = readSchema();
+    const schemDim = /vector\((\d+)\)/.exec(schema)?.[1];
+    expect(schemDim, 'schema 中找不到 vector(N) 维度').toBeDefined();
+
+    // 从 SQL 里抠出常量值
+    const guard = sqlFiles.find((f) => f.name.includes('06_embedding'))?.content ?? '';
+    const sqlDim = /app\.embedding_dimensions\(\)\s*RETURNS\s+int[\s\S]*?SELECT\s+(\d+)/i.exec(
+      guard,
+    )?.[1];
+    expect(sqlDim, 'SQL 中找不到维度常量').toBeDefined();
+    expect(sqlDim, 'schema 与 SQL 的维度定义已漂移，运行时必然失败').toBe(schemDim);
+  });
+
+  it('提供应用层可调用的维度断言函数', () => {
+    // 触发器拿不到机会（pgvector 在 typmod 阶段就报错），所以必须有应用层可调函数
+    const found = sqlFiles.some((f) =>
+      /app\.assert_embedding_dim\(\s*dims\s+int\s*\)/.test(f.content),
+    );
+    expect(found, '缺少 app.assert_embedding_dim()，应用层无法给出可读错误').toBe(true);
+  });
+
+  it('worker 里的维度常量与 schema 一致', () => {
+    const workerSrc = readFileSync(
+      join(here, '..', '..', '..', 'apps', 'worker', 'src', 'processors', 'document-ingest.ts'),
+      'utf8',
+    );
+    const workerDim = /PLATFORM_EMBEDDING_DIMENSIONS\s*=\s*(\d+)/.exec(workerSrc)?.[1];
+    expect(workerDim, 'worker 里找不到 PLATFORM_EMBEDDING_DIMENSIONS').toBeDefined();
+
+    const schemaDim = /vector\((\d+)\)/.exec(readSchema())?.[1];
+    expect(workerDim, 'worker 与 schema 的维度定义已漂移').toBe(schemaDim);
+  });
+});
+
 describe('套餐种子数据', () => {
   it('四个档位都有定义', () => {
     const sql = readAllSql().find((f) => f.name.includes('04_plans'))?.content ?? '';

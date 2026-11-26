@@ -267,3 +267,79 @@
 - ✅ SDK 可以按 code 做精确处理，不用解析 message
 - ✅ 前端可做针对性提示（配额超限 → 引导升级）
 - ⚠️ code 一旦发布不能改（只能新增），需要严格的兼容性纪律
+
+---
+
+## ADR-013：向量维度固定 1536，不支持每租户自定义维度
+
+**状态**：已采纳
+
+**背景**
+
+不同嵌入模型的维度不同：
+
+| 模型                     | 维度                                    |
+| ------------------------ | --------------------------------------- |
+| `text-embedding-3-small` | 1536                                    |
+| `text-embedding-3-large` | 3072（可用 `dimensions` 参数降到 1536） |
+| `bge-m3`                 | 1024                                    |
+| `nomic-embed-text`       | 768                                     |
+| `Qwen text-embedding-v3` | 1024（可降到 512/768）                  |
+
+而 `KnowledgeBase.dimensions` 在 schema 里是**可配置**的，`document_chunks.embedding`
+却是 `vector(1536)`。二者冲突时，worker 嵌入成功、写库失败，文档永远停在 FAILED。
+
+**这个缺陷是被真实数据库验证发现的**，不是靠读代码——静态检查发现不了
+「配置值域」与「列类型」的矛盾，因为它跨了 Prisma schema、SQL DDL 与业务逻辑三层。
+
+**选项**
+
+1. **无维度 `vector` 列**
+   - ✅ 任意维度都能写
+   - ❌ **HNSW 索引要求维度固定** → 建不了索引 → 检索退化为全表扫描
+   - ❌ 同一列混存不同维度时，距离计算直接报错
+   - 结论：等于放弃 pgvector 的核心能力
+
+2. **每维度一张表**（`chunks_1024` / `chunks_1536` / `chunks_3072`）
+   - ✅ 各自都能建 HNSW，维度语义清晰
+   - ❌ 组合爆炸：每张表都要一套索引 + RLS 策略 + 外键
+   - ❌ 租户升级模型要跨表迁移数据（且要重建向量）
+   - 结论：运维复杂度不可接受
+
+3. **按租户分片表**
+   - ✅ 隔离彻底
+   - ❌ 上万租户时不可行
+   - 结论：与 ADR-001 的多租户模型冲突
+
+4. **固定 1536 + `dimensions` 参数降维**（采纳）
+   - ✅ 单一 HNSW 索引，检索路径统一
+   - ✅ 覆盖主流模型：OpenAI 系列原生 1536；3072/1024/768 的模型大多支持降维
+   - ✅ 换模型时无需迁移历史数据（只要都降到 1536，就在同一语义空间里）
+   - ⚠️ 不支持不能降维的模型（如 bge-m3 只能 1024）→ 这类模型需本地代理层补齐维度或明确不支持
+
+**决定**
+
+固定 1536 维，并在三处同时固化：
+
+1. `schema.prisma`：`embedding Unsupported("vector(1536)")`
+2. `sql/06_embedding_dimension_guard.sql`：`app.embedding_dimensions() = 1536` + `knowledge_bases` CHECK 约束
+3. worker：`PLATFORM_EMBEDDING_DIMENSIONS = 1536` 断言
+
+**为什么不用触发器守卫**：实测发现 PostgreSQL 在**列的 typmod 强制转换阶段**就报
+`expected 1536 dimensions, not 3`，这**早于任何 BEFORE INSERT 触发器**。
+所以触发器永远没机会执行，写再友好的 `RAISE` 也到不了用户面前。
+正确做法是**应用层前置校验**（worker 在写库前比较维度），数据库层只留 CHECK 兜底。
+
+**后果**
+
+- ✅ 检索路径统一，索引与 RLS 只需维护一套
+- ✅ 不支持的维度在**创建知识库时**就被 CHECK 拒绝，错误暴露得早
+- ✅ 错误信息可操作（告诉用户「用 dimensions 降维」或「换 1536 维模型」）
+- ⚠️ 不能降维的模型（bge-m3 等）暂不支持 → 若客户强需求，需在 embedding 代理层做维度投影（PCA 或补零，两者都有语义损失，要谨慎）
+- 📌 触发重新评估的信号：超过 30% 的目标客户要求特定非 1536 维模型
+
+**相关文件**
+
+- `packages/db/prisma/sql/06_embedding_dimension_guard.sql`
+- `apps/worker/src/processors/document-ingest.ts`（`PLATFORM_EMBEDDING_DIMENSIONS`）
+- `docs/04-llm-gateway-and-rag.md` §2.4（向量索引与租户过滤）

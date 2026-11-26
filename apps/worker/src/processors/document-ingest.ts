@@ -25,6 +25,20 @@ export interface DocumentIngestJob {
 const EMBED_BATCH_SIZE = 64;
 const MAX_PARSE_BYTES = 50 * 1024 * 1024;
 
+/**
+ * 平台统一的向量维度。
+ *
+ * 必须与以下三处保持一致（改一处就要全改，否则运行时会炸）：
+ *   1. packages/db/prisma/schema.prisma 的 `vector(1536)`
+ *   2. packages/db/prisma/sql/06_embedding_dimension_guard.sql 的 `app.embedding_dimensions()`
+ *   3. packages/db/prisma/sql/06 里的 knowledge_bases CHECK 约束
+ *
+ * 为什么写死（ADR-013）：pgvector 的 HNSW 索引要求维度固定，
+ * 无维度列无法建索引，检索会退化为全表扫描。
+ * 不同维度的模型通过 `dimensions` 参数降维到 1536 再入库。
+ */
+const PLATFORM_EMBEDDING_DIMENSIONS = 1536;
+
 let gateway: LlmGateway | null = null;
 
 function getGateway(): LlmGateway {
@@ -129,11 +143,31 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
       throw new Error(`嵌入数量不匹配：chunks=${chunks.length}, embeddings=${embeddings.length}`);
     }
 
+    // 维度校验分两层，缺一不可：
+    //
+    //   1) KB 配置 vs 模型返回 —— 说明配置写错了；
+    //   2) **模型返回 vs 数据库列** —— 这一层原先漏了，是会直接崩掉的那层。
+    //
+    // 为什么第 2 层必须在应用层做：PostgreSQL 在列的 typmod 强制转换阶段就会
+    // 报 "expected 1536 dimensions, not 3"，这早于任何 BEFORE INSERT 触发器，
+    // 所以数据库侧没法给出可读提示（见 sql/06_embedding_dimension_guard.sql）。
     const expectedDims = document.knowledgeBase.dimensions;
     const actualDims = embeddings[0]?.length ?? 0;
+
     if (expectedDims !== actualDims) {
       throw new Error(
-        `向量维度不匹配：知识库配置 ${expectedDims} 维，模型返回 ${actualDims} 维。请新建知识库或调整 embedding 模型。`,
+        `向量维度不匹配：知识库配置 ${expectedDims} 维，模型返回 ${actualDims} 维。` +
+          '请在知识库设置里对齐 embedding 模型，或使用 dimensions 参数降维。',
+      );
+    }
+
+    // 平台统一的列维度。与 packages/db/prisma/schema.prisma 的 vector(1536)
+    // 以及 sql/06_embedding_dimension_guard.sql 的 app.embedding_dimensions() 必须一致。
+    if (actualDims !== PLATFORM_EMBEDDING_DIMENSIONS) {
+      throw new Error(
+        `向量维度与平台不兼容：模型返回 ${actualDims} 维，但数据库仅支持 ${PLATFORM_EMBEDDING_DIMENSIONS} 维。` +
+          `请改用支持 dimensions 参数降维到 ${PLATFORM_EMBEDDING_DIMENSIONS} 的模型，` +
+          '或换用原生 1536 维的嵌入模型（如 text-embedding-3-small）。',
       );
     }
 
