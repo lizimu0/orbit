@@ -19,7 +19,10 @@ export const slugSchema = z
   .string()
   .min(2)
   .max(48)
-  .regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/, '只能包含小写字母、数字和连字符，且不能以连字符开头或结尾');
+  .regex(
+    /^[a-z0-9][a-z0-9-]*[a-z0-9]$/,
+    '只能包含小写字母、数字和连字符，且不能以连字符开头或结尾',
+  );
 
 export const paginationQuerySchema = z.object({
   cursor: z.string().optional(),
@@ -219,7 +222,11 @@ export const sseEventSchema = z.discriminatedUnion('type', [
       }),
     ),
   }),
-  z.object({ type: z.literal('usage'), inputTokens: z.number().int(), outputTokens: z.number().int() }),
+  z.object({
+    type: z.literal('usage'),
+    inputTokens: z.number().int(),
+    outputTokens: z.number().int(),
+  }),
   z.object({ type: z.literal('error'), code: z.string(), message: z.string() }),
   z.object({ type: z.literal('done') }),
 ]);

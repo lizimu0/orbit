@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   computeCompletionCost,
   computeEmbeddingCost,
+  DEFAULT_PRICES,
   estimateTokens,
   priceKey,
   roundUsd,
-  DEFAULT_PRICES,
 } from './pricing.js';
 
 /**
@@ -19,7 +19,10 @@ describe('computeCompletionCost', () => {
   const pricing = { inputPerMtok: 3, outputPerMtok: 15, cachedPerMtok: 0.3 };
 
   it('普通调用：输入 100 万 + 输出 100 万', () => {
-    const cost = computeCompletionCost({ inputTokens: 1_000_000, outputTokens: 1_000_000 }, pricing);
+    const cost = computeCompletionCost(
+      { inputTokens: 1_000_000, outputTokens: 1_000_000 },
+      pricing,
+    );
     expect(cost).toBe(18); // 3 + 15
   });
 
@@ -34,7 +37,10 @@ describe('computeCompletionCost', () => {
       { inputTokens: 1_000_000, outputTokens: 0, cachedInputTokens: 1_000_000 },
       pricing,
     );
-    const withoutCache = computeCompletionCost({ inputTokens: 1_000_000, outputTokens: 0 }, pricing);
+    const withoutCache = computeCompletionCost(
+      { inputTokens: 1_000_000, outputTokens: 0 },
+      pricing,
+    );
     expect(withCache).toBeCloseTo(0.3, 6);
     expect(withoutCache).toBeCloseTo(3, 6);
     expect(withCache).toBeLessThan(withoutCache);
@@ -75,7 +81,11 @@ describe('computeCompletionCost', () => {
 
 describe('computeEmbeddingCost', () => {
   it('按嵌入单价计算', () => {
-    const cost = computeEmbeddingCost(1_000_000, { inputPerMtok: 0, outputPerMtok: 0, embeddingPerMtok: 0.02 });
+    const cost = computeEmbeddingCost(1_000_000, {
+      inputPerMtok: 0,
+      outputPerMtok: 0,
+      embeddingPerMtok: 0.02,
+    });
     expect(cost).toBeCloseTo(0.02, 6);
   });
 

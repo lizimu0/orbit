@@ -58,13 +58,13 @@ export async function loadTenantMembership(
       where: { tenantId_userId: { tenantId, userId } },
       select: { role: true, status: true },
     });
-    if (!membership || membership.status !== 'ACTIVE') return null;
+    if (membership?.status !== 'ACTIVE') return null;
 
     const tenant = await tx.tenant.findUnique({
       where: { id: tenantId },
       select: { slug: true, name: true, planTier: true, status: true },
     });
-    if (!tenant || tenant.status !== 'ACTIVE') return null;
+    if (tenant?.status !== 'ACTIVE') return null;
 
     return {
       tenantId,

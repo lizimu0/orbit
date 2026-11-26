@@ -1,8 +1,8 @@
 import { prisma } from '@orbit/db';
-import { buildServer } from './server.js';
 import { API_HOST, env } from './lib/env.js';
 import { logger } from './lib/logger.js';
 import { closeRedis } from './lib/redis.js';
+import { buildServer } from './server.js';
 
 /**
  * 进程入口。

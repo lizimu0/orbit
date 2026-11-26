@@ -18,11 +18,11 @@ invoices（账单，出账后不可变）
 
 **为什么是三层而不是一层**：
 
-| 方案 | 仪表盘查询 | 配额校验 | 出账 | 问题 |
-|---|---|---|---|---|
-| 只查事实表 | 扫百万行，随数据量线性变慢 | 每次 SUM 百万行 | 慢但可接受 | ❌ 仪表盘会成为最慢的接口 |
-| 只查汇总表 | 快 | 快 | 汇总丢失明细，无法对账 | ❌ 客户质疑金额时无法解释 |
-| **三层** | 快 | 快 | 精确且可回溯 | ✅ |
+| 方案       | 仪表盘查询                 | 配额校验        | 出账                   | 问题                      |
+| ---------- | -------------------------- | --------------- | ---------------------- | ------------------------- |
+| 只查事实表 | 扫百万行，随数据量线性变慢 | 每次 SUM 百万行 | 慢但可接受             | ❌ 仪表盘会成为最慢的接口 |
+| 只查汇总表 | 快                         | 快              | 汇总丢失明细，无法对账 | ❌ 客户质疑金额时无法解释 |
+| **三层**   | 快                         | 快              | 精确且可回溯           | ✅                        |
 
 关键点：**事实表永不计入汇总后就删除**。客户问「这 37 块钱是怎么来的」，必须能一条条列出来。
 
@@ -92,6 +92,7 @@ model ModelPrice {
 ## 5. 配额：预扣 + 核对
 
 单纯的「查汇总表判断是否超额」有两个问题：
+
 1. 汇总有延迟（最多 1 小时），可能超一大截才发现
 2. 高并发下多个请求同时通过检查，集体超额
 
@@ -118,18 +119,18 @@ model ModelPrice {
 售价 = 模型成本 × 倍率 + 席位费
 ```
 
-| 档位 | 倍率 | 说明 |
-|---|---|---|
-| FREE | 2.2x | 额度小，倍率高但绝对值低，起引导作用 |
-| PRO | 1.8x | 主力档位 |
-| TEAM | 1.5x | 量大从优 |
-| ENTERPRISE | 合同 | 单独定价 |
+| 档位       | 倍率 | 说明                                 |
+| ---------- | ---- | ------------------------------------ |
+| FREE       | 2.2x | 额度小，倍率高但绝对值低，起引导作用 |
+| PRO        | 1.8x | 主力档位                             |
+| TEAM       | 1.5x | 量大从优                             |
+| ENTERPRISE | 合同 | 单独定价                             |
 
 **BYO 密钥的租户不赚模型差价**：
 
 ```ts
 if (credential.label.startsWith('tenant:')) {
-  unitCostUsd = 0;   // 只记用量，不收模型费
+  unitCostUsd = 0; // 只记用量，不收模型费
 }
 ```
 
@@ -155,26 +156,70 @@ if (credential.label.startsWith('tenant:')) {
 
 每周跑一次离线对账任务：
 
-| 检查项 | 期望 | 不一致时 |
-|---|---|---|
-| `sum(usage_events.cost)` vs `sum(usage_daily.cost)` | 相等（同窗口） | 说明 rollup 漏了或重复，触发补数 |
-| 每个 run 的 `costUsd` vs 其 `run_steps.costUsd` 之和 | 相等 | 说明有步骤未计入 |
-| `usage_daily` 的 token 数 vs 供应商账单 | 差异 < 2% | 超阈值则排查（可能是 cached 统计口径） |
-| 同一 `idempotencyKey` 的行数 | 恰好 1 | 索引失效 |
-| `credit_ledger` 余额 vs 订阅状态 | 逻辑一致 | 人工核查 |
+| 检查项                                               | 期望           | 不一致时                               |
+| ---------------------------------------------------- | -------------- | -------------------------------------- |
+| `sum(usage_events.cost)` vs `sum(usage_daily.cost)`  | 相等（同窗口） | 说明 rollup 漏了或重复，触发补数       |
+| 每个 run 的 `costUsd` vs 其 `run_steps.costUsd` 之和 | 相等           | 说明有步骤未计入                       |
+| `usage_daily` 的 token 数 vs 供应商账单              | 差异 < 2%      | 超阈值则排查（可能是 cached 统计口径） |
+| 同一 `idempotencyKey` 的行数                         | 恰好 1         | 索引失效                               |
+| `credit_ledger` 余额 vs 订阅状态                     | 逻辑一致       | 人工核查                               |
 
 **对账要自动化并告警**。手工对账意味着问题会潜伏几个月。
 
 ## 9. 已知风险与缓解
 
-| 风险 | 影响 | 缓解 |
-|---|---|---|
-| 事实表无限增长 | 查询变慢、磁盘耗尽 | 按月分区（`PARTITION BY RANGE (occurred_at)`），冷分区归档到 S3 |
-| 供应商账单与本地计算有差异 | 客户质疑 | 每月抽样核对，差异写进 SLA 说明 |
-| 客户恶意刷量 | 直接亏损 | 预算上限 + 异常检测（单租户小时成本突增 5 倍告警） |
-| 汇率波动（非 USD 客户） | 账单金额争议 | 账单币种固定 USD，展示时按出账日汇率换算 |
-| 退款与调整 | 账目混乱 | 只增不改：调整走新的 credit_ledger 条目，`refId` 指向原账单 |
-| 时区导致「月度」边界争议 | 客诉 | 统一 UTC 计算周期，账单上明确写出周期起止时间戳 |
+| 风险                       | 影响               | 缓解                                                            |
+| -------------------------- | ------------------ | --------------------------------------------------------------- |
+| 事实表无限增长             | 查询变慢、磁盘耗尽 | 按月分区（`PARTITION BY RANGE (occurred_at)`），冷分区归档到 S3 |
+| 供应商账单与本地计算有差异 | 客户质疑           | 每月抽样核对，差异写进 SLA 说明                                 |
+| 客户恶意刷量               | 直接亏损           | 预算上限 + 异常检测（单租户小时成本突增 5 倍告警）              |
+| 汇率波动（非 USD 客户）    | 账单金额争议       | 账单币种固定 USD，展示时按出账日汇率换算                        |
+| 退款与调整                 | 账目混乱           | 只增不改：调整走新的 credit_ledger 条目，`refId` 指向原账单     |
+| 时区导致「月度」边界争议   | 客诉               | 统一 UTC 计算周期，账单上明确写出周期起止时间戳                 |
+
+## 9.1 ⚠️ 可空列参与唯一约束的陷阱（已修复的真实 bug）
+
+这是本项目实际踩到的坑，值得单独记录。
+
+**现象**：`usage_daily` 的 `@@unique([tenantId, projectId, kind, day])` 看起来正确，
+但 `projectId` 是可空的。汇总任务执行时**每次都插入新行，从不更新已有行**。
+
+**原因**：PostgreSQL 的 `UNIQUE` 约束把 `NULL` 视为互不相等（`NULL != NULL`）。
+SQL 标准如此，Postgres 没有例外。所以下面三行可以同时存在，不违反该唯一约束：
+
+```sql
+('t1', NULL, 'LLM_INPUT_TOKENS', '2026-01-01')
+('t1', NULL, 'LLM_INPUT_TOKENS', '2026-01-01')
+('t1', NULL, 'LLM_INPUT_TOKENS', '2026-01-01')
+```
+
+**连带失效**：`ON CONFLICT (tenant_id, project_id, kind, day)` 对这些 NULL 行**永远不命中**，
+于是每次都走 INSERT 分支 → 汇总金额成倍膨胀 → 账单直接算错。
+
+**为什么这不是「边界情况」**：`usage_events.project_id` 本来就可空（有些调用不归属具体项目），
+而 rollup 的 SQL 直接透传该字段。所以这是**必然发生**的主路径。
+
+**修复**（见 `packages/db/prisma/sql/05_usage_daily_null_fix.sql`）：
+
+```sql
+-- 用表达式索引把 NULL 规范化成哨兵值
+CREATE UNIQUE INDEX usage_daily_null_safe_uidx
+  ON usage_daily (tenant_id, COALESCE(project_id, ''), kind, day);
+
+-- UPSERT 的冲突目标必须与索引表达式**完全一致**才能命中
+INSERT INTO usage_daily (...) VALUES (...)
+ON CONFLICT (tenant_id, COALESCE(project_id, ''), kind, day)
+DO UPDATE SET quantity = usage_daily.quantity + EXCLUDED.quantity;
+```
+
+**为什么不用部分索引**：`WHERE project_id IS NOT NULL` 的部分索引只约束非 NULL 行，
+NULL 行仍会重复——问题原样存在。
+
+**同类隐患**：`ModelRoute @@unique([tenantId, projectId, alias])` 同样含可空列，
+已一并建 NULL-safe 唯一索引 `model_routes_null_safe_uidx`。
+
+**新增审查规则**：任何 `@@unique` 只要包含**可空列**，就必须改用 NULL-safe 表达式索引，
+并同步修正 `ON CONFLICT` 的目标。已写入 `07-engineering-standards.md` 的评审清单。
 
 ## 10. 实施顺序
 

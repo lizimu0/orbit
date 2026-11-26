@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DefaultLlmGateway } from './gateway.js';
 import {
-  ProviderError,
   type CompletionRequest,
   type CompletionResult,
   type EmbeddingResult,
   type ModelRoute,
   type Provider,
+  ProviderError,
   type ProviderKind,
   type StreamChunk,
 } from './types.js';
@@ -246,14 +246,21 @@ describe('DefaultLlmGateway.complete', () => {
       return originalComplete(request);
     };
 
-    const gateway = buildGateway({ openai: provider }, {
-      test: {
-        alias: 'test',
-        candidates: [
-          { provider: 'openai', model: 'primary', overrides: { temperature: 0.1, maxTokens: 256 } },
-        ],
+    const gateway = buildGateway(
+      { openai: provider },
+      {
+        test: {
+          alias: 'test',
+          candidates: [
+            {
+              provider: 'openai',
+              model: 'primary',
+              overrides: { temperature: 0.1, maxTokens: 256 },
+            },
+          ],
+        },
       },
-    });
+    );
 
     await gateway.complete('test', { ...REQUEST, temperature: 0.9 });
 
@@ -302,7 +309,11 @@ describe('DefaultLlmGateway.stream', () => {
   });
 
   it('已经输出 token 后失败时抛错，不降级（避免重复内容）', async () => {
-    const primary = createFakeProvider({ kind: 'openai', streamFailAfter: 2, streamText: ['a', 'b', 'c'] });
+    const primary = createFakeProvider({
+      kind: 'openai',
+      streamFailAfter: 2,
+      streamText: ['a', 'b', 'c'],
+    });
     const backup = createFakeProvider({ kind: 'deepseek', streamText: ['x'] });
     const gateway = buildGateway({ openai: primary, deepseek: backup });
 
@@ -338,9 +349,15 @@ describe('DefaultLlmGateway.stream', () => {
 describe('DefaultLlmGateway.embed', () => {
   it('返回嵌入与成本', async () => {
     const provider = createFakeProvider({ kind: 'openai' });
-    const gateway = buildGateway({ openai: provider }, {
-      embed: { alias: 'embed', candidates: [{ provider: 'openai', model: 'text-embedding-3-small' }] },
-    });
+    const gateway = buildGateway(
+      { openai: provider },
+      {
+        embed: {
+          alias: 'embed',
+          candidates: [{ provider: 'openai', model: 'text-embedding-3-small' }],
+        },
+      },
+    );
 
     const result = await gateway.embed('embed', ['hello', 'world']);
 
@@ -361,15 +378,18 @@ describe('DefaultLlmGateway.embed', () => {
       ],
     });
     const openai = createFakeProvider({ kind: 'openai' });
-    const gateway = buildGateway({ anthropic, openai }, {
-      embed: {
-        alias: 'embed',
-        candidates: [
-          { provider: 'anthropic', model: 'x' },
-          { provider: 'openai', model: 'text-embedding-3-small' },
-        ],
+    const gateway = buildGateway(
+      { anthropic, openai },
+      {
+        embed: {
+          alias: 'embed',
+          candidates: [
+            { provider: 'anthropic', model: 'x' },
+            { provider: 'openai', model: 'text-embedding-3-small' },
+          ],
+        },
       },
-    });
+    );
 
     const result = await gateway.embed('embed', ['hi']);
 

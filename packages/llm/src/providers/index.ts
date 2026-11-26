@@ -21,7 +21,9 @@ export interface Credential {
   label: string;
 }
 
-export type CredentialResolver = (kind: ProviderKind) => Credential | null | Promise<Credential | null>;
+export type CredentialResolver = (
+  kind: ProviderKind,
+) => Credential | null | Promise<Credential | null>;
 
 const DEFAULT_BASE_URLS: Record<ProviderKind, string | undefined> = {
   openai: 'https://api.openai.com/v1',

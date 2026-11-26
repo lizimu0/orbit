@@ -1,4 +1,4 @@
-import { getEnv, type Env } from '@orbit/config';
+import { type Env, getEnv } from '@orbit/config';
 
 /**
  * API 进程的环境变量。

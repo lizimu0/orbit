@@ -32,12 +32,12 @@
 
 ### 2.1 同步路径与异步路径必须分开
 
-| | 同步（api） | 异步（worker） |
-|---|---|---|
-| 特征 | 用户等着看结果，P99 < 10s | 几十秒到几分钟 |
-| 例子 | 登录、列表、对话流式响应 | 文档解析嵌入、Agent 长任务、Webhook 重试 |
-| 失败处理 | 立刻返回错误，用户重试 | 重试 + 死信 + 告警 |
-| 扩容 | 按 QPS 水平扩 | 按队列积压扩，可独立配大内存 |
+|          | 同步（api）               | 异步（worker）                           |
+| -------- | ------------------------- | ---------------------------------------- |
+| 特征     | 用户等着看结果，P99 < 10s | 几十秒到几分钟                           |
+| 例子     | 登录、列表、对话流式响应  | 文档解析嵌入、Agent 长任务、Webhook 重试 |
+| 失败处理 | 立刻返回错误，用户重试    | 重试 + 死信 + 告警                       |
+| 扩容     | 按 QPS 水平扩             | 按队列积压扩，可独立配大内存             |
 
 把 PDF 解析塞进 HTTP 请求是最常见的架构错误：连接超时、内存爆掉、无法重试。
 所以**所有超过 2 秒的工作都进队列**。
@@ -46,18 +46,20 @@
 
 三种多租户方案对比：
 
-| 方案 | 隔离性 | 成本 | 迁移复杂度 | 适用 |
-|---|---|---|---|---|
-| 每租户独立库 | 最强 | 最高（连接数爆炸） | 极难 | < 100 个大客户 |
-| 每租户独立 schema | 强 | 中 | 难（schema 漂移） | 数百租户 |
-| **共享 schema + tenant_id** | 中（靠 RLS 兜底） | 最低 | 易（一次迁移） | **数千~数十万租户** |
+| 方案                        | 隔离性            | 成本               | 迁移复杂度        | 适用                |
+| --------------------------- | ----------------- | ------------------ | ----------------- | ------------------- |
+| 每租户独立库                | 最强              | 最高（连接数爆炸） | 极难              | < 100 个大客户      |
+| 每租户独立 schema           | 强                | 中                 | 难（schema 漂移） | 数百租户            |
+| **共享 schema + tenant_id** | 中（靠 RLS 兜底） | 最低               | 易（一次迁移）    | **数千~数十万租户** |
 
 选第三种，因为：
+
 - 我们面向长尾 SaaS 客户，租户数量可能上万，独立库/schema 运维不动
 - Postgres RLS 提供了**数据库层**的强制隔离，不依赖应用代码自觉
 - 成本核算、跨租户运维（账单汇总）在单库内是普通 SQL
 
 代价与缓解：
+
 - **热点租户**：超大租户走「专用分片」——按 `tenant_id` 哈希分库，路由层切换（M4 之后再做）
 - **噪声邻居**：配额 + 限流 + 连接池隔离（每租户最多占 X 个连接）
 - **误删风险**：软删除 + 审计 + 定期 PITR 演练
@@ -66,13 +68,13 @@
 
 最初考虑 NestJS（生态成熟、DI 完整），最终选 **Fastify + 显式模块组合**：
 
-| 因素 | NestJS | Fastify |
-|---|---|---|
-| ESM 支持 | 依赖 `reflect-metadata` + 装饰器，ESM 下坑多 | 原生 ESM 友好 |
-| 性能 | 中等（基于 Fastify，但有额外开销） | 最快之一 |
-| 类型推导 | 装饰器元数据，IDE 跳转弱 | Zod schema 直接推类型 |
-| 学习成本 | 高（DI/模块/装饰器一套） | 低（就是函数） |
-| 可控性 | 框架约定强，定制要绕 | 完全可控 |
+| 因素     | NestJS                                       | Fastify               |
+| -------- | -------------------------------------------- | --------------------- |
+| ESM 支持 | 依赖 `reflect-metadata` + 装饰器，ESM 下坑多 | 原生 ESM 友好         |
+| 性能     | 中等（基于 Fastify，但有额外开销）           | 最快之一              |
+| 类型推导 | 装饰器元数据，IDE 跳转弱                     | Zod schema 直接推类型 |
+| 学习成本 | 高（DI/模块/装饰器一套）                     | 低（就是函数）        |
+| 可控性   | 框架约定强，定制要绕                         | 完全可控              |
 
 在 monorepo + 全 ESM + Zod 统一校验的前提下，NestJS 的收益（DI 容器）抵不过成本。
 我们用**显式依赖注入**：`buildServer({ deps })` 把依赖传进去，测试时传 mock，比 DI 容器更透明。
@@ -212,23 +214,24 @@ usage_daily (tenant × project × kind × day)
   "entry": "retrieve",
   "nodes": [
     { "id": "retrieve", "type": "retrieve", "config": { "knowledgeBaseId": "...", "topK": 6 } },
-    { "id": "plan",     "type": "llm",      "config": { "route": "fast" } },
-    { "id": "search",   "type": "tool",     "config": { "toolId": "..." } },
-    { "id": "check",    "type": "condition","config": { "expr": "steps.plan.confidence > 0.7" } },
-    { "id": "answer",   "type": "llm",      "config": { "route": "smart" } },
-    { "id": "review",   "type": "approval", "config": { "channel": "email" } }
+    { "id": "plan", "type": "llm", "config": { "route": "fast" } },
+    { "id": "search", "type": "tool", "config": { "toolId": "..." } },
+    { "id": "check", "type": "condition", "config": { "expr": "steps.plan.confidence > 0.7" } },
+    { "id": "answer", "type": "llm", "config": { "route": "smart" } },
+    { "id": "review", "type": "approval", "config": { "channel": "email" } }
   ],
   "edges": [
     { "from": "retrieve", "to": "plan" },
-    { "from": "plan",     "to": "search" },
-    { "from": "search",   "to": "check" },
-    { "from": "check",    "to": "answer", "when": "true" },
-    { "from": "check",    "to": "search", "when": "false", "maxIterations": 3 }
+    { "from": "plan", "to": "search" },
+    { "from": "search", "to": "check" },
+    { "from": "check", "to": "answer", "when": "true" },
+    { "from": "check", "to": "search", "when": "false", "maxIterations": 3 }
   ]
 }
 ```
 
 执行规则：
+
 1. 从 `entry` 开始，按边遍历（DFS 语义，单活跃分支 —— 不做并行，避免复杂度失控）
 2. 每个节点执行前写 `run_steps(status=RUNNING)`，执行后更新为 `SUCCEEDED/FAILED`
 3. `maxIterations` 防止死循环（默认 3，全局 `config.maxSteps` 默认 20）
@@ -240,14 +243,14 @@ usage_daily (tenant × project × kind × day)
 
 ## 6. 可观测性
 
-| 层 | 手段 |
-|---|---|
-| 请求 | 每请求 `requestId`，透传到日志、错误响应、run.traceId |
-| 运行 | `runs` + `run_steps` 记录每步输入输出、模型、token、成本、耗时 |
+| 层       | 手段                                                                    |
+| -------- | ----------------------------------------------------------------------- |
+| 请求     | 每请求 `requestId`，透传到日志、错误响应、run.traceId                   |
+| 运行     | `runs` + `run_steps` 记录每步输入输出、模型、token、成本、耗时          |
 | 模型调用 | `onCall` 钩子 → 结构化日志（provider/model/attempt/latency/cost/error） |
-| 指标 | Prometheus：请求 P50/P95/P99、队列积压、网关错误率、每租户 token 速率 |
-| 追踪 | OpenTelemetry（可选，`OTEL_EXPORTER_OTLP_ENDPOINT` 未配置则不上报） |
-| 告警 | 错误率 > 1%、队列积压 > 1000、单租户小时成本 > 阈值、上游 429 比例 > 5% |
+| 指标     | Prometheus：请求 P50/P95/P99、队列积压、网关错误率、每租户 token 速率   |
+| 追踪     | OpenTelemetry（可选，`OTEL_EXPORTER_OTLP_ENDPOINT` 未配置则不上报）     |
+| 告警     | 错误率 > 1%、队列积压 > 1000、单租户小时成本 > 阈值、上游 429 比例 > 5% |
 
 **日志原则**：绝不打印 prompt 全文（可能含用户隐私）与密钥；需要排障时打印
 `hash(prompt)` + 长度 + 前 50 字符（脱敏后），并受 `LOG_LEVEL=debug` 控制。
@@ -281,35 +284,36 @@ usage_daily (tenant × project × kind × day)
 
 ## 8. 技术选型总表
 
-| 层 | 选择 | 理由 | 备选与否决原因 |
-|---|---|---|---|
-| 包管理 | pnpm + Turborepo | 磁盘高效、workspace 协议、增量构建 | npm workspaces（慢）、Nx（重） |
-| 语言 | TypeScript 5.9 strict | 前后端同语言，类型即文档 | — |
-| Web 框架 | Next.js 15 App Router | RSC 减少客户端 JS、生态最好 | Remix（生态小）、Vite SPA（无 SSR） |
-| API 框架 | Fastify 5 | 最快、ESM 友好、插件模型清晰 | NestJS（装饰器+ESM 坑）、Hono（生态弱） |
-| ORM | Prisma 6 | 类型安全、迁移工具成熟 | Drizzle（迁移弱）、TypeORM（类型弱） |
-| 数据库 | PostgreSQL 16 + pgvector | 一个库解决关系+向量+全文，少一个组件就少一个故障点 | 专用向量库（多一套运维，万级租户不划算） |
-| 缓存/队列 | Redis 7 + BullMQ | 队列语义完整（重试/延迟/优先级/死信） | SQS（云锁定）、pg-boss（吞吐低） |
-| 对象存储 | S3 兼容（MinIO 本地） | 无厂商锁定，本地可跑 | — |
-| 校验 | Zod | 运行时+编译期同一份定义，能生成 OpenAPI | Yup（类型弱）、io-ts（难用） |
-| 样式 | Tailwind v4 + 手写组件 | 无运行时、可定制、无锁定 | MUI/AntD（重、难改） |
-| 测试 | Vitest + Testcontainers | 快、ESM 原生、真 DB 集成测试 | Jest（ESM 坑） |
-| Lint/Format | Biome | 一个工具替代 ESLint+Prettier，快 10x | ESLint（配置地狱） |
-| 鉴权 | jose（JWT）+ argon2id | 标准、无状态、可审计 | NextAuth（耦合框架）、Passport（重） |
+| 层          | 选择                     | 理由                                               | 备选与否决原因                           |
+| ----------- | ------------------------ | -------------------------------------------------- | ---------------------------------------- |
+| 包管理      | pnpm + Turborepo         | 磁盘高效、workspace 协议、增量构建                 | npm workspaces（慢）、Nx（重）           |
+| 语言        | TypeScript 5.9 strict    | 前后端同语言，类型即文档                           | —                                        |
+| Web 框架    | Next.js 15 App Router    | RSC 减少客户端 JS、生态最好                        | Remix（生态小）、Vite SPA（无 SSR）      |
+| API 框架    | Fastify 5                | 最快、ESM 友好、插件模型清晰                       | NestJS（装饰器+ESM 坑）、Hono（生态弱）  |
+| ORM         | Prisma 6                 | 类型安全、迁移工具成熟                             | Drizzle（迁移弱）、TypeORM（类型弱）     |
+| 数据库      | PostgreSQL 16 + pgvector | 一个库解决关系+向量+全文，少一个组件就少一个故障点 | 专用向量库（多一套运维，万级租户不划算） |
+| 缓存/队列   | Redis 7 + BullMQ         | 队列语义完整（重试/延迟/优先级/死信）              | SQS（云锁定）、pg-boss（吞吐低）         |
+| 对象存储    | S3 兼容（MinIO 本地）    | 无厂商锁定，本地可跑                               | —                                        |
+| 校验        | Zod                      | 运行时+编译期同一份定义，能生成 OpenAPI            | Yup（类型弱）、io-ts（难用）             |
+| 样式        | Tailwind v4 + 手写组件   | 无运行时、可定制、无锁定                           | MUI/AntD（重、难改）                     |
+| 测试        | Vitest + Testcontainers  | 快、ESM 原生、真 DB 集成测试                       | Jest（ESM 坑）                           |
+| Lint/Format | Biome                    | 一个工具替代 ESLint+Prettier，快 10x               | ESLint（配置地狱）                       |
+| 鉴权        | jose（JWT）+ argon2id    | 标准、无状态、可审计                               | NextAuth（耦合框架）、Passport（重）     |
 
 ## 9. 扩展性设计
 
 **当前架构能撑到多少？**（单 Region，PG 16 主从）
 
-| 指标 | 估算上限 | 瓶颈点 | 突破方式 |
-|---|---|---|---|
-| API QPS | ~5,000 | PG 连接数 | 加只读副本、连接池（PgBouncer） |
-| 租户数 | ~50,000 | usage_daily 行数 | 按租户分片 |
-| 文档 chunk 数 | ~50,000,000 | HNSW 索引内存 | 分片 + 按租户部分索引 |
-| 并发 run | ~2,000 | worker 数量 | 水平扩 worker（无状态） |
-| 月 token 量 | ~100 亿 | 上游配额 | 多供应商 + BYO |
+| 指标          | 估算上限    | 瓶颈点           | 突破方式                        |
+| ------------- | ----------- | ---------------- | ------------------------------- |
+| API QPS       | ~5,000      | PG 连接数        | 加只读副本、连接池（PgBouncer） |
+| 租户数        | ~50,000     | usage_daily 行数 | 按租户分片                      |
+| 文档 chunk 数 | ~50,000,000 | HNSW 索引内存    | 分片 + 按租户部分索引           |
+| 并发 run      | ~2,000      | worker 数量      | 水平扩 worker（无状态）         |
+| 月 token 量   | ~100 亿     | 上游配额         | 多供应商 + BYO                  |
 
 **明确的扩展路径**（不做过度设计，但留好接口）：
+
 1. 队列积压 → 加 worker（无状态，直接扩）
 2. PG 读压力 → 读副本 + `withTenant` 支持指定只读连接
 3. 向量检索变慢 → 按 `tenant_id` 分表 + 每租户部分索引

@@ -14,12 +14,12 @@ import {
 import { Building2, ChevronDown, LogOut, Menu, UserRound, X } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect } from 'react';
 import type { ReactNode } from 'react';
+import { useEffect } from 'react';
 import { Logo } from '@/components/logo';
+import type { ApiUser } from '@/lib/api-types';
 import { useLogout } from '@/lib/hooks/use-auth';
 import { useTenants } from '@/lib/hooks/use-tenants';
-import type { ApiUser } from '@/lib/api-types';
 import { NAV_ITEMS } from '@/lib/nav';
 import { useUiStore } from '@/lib/stores/ui-store';
 import { SidebarNav } from './sidebar-nav';
@@ -51,7 +51,9 @@ function TenantSwitcher() {
         <Button variant="outline" size="sm" className="max-w-56 justify-between">
           <span className="flex min-w-0 items-center gap-2">
             <Building2 className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="truncate">{current?.name ?? (isLoading ? '加载中…' : '我的团队')}</span>
+            <span className="truncate">
+              {current?.name ?? (isLoading ? '加载中…' : '我的团队')}
+            </span>
           </span>
           <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
         </Button>

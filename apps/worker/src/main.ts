@@ -1,12 +1,12 @@
-import { QUEUE_NAMES, getEnv } from '@orbit/config';
+import { getEnv, QUEUE_NAMES } from '@orbit/config';
 import { prisma } from '@orbit/db';
-import { Worker, type Job } from 'bullmq';
+import { type Job, Worker } from 'bullmq';
 import { logger } from './logger.js';
+import { type AgentRunJob, agentRunProcessor } from './processors/agent-run.js';
+import { type DocumentIngestJob, documentIngestProcessor } from './processors/document-ingest.js';
+import { type UsageRollupJob, usageRollupProcessor } from './processors/usage-rollup.js';
+import { type WebhookDeliverJob, webhookDeliverProcessor } from './processors/webhook-deliver.js';
 import { closeQueues, connection, getQueue } from './queues.js';
-import { documentIngestProcessor, type DocumentIngestJob } from './processors/document-ingest.js';
-import { agentRunProcessor, type AgentRunJob } from './processors/agent-run.js';
-import { webhookDeliverProcessor, type WebhookDeliverJob } from './processors/webhook-deliver.js';
-import { usageRollupProcessor, type UsageRollupJob } from './processors/usage-rollup.js';
 
 /**
  * Worker 入口。

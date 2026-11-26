@@ -25,7 +25,13 @@ export const DEFAULT_ROUTES: Record<string, ModelRoute> = {
     alias: 'smart',
     candidates: [
       { provider: 'openai', model: 'gpt-4o', weight: 1, timeoutMs: 90_000, maxRetries: 2 },
-      { provider: 'anthropic', model: 'anthropic-flagship', weight: 1, timeoutMs: 90_000, maxRetries: 1 },
+      {
+        provider: 'anthropic',
+        model: 'anthropic-flagship',
+        weight: 1,
+        timeoutMs: 90_000,
+        maxRetries: 1,
+      },
       { provider: 'deepseek', model: 'deepseek-chat', weight: 0, timeoutMs: 60_000, maxRetries: 1 },
     ],
   },
@@ -33,13 +39,25 @@ export const DEFAULT_ROUTES: Record<string, ModelRoute> = {
     alias: 'vision',
     candidates: [
       { provider: 'openai', model: 'gpt-4o', weight: 1, timeoutMs: 90_000, maxRetries: 1 },
-      { provider: 'google', model: 'gemini-2.5-flash', weight: 1, timeoutMs: 60_000, maxRetries: 1 },
+      {
+        provider: 'google',
+        model: 'gemini-2.5-flash',
+        weight: 1,
+        timeoutMs: 60_000,
+        maxRetries: 1,
+      },
     ],
   },
   embed: {
     alias: 'embed',
     candidates: [
-      { provider: 'openai', model: 'text-embedding-3-small', weight: 1, timeoutMs: 60_000, maxRetries: 2 },
+      {
+        provider: 'openai',
+        model: 'text-embedding-3-small',
+        weight: 1,
+        timeoutMs: 60_000,
+        maxRetries: 2,
+      },
     ],
   },
 };

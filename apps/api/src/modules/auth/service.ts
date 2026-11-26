@@ -1,19 +1,19 @@
-import { Prisma, prisma, withBypass, type TenantTx } from '@orbit/db';
 import { hashToken } from '@orbit/crypto';
-import { ConflictError, UnauthorizedError, isPrismaNotFound } from '../../lib/errors.js';
+import { Prisma, prisma, type TenantTx, withBypass } from '@orbit/db';
+import { env } from '../../lib/env.js';
+import { ConflictError, isPrismaNotFound, UnauthorizedError } from '../../lib/errors.js';
 import { listUserTenants, pickDefaultTenant, type UserTenantSummary } from '../../lib/identity.js';
-import { hashPassword, needsRehash, verifyPassword } from '../../lib/password.js';
 import {
+  type AccessTokenClaims,
   signAccessToken,
   signRefreshToken,
   verifyAccessToken,
   verifyRefreshToken,
-  type AccessTokenClaims,
 } from '../../lib/jwt.js';
-import { loadTenantMembership } from '../../middleware/tenant.js';
+import { hashPassword, needsRehash, verifyPassword } from '../../lib/password.js';
 import type { MembershipRoleName } from '../../lib/roles.js';
 import { slugify, withRandomSuffix } from '../../lib/slug.js';
-import { env } from '../../lib/env.js';
+import { loadTenantMembership } from '../../middleware/tenant.js';
 import type { LoginInput, RegisterInput, SessionResponse } from './schemas.js';
 
 /**
@@ -40,7 +40,6 @@ interface IssuedTokens {
   refreshExpiresIn: number;
 }
 
-
 const MAX_SESSION_FAMILY = 50; // 防御：一族的活跃会话数上限，防止无限轮换堆积
 
 /** 对外暴露的 refresh 有效期供 cookie 使用 */
@@ -58,9 +57,11 @@ async function createSessionAndTokens(
 ): Promise<IssuedTokens> {
   // 先生成 refresh 明文，再回填会话行，避免「先写库后签名」的循环依赖
   const family = familyId ?? crypto.randomUUID();
-  const provisional = await signRefreshToken(
-    { userId, familyId: family, ...(tenant ? { tenantId: tenant.id } : {}) },
-  );
+  const provisional = await signRefreshToken({
+    userId,
+    familyId: family,
+    ...(tenant ? { tenantId: tenant.id } : {}),
+  });
 
   const session = await prisma.session.create({
     data: {
@@ -131,9 +132,7 @@ async function ensureTenantSlug(tx: TenantTx, name: string): Promise<string> {
 }
 
 /** 把租户摘要转成会话响应里的 tenant 字段 */
-function toSessionTenant(
-  tenant: UserTenantSummary | null,
-): SessionResponse['tenant'] {
+function toSessionTenant(tenant: UserTenantSummary | null): SessionResponse['tenant'] {
   if (!tenant) return null;
   return {
     id: tenant.tenantId,
@@ -223,7 +222,12 @@ export async function register(input: RegisterInput, meta: AuthMeta): Promise<Re
     accessToken: tokens.accessToken,
     expiresIn: tokens.accessExpiresIn,
     user: created.user,
-    tenant: { id: created.tenant.id, slug: created.tenant.slug, name: created.tenant.name, role: 'OWNER' },
+    tenant: {
+      id: created.tenant.id,
+      slug: created.tenant.slug,
+      name: created.tenant.name,
+      role: 'OWNER',
+    },
     tokens,
   };
 }
@@ -244,7 +248,7 @@ export async function login(input: LoginInput, meta: AuthMeta): Promise<LoginRes
 
   // 统一错误文案：不区分「无此邮箱」与「密码错误」
   const invalid = new UnauthorizedError('邮箱或密码不正确', { reason: 'invalid_credentials' });
-  if (!user || !user.passwordHash) throw invalid;
+  if (!user?.passwordHash) throw invalid;
 
   const ok = await verifyPassword(user.passwordHash, input.password);
   if (!ok) throw invalid;
@@ -295,7 +299,14 @@ export async function refresh(token: string, meta: AuthMeta): Promise<RefreshRes
   // 2) 查会话行
   const session = await prisma.session.findUnique({
     where: { tokenHash: hashToken(token) },
-    select: { id: true, userId: true, tenantId: true, familyId: true, expiresAt: true, revokedAt: true },
+    select: {
+      id: true,
+      userId: true,
+      tenantId: true,
+      familyId: true,
+      expiresAt: true,
+      revokedAt: true,
+    },
   });
 
   // 3) 找不到 → 可能是「已轮换的旧 token 被再次使用」（窃取重放）
@@ -400,7 +411,13 @@ export async function logout(params: {
 export type PlanTierName = 'FREE' | 'PRO' | 'TEAM' | 'ENTERPRISE';
 
 export interface MeResult {
-  user: { id: string; email: string; name: string | null; avatarUrl: string | null; locale: string };
+  user: {
+    id: string;
+    email: string;
+    name: string | null;
+    avatarUrl: string | null;
+    locale: string;
+  };
   tenants: Array<{
     id: string;
     slug: string;

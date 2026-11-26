@@ -10,14 +10,14 @@
 
 Orbit 解决的是「AI 功能 POC 很快，上生产很难」的问题：
 
-| 问题 | Orbit 的做法 |
-|---|---|
-| 每家业务线各自调 API，Key 满天飞 | 统一模型网关（别名抽象 + 自动降级） |
-| 成本月底才炸 | 三级用量计量（租户/项目/步骤），精确到 6 位小数 |
-| 换模型要改代码回归一周 | 业务只写 `smart` / `fast`，换模型改配置即可 |
-| 回答不准、瞎编 | 混合检索 RAG（向量 + 关键词 + RRF 融合），带可点击引用 |
-| 出了事故查不到 | run/step 全链路记录，版本不可变可重放 |
-| 客户要求数据隔离与密钥自持 | 行级 RLS + BYO 密钥信封加密 |
+| 问题                             | Orbit 的做法                                           |
+| -------------------------------- | ------------------------------------------------------ |
+| 每家业务线各自调 API，Key 满天飞 | 统一模型网关（别名抽象 + 自动降级）                    |
+| 成本月底才炸                     | 三级用量计量（租户/项目/步骤），精确到 6 位小数        |
+| 换模型要改代码回归一周           | 业务只写 `smart` / `fast`，换模型改配置即可            |
+| 回答不准、瞎编                   | 混合检索 RAG（向量 + 关键词 + RRF 融合），带可点击引用 |
+| 出了事故查不到                   | run/step 全链路记录，版本不可变可重放                  |
+| 客户要求数据隔离与密钥自持       | 行级 RLS + BYO 密钥信封加密                            |
 
 **不是**低代码搭建器，**不是**模型训练平台，**不是**通用 BI。
 
@@ -27,19 +27,23 @@ Orbit 解决的是「AI 功能 POC 很快，上生产很难」的问题：
 
 **M0（地基）已完成并通过验证。**
 
-| 项 | 状态 |
-|---|---|
-| 11 个 workspace 类型检查 | ✅ 全部通过 |
-| 单元测试 | ✅ 98 个通过 |
-| API 构建与启动 | ✅ 构建成功，HTTP 服务正常 |
-| Worker 构建 | ✅ 构建成功 |
-| Prisma schema | ✅ 通过校验，将 Client 生成成功 |
-| OpenAPI 契约生成 | ✅ 11 个路由 + 2 种鉴权方案 |
-| **数据库迁移实跑** | ⚠️ **未验证**（当前环境无 Docker/PG/Redis） |
+| 项                     | 状态                                                 |
+| ---------------------- | ---------------------------------------------------- |
+| 10 个 tsc 项目类型检查 | ✅ 全部通过                                          |
+| 单元测试               | ✅ 112 个通过（含 14 条 SQL 不变量检查）             |
+| Biome lint             | ✅ 0 error（4 个已知复杂度 warning）                 |
+| API 构建与启动         | ✅ 构建成功，HTTP 服务实测正常                       |
+| Worker 构建            | ✅ 构建成功                                          |
+| Web 构建               | ✅ Next.js 生产构建成功（13 个路由）                 |
+| Prisma schema          | ✅ 通过校验，Client 生成成功                         |
+| OpenAPI 契约生成       | ✅ 11 个路由 + 2 种鉴权方案                          |
+| 原生 SQL 静态解析      | ✅ 21 条通过 AST 解析，13 条为解析器不支持的 PG 特性 |
+| **数据库迁移实跑**     | ⚠️ **未验证**（当前环境无 Docker/PG/Redis）          |
 
 > ⚠️ **重要**：本机没有 Docker、PostgreSQL、Redis，所以迁移、RLS 策略、种子数据
-> **都没有在真实数据库上跑过**。SQL 已按 Postgres 16 + pgvector 语法编写并通过人工审查，
-> 但**首次在有 Docker 的机器上执行时，请预期需要修几个小问题**（详见「快速开始」后的说明）。
+> **都没有在真实数据库上跑过**。SQL 已按 Postgres 16 + pgvector 语法编写，
+> 通过 AST 静态解析与 14 条不变量测试，但**首次在有 Docker 的机器上执行时，
+> 请预期需要修几个小问题**（详见「快速开始」后的排查表）。
 
 ### 已验证的行为
 
@@ -48,6 +52,16 @@ Orbit 解决的是「AI 功能 POC 很快，上生产很难」的问题：
 - 非法注册请求 → 422 `VALIDATION_FAILED` + 字段级 `issues`
 - 不存在的路由 → 404 + 统一错误结构
 - `/openapi.json` 正确生成完整 spec
+- `seed.ts` 在无数据库时给出清晰错误（`P1001 无法连接`），不会误报配置问题
+
+### 建模阶段修掉的一个真实缺陷
+
+**可空列参与唯一约束导致账单算错**（详见 [05-billing §9.1](docs/05-billing-and-metering.md)）：
+
+`usage_daily` 的 `@@unique([tenantId, projectId, kind, day])` 中 `projectId` 可空，
+而 PostgreSQL 视 `NULL != NULL`，导致唯一约束对租户级用量**完全失效**，
+`ON CONFLICT` 永不命中，汇总重复累加。已改用 NULL-safe 表达式索引修复，
+并加 14 条 SQL 不变量测试锁定该行为。
 
 ---
 
@@ -97,12 +111,12 @@ API 文档：<http://localhost:4000/docs>（仅开发环境）
 
 `pnpm db:migrate` 或 `pnpm db:sql` 可能报错，这是**预期内的**（见上文「当前状态」）。常见问题：
 
-| 报错 | 原因 | 解决 |
-|---|---|---|
-| `extension "vector" is not available` | 镜像不含 pgvector | 确认用 `pgvector/pgvector:pg16` 镜像（compose 里已指定） |
-| `permission denied to create extension` | 非超级用户 | 用 compose 里的默认用户（orbit 是超级用户） |
-| `type "usage_kind" does not exist` | 迁移未包含枚举 | 先跑 `prisma migrate dev`，再跑 `db:sql` |
-| RLS 策略报 `must be owner of table` | Prisma migrate 与 SQL 步骤角色不同 | 确认两步用同一个 `DATABASE_URL` |
+| 报错                                    | 原因                               | 解决                                                     |
+| --------------------------------------- | ---------------------------------- | -------------------------------------------------------- |
+| `extension "vector" is not available`   | 镜像不含 pgvector                  | 确认用 `pgvector/pgvector:pg16` 镜像（compose 里已指定） |
+| `permission denied to create extension` | 非超级用户                         | 用 compose 里的默认用户（orbit 是超级用户）              |
+| `type "usage_kind" does not exist`      | 迁移未包含枚举                     | 先跑 `prisma migrate dev`，再跑 `db:sql`                 |
+| RLS 策略报 `must be owner of table`     | Prisma migrate 与 SQL 步骤角色不同 | 确认两步用同一个 `DATABASE_URL`                          |
 
 ---
 
@@ -128,16 +142,16 @@ docs/         设计文档（见下）
 
 ## 文档
 
-| 文档 | 内容 |
-|---|---|
-| [01-vision.md](docs/01-vision.md) | 产品定义、用户旅程、商业模式、成功指标 |
-| [02-architecture.md](docs/02-architecture.md) | 系统分层、数据流、扩展性、技术选型总表 |
-| [02b-adr.md](docs/02b-adr.md) | 12 条架构决策记录（背景/选项/决定/后果） |
-| [03-roadmap.md](docs/03-roadmap.md) | M0-M5 里程碑与任务拆解 |
-| [04-llm-gateway-and-rag.md](docs/04-llm-gateway-and-rag.md) | 网关重试/降级规则、RAG 检索与评估 |
-| [05-billing-and-metering.md](docs/05-billing-and-metering.md) | 三层计量、幂等、配额、对账 |
-| [06-security-and-compliance.md](docs/06-security-and-compliance.md) | 威胁模型、多租户隔离、SSRF、提示词注入 |
-| [07-engineering-standards.md](docs/07-engineering-standards.md) | 代码规范、测试策略、已知工程债 |
+| 文档                                                                | 内容                                     |
+| ------------------------------------------------------------------- | ---------------------------------------- |
+| [01-vision.md](docs/01-vision.md)                                   | 产品定义、用户旅程、商业模式、成功指标   |
+| [02-architecture.md](docs/02-architecture.md)                       | 系统分层、数据流、扩展性、技术选型总表   |
+| [02b-adr.md](docs/02b-adr.md)                                       | 12 条架构决策记录（背景/选项/决定/后果） |
+| [03-roadmap.md](docs/03-roadmap.md)                                 | M0-M5 里程碑与任务拆解                   |
+| [04-llm-gateway-and-rag.md](docs/04-llm-gateway-and-rag.md)         | 网关重试/降级规则、RAG 检索与评估        |
+| [05-billing-and-metering.md](docs/05-billing-and-metering.md)       | 三层计量、幂等、配额、对账               |
+| [06-security-and-compliance.md](docs/06-security-and-compliance.md) | 威胁模型、多租户隔离、SSRF、提示词注入   |
+| [07-engineering-standards.md](docs/07-engineering-standards.md)     | 代码规范、测试策略、已知工程债           |
 
 ---
 

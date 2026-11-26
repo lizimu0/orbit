@@ -1,23 +1,23 @@
-import { API_PREFIX, HEADERS } from '@orbit/config';
-import fastifyMultipart from '@fastify/multipart';
-import Fastify, { type FastifyInstance, type RawServerDefault } from 'fastify';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Logger } from 'pino';
+import fastifyMultipart from '@fastify/multipart';
+import { API_PREFIX, HEADERS } from '@orbit/config';
+import Fastify, { type FastifyInstance, type RawServerDefault } from 'fastify';
 import {
   serializerCompiler,
   validatorCompiler,
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
+import type { Logger } from 'pino';
 import { env } from './lib/env.js';
 import { logger } from './lib/logger.js';
+import { authRoutes } from './modules/auth/routes.js';
+import { healthRoutes } from './modules/health/routes.js';
+import { projectRoutes } from './modules/projects/routes.js';
+import { tenantRoutes } from './modules/tenants/routes.js';
 import errorHandlerPlugin from './plugins/error-handler.js';
 import openapiPlugin from './plugins/openapi.js';
 import requestContextPlugin from './plugins/request-context.js';
 import securityPlugin from './plugins/security.js';
-import { healthRoutes } from './modules/health/routes.js';
-import { authRoutes } from './modules/auth/routes.js';
-import { tenantRoutes } from './modules/tenants/routes.js';
-import { projectRoutes } from './modules/projects/routes.js';
 
 /**
  * 应用实例类型。

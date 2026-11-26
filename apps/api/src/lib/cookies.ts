@@ -32,7 +32,12 @@ const refreshCookieOptions = {
 
 export function setAuthCookies(
   reply: FastifyReply,
-  tokens: { accessToken: string; refreshToken: string; accessExpiresIn: number; refreshExpiresIn: number },
+  tokens: {
+    accessToken: string;
+    refreshToken: string;
+    accessExpiresIn: number;
+    refreshExpiresIn: number;
+  },
 ): void {
   reply.setCookie(COOKIE_NAMES.ACCESS, tokens.accessToken, {
     ...baseCookieOptions,

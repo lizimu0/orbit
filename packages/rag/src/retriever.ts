@@ -82,7 +82,10 @@ export function reciprocalRankFusion(
  * 去重：同一文档相邻 chunk 内容高度重叠时合并，
  * 避免把 3 段几乎一样的话塞进上下文浪费 token。
  */
-export function dedupeChunks(chunks: RetrievedChunk[], similarityThreshold = 0.9): RetrievedChunk[] {
+export function dedupeChunks(
+  chunks: RetrievedChunk[],
+  similarityThreshold = 0.9,
+): RetrievedChunk[] {
   const kept: RetrievedChunk[] = [];
   for (const chunk of chunks) {
     const isDuplicate = kept.some(

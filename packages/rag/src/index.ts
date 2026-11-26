@@ -6,21 +6,21 @@
  * 这样这个包可以在测试与浏览器环境（未来做本地预览）里直接跑。
  */
 export {
-  chunkDocument,
-  normalizeText,
   type Chunk,
   type ChunkOptions,
   type ChunkStrategy,
+  chunkDocument,
+  normalizeText,
 } from './chunker.js';
 
 export {
-  reciprocalRankFusion,
+  buildContextBlock,
   dedupeChunks,
   jaccardSimilarity,
-  selectWithinBudget,
-  buildContextBlock,
   RAG_SYSTEM_PROMPT,
   type RetrievedChunk,
   type RetrieveOptions,
   type Retriever,
+  reciprocalRankFusion,
+  selectWithinBudget,
 } from './retriever.js';

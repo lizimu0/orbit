@@ -4,13 +4,13 @@
 
 ### 1.1 要解决什么
 
-| 问题 | 不解决的后果 |
-|---|---|
-| 供应商 API 各异（协议、错误码、用量字段） | 每接一个供应商就要改一遍业务代码 |
-| 供应商会挂、会限流 | 用户看到 500，而不是「换个模型继续」 |
-| 价格随时变 | 成本算错，账单对不上 |
-| 模型标识硬编码 | 换模型要发版 |
-| 租户要自带 Key | 无法服务有合规要求的大客户 |
+| 问题                                      | 不解决的后果                         |
+| ----------------------------------------- | ------------------------------------ |
+| 供应商 API 各异（协议、错误码、用量字段） | 每接一个供应商就要改一遍业务代码     |
+| 供应商会挂、会限流                        | 用户看到 500，而不是「换个模型继续」 |
+| 价格随时变                                | 成本算错，账单对不上                 |
+| 模型标识硬编码                            | 换模型要发版                         |
+| 租户要自带 Key                            | 无法服务有合规要求的大客户           |
 
 ### 1.2 分层
 
@@ -42,17 +42,17 @@
 
 这是最容易做错的地方。明确规则：
 
-| 错误类型 | 是否重试同候选 | 是否降级到下一候选 | 说明 |
-|---|---|---|---|
-| `rate_limit` (429) | ✅ 退避后重试 | ✅ 重试耗尽后降级 | 读 `Retry-After` 头 |
-| `timeout` | ✅ 重试 1 次 | ✅ | 超时可能是偶发 |
-| `overloaded` (529/503) | ✅ 短退避 | ✅ | 上游过载，换候选更好 |
-| `server` (5xx) | ✅ 重试 1 次 | ✅ | |
-| `network` | ✅ 重试 1 次 | ✅ | DNS/连接问题 |
-| `auth` (401/403) | ❌ | ✅ 立即降级 | 密钥失效，重试无意义 |
-| `invalid_request` (400) | ❌ | ✅ 立即降级 | 可能是模型不支持某参数 |
-| `context_length` | ❌ | ✅ 立即降级 | 换长上下文模型可能成功 |
-| `content_filter` | ❌ | ❌ 直接失败 | 换模型也会被拦，浪费钱 |
+| 错误类型                | 是否重试同候选 | 是否降级到下一候选 | 说明                   |
+| ----------------------- | -------------- | ------------------ | ---------------------- |
+| `rate_limit` (429)      | ✅ 退避后重试  | ✅ 重试耗尽后降级  | 读 `Retry-After` 头    |
+| `timeout`               | ✅ 重试 1 次   | ✅                 | 超时可能是偶发         |
+| `overloaded` (529/503)  | ✅ 短退避      | ✅                 | 上游过载，换候选更好   |
+| `server` (5xx)          | ✅ 重试 1 次   | ✅                 |                        |
+| `network`               | ✅ 重试 1 次   | ✅                 | DNS/连接问题           |
+| `auth` (401/403)        | ❌             | ✅ 立即降级        | 密钥失效，重试无意义   |
+| `invalid_request` (400) | ❌             | ✅ 立即降级        | 可能是模型不支持某参数 |
+| `context_length`        | ❌             | ✅ 立即降级        | 换长上下文模型可能成功 |
+| `content_filter`        | ❌             | ❌ 直接失败        | 换模型也会被拦，浪费钱 |
 
 **退避公式**：`delay = random(0, 400ms × 2^(attempt-1))`（全抖动，防重试风暴）。
 
@@ -60,6 +60,7 @@
 每轮重试前检查 `Date.now() + delay >= deadline`，超了就放弃。
 
 **流式的特殊规则**：
+
 - **建立连接阶段**失败 → 可以重试/降级（用户还没看到任何内容）
 - **已经吐了 token 之后**失败 → **绝不重试**（会产生重复内容），直接抛错给前端
 - 实现上用 `emitted` 标记是否已输出过内容
@@ -70,9 +71,10 @@
 // 缓存命中的输入 token 按 cachedPerMtok 计价
 const cached = Math.min(usage.cachedInputTokens ?? 0, usage.inputTokens);
 const uncached = usage.inputTokens - cached;
-cost = (uncached / 1e6) * inputPerMtok
-     + (cached   / 1e6) * (cachedPerMtok ?? inputPerMtok)
-     + (usage.outputTokens / 1e6) * outputPerMtok;
+cost =
+  (uncached / 1e6) * inputPerMtok +
+  (cached / 1e6) * (cachedPerMtok ?? inputPerMtok) +
+  (usage.outputTokens / 1e6) * outputPerMtok;
 ```
 
 **为什么 `Math.min`**：有的供应商返回的 `cached_tokens` 可能大于 `prompt_tokens`（bug 或统计口径不同），
@@ -97,7 +99,7 @@ const resolver = layeredCredentialResolver(
       label: `tenant:${cred.label}`,
     };
   },
-  envCredentialResolver(),   // 平台密钥
+  envCredentialResolver(), // 平台密钥
 );
 ```
 
@@ -118,10 +120,10 @@ if (credential.label.startsWith('tenant:')) {
 
 ```ts
 interface CallTelemetry {
-  alias: string;          // 'smart'
+  alias: string; // 'smart'
   provider: ProviderKind; // 'openai'
-  model: string;          // 实际模型（可能带日期后缀）
-  attempt: number;        // 第几次尝试（含跨候选）
+  model: string; // 实际模型（可能带日期后缀）
+  attempt: number; // 第几次尝试（含跨候选）
   latencyMs: number;
   usage?: TokenUsage;
   costUsd?: number;
@@ -131,6 +133,7 @@ interface CallTelemetry {
 ```
 
 用途：
+
 - 写 `run_steps`（每步的模型、token、成本）
 - 打结构化日志（`onCall` 里）
 - 聚合指标：每别名的 P95 延迟、错误率、每模型的实际成本
@@ -164,16 +167,17 @@ interface CallTelemetry {
 
 ### 2.2 切分策略的取舍
 
-| 策略 | 适用 | 缺点 |
-|---|---|---|
-| `recursive` | 通用（默认） | 可能切断表格 |
-| `markdown` | 技术文档、Wiki | 无标题的文档退化 |
-| `fixed` | 兜底、日志类 | 语义断裂 |
-| `semantic` | 长文叙述 | 仍需句子边界近似，不调模型 |
+| 策略        | 适用           | 缺点                       |
+| ----------- | -------------- | -------------------------- |
+| `recursive` | 通用（默认）   | 可能切断表格               |
+| `markdown`  | 技术文档、Wiki | 无标题的文档退化           |
+| `fixed`     | 兜底、日志类   | 语义断裂                   |
+| `semantic`  | 长文叙述       | 仍需句子边界近似，不调模型 |
 
 **默认参数**：`chunkSize=800 tokens`，`chunkOverlap=120 tokens`。
 
 为什么是 800：
+
 - 太小（< 300）→ 上下文碎片化，模型看不懂
 - 太大（> 1500）→ 检索精度下降（一个 chunk 混了多个主题），且浪费 token
 - 800 是经验值，能容纳 2–4 个段落
@@ -184,12 +188,12 @@ interface CallTelemetry {
 
 实测场景对比：
 
-| 查询 | 纯向量 | 纯关键词 | 混合 |
-|---|---|---|---|
-| 「怎么退款」 | ✅ 召回退款政策 | ❌ 没有「退款」二字就召回不到 | ✅ |
-| 「错误码 E4021」 | ⚠️ 可能召回无关的「错误」段落 | ✅ 精确命中 | ✅ |
-| 「SKU-8823 的保修期」 | ⚠️ 编号向量化后无意义 | ✅ | ✅ |
-| 「我买的那个东西坏了能换吗」 | ✅ 语义匹配 | ❌ | ✅ |
+| 查询                         | 纯向量                        | 纯关键词                      | 混合 |
+| ---------------------------- | ----------------------------- | ----------------------------- | ---- |
+| 「怎么退款」                 | ✅ 召回退款政策               | ❌ 没有「退款」二字就召回不到 | ✅   |
+| 「错误码 E4021」             | ⚠️ 可能召回无关的「错误」段落 | ✅ 精确命中                   | ✅   |
+| 「SKU-8823 的保修期」        | ⚠️ 编号向量化后无意义         | ✅                            | ✅   |
+| 「我买的那个东西坏了能换吗」 | ✅ 语义匹配                   | ❌                            | ✅   |
 
 **RRF 公式**：`score(d) = Σ_routes 1 / (k + rank_in_route)`，`k=60`。
 
@@ -202,6 +206,7 @@ interface CallTelemetry {
 如果先过滤再暴力算距离，等于没用索引；如果先用索引取 topK 再过滤，可能全被过滤光。
 
 **我们的做法**：
+
 1. 建全局 HNSW 索引（`vector_cosine_ops`, m=16, ef_construction=64）
 2. 检索时 `SET LOCAL hnsw.ef_search = 100`（默认 40，提高以补偿过滤损失）
 3. `WHERE tenant_id = $1 AND knowledge_base_id = ANY($2)` + `ORDER BY embedding <=> $3 LIMIT 30`
@@ -209,8 +214,10 @@ interface CallTelemetry {
 
 **代价**：如果某租户数据只占全库 0.01%，可能取 100 个候选全被过滤掉。
 **缓解**：
+
 - 提高 `ef_search`（可到 200，延迟增加约 30%）
 - 单租户 chunk > 500 万时，为该租户建**部分索引**：
+
   ```sql
   CREATE INDEX CONCURRENTLY chunks_hnsw_tenant_xxx
     ON document_chunks USING hnsw (embedding vector_cosine_ops)
@@ -222,11 +229,12 @@ interface CallTelemetry {
 ### 2.5 上下文预算
 
 ```ts
-const budget = 6000;  // tokens，留给参考资料
+const budget = 6000; // tokens，留给参考资料
 const selected = selectWithinBudget(chunks, budget, estimateTokens);
 ```
 
 为什么是 6000：
+
 - 大多数模型的上下文是 128k，但**塞太多反而降低质量**（lost in the middle 效应）
 - 6000 token ≈ 8–10 个 chunk，覆盖足够
 - 给回答留出空间，给系统提示词留出空间
@@ -239,6 +247,7 @@ const selected = selectWithinBudget(chunks, budget, estimateTokens);
 前端点击引用 → 打开原文并高亮该片段。
 
 **为什么这是核心功能而非锦上添花**：
+
 - 用户能验证答案 → 建立信任
 - 回答错了能定位到「是检索错了还是模型编了」→ 可优化
 - 企业采购时这是必问项（「怎么保证不瞎编」）
@@ -258,11 +267,11 @@ const selected = selectWithinBudget(chunks, budget, estimateTokens);
 
 ### 2.8 已知的失败模式
 
-| 失败模式 | 现象 | 对策 |
-|---|---|---|
-| 表格被切碎 | 回答数字错乱 | 表格整体作为一个 chunk，不切 |
-| 跨文档需要综合 | 只答了一半 | 提高 topK，或加「多跳检索」 |
-| 问题太模糊 | 召回不相关 | 查询改写（用 fast 模型先扩写） |
-| 文档太长超出预算 | 后半部分没进上下文 | 分页检索 + 摘要 |
-| 中文分词差 | 关键词路召回低 | 装 zhparser 或接 ES |
-| 答案在图片里 | 完全召回不到 | M3 加 OCR / 多模态解析 |
+| 失败模式         | 现象               | 对策                           |
+| ---------------- | ------------------ | ------------------------------ |
+| 表格被切碎       | 回答数字错乱       | 表格整体作为一个 chunk，不切   |
+| 跨文档需要综合   | 只答了一半         | 提高 topK，或加「多跳检索」    |
+| 问题太模糊       | 召回不相关         | 查询改写（用 fast 模型先扩写） |
+| 文档太长超出预算 | 后半部分没进上下文 | 分页检索 + 摘要                |
+| 中文分词差       | 关键词路召回低     | 装 zhparser 或接 ES            |
+| 答案在图片里     | 完全召回不到       | M3 加 OCR / 多模态解析         |

@@ -1,6 +1,6 @@
 import { prisma, withTenant } from '@orbit/db';
-import { chunkDocument, normalizeText } from '@orbit/rag';
 import { createGateway, type LlmGateway } from '@orbit/llm';
+import { chunkDocument, normalizeText } from '@orbit/rag';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
 
@@ -63,7 +63,13 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
         mimeType: true,
         sizeBytes: true,
         knowledgeBase: {
-          select: { id: true, chunkSize: true, chunkOverlap: true, chunkStrategy: true, dimensions: true },
+          select: {
+            id: true,
+            chunkSize: true,
+            chunkOverlap: true,
+            chunkStrategy: true,
+            dimensions: true,
+          },
         },
       },
     });

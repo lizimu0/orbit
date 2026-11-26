@@ -1,5 +1,5 @@
-import { QUEUE_NAMES, getEnv, type QueueName } from '@orbit/config';
-import { Queue, type JobsOptions } from 'bullmq';
+import { getEnv, QUEUE_NAMES, type QueueName } from '@orbit/config';
+import { type JobsOptions, Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { logger } from './logger.js';
 

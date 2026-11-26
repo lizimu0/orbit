@@ -1,5 +1,5 @@
-import pino from 'pino';
 import { getEnv } from '@orbit/config';
+import pino from 'pino';
 
 const env = getEnv();
 
@@ -20,7 +20,11 @@ export const logger = pino({
     env.NODE_ENV === 'development'
       ? {
           target: 'pino-pretty',
-          options: { colorize: true, translateTime: 'SYS:HH:MM:ss.l', ignore: 'pid,hostname,service,env' },
+          options: {
+            colorize: true,
+            translateTime: 'SYS:HH:MM:ss.l',
+            ignore: 'pid,hostname,service,env',
+          },
         }
       : undefined,
 });

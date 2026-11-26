@@ -13,8 +13,8 @@ import {
   Spinner,
   useToast,
 } from '@orbit/ui';
-import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import { useEffect, useState } from 'react';
 import { ErrorState } from '@/components/error-state';
 import { toErrorMessage } from '@/lib/api-client';
 import { useCreateProject } from '@/lib/hooks/use-projects';

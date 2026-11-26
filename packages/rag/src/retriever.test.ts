@@ -3,9 +3,9 @@ import {
   buildContextBlock,
   dedupeChunks,
   jaccardSimilarity,
+  type RetrievedChunk,
   reciprocalRankFusion,
   selectWithinBudget,
-  type RetrievedChunk,
 } from './retriever.js';
 
 /**
@@ -38,10 +38,7 @@ describe('reciprocalRankFusion', () => {
   });
 
   it('只在一路出现的结果仍然被保留', () => {
-    const fused = reciprocalRankFusion([
-      { chunks: [chunk('a')] },
-      { chunks: [chunk('z')] },
-    ]);
+    const fused = reciprocalRankFusion([{ chunks: [chunk('a')] }, { chunks: [chunk('z')] }]);
     expect(fused.map((c) => c.chunkId).sort()).toEqual(['a', 'z']);
   });
 

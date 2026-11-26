@@ -1,13 +1,18 @@
 import { createTenantInputSchema, tenantSummarySchema } from '@orbit/contracts';
+import { prisma, withBypass } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { prisma, withBypass } from '@orbit/db';
-import { ConflictError } from '../../lib/errors.js';
 import { env } from '../../lib/env.js';
-import { authenticate } from '../../middleware/auth.js';
-import { requireTenantId, resolveTenant, loadTenantMembership, TenantRequiredError } from '../../middleware/tenant.js';
+import { ConflictError } from '../../lib/errors.js';
 import { slugify, withRandomSuffix } from '../../lib/slug.js';
+import { authenticate } from '../../middleware/auth.js';
+import {
+  loadTenantMembership,
+  requireTenantId,
+  resolveTenant,
+  TenantRequiredError,
+} from '../../middleware/tenant.js';
 import { isUniqueViolation } from '../auth/service.js';
 
 /**

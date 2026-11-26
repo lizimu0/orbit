@@ -1,3 +1,4 @@
+import type { LucideIcon } from 'lucide-react';
 import {
   BarChart3,
   Bot,
@@ -7,17 +8,9 @@ import {
   ListChecks,
   Settings,
 } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
 
 export interface NavItem {
-  href:
-    | '/dashboard'
-    | '/projects'
-    | '/knowledge'
-    | '/agents'
-    | '/runs'
-    | '/usage'
-    | '/settings';
+  href: '/dashboard' | '/projects' | '/knowledge' | '/agents' | '/runs' | '/usage' | '/settings';
   label: string;
   icon: LucideIcon;
   /** 该模块是否已有真实接口；false 的入口只展示占位页 */

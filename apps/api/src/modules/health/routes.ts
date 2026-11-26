@@ -1,8 +1,8 @@
 import { prisma } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { pingRedis } from '../../lib/redis.js';
 import { logger } from '../../lib/logger.js';
+import { pingRedis } from '../../lib/redis.js';
 
 /**
  * 健康检查。
@@ -65,8 +65,7 @@ export const healthRoutes: FastifyPluginAsync = async (app) => {
       const startedAt = Date.now();
 
       const [database, redis] = await Promise.all([
-        prisma
-          .$queryRaw`SELECT 1`
+        prisma.$queryRaw`SELECT 1`
           .then(() => true)
           .catch((error: unknown) => {
             logger.warn({ err: error }, 'readyz: 数据库不可用');

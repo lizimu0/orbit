@@ -13,9 +13,9 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   randomBytes,
   timingSafeEqual,
-  createHash,
 } from 'node:crypto';
 
 const ALGORITHM = 'aes-256-gcm';
@@ -42,7 +42,7 @@ export class EnvKeyProvider implements KeyProvider {
     const raw = base64Key ?? process.env.MASTER_ENCRYPTION_KEY;
     if (!raw) {
       throw new EncryptionError(
-        'MASTER_ENCRYPTION_KEY 未设置。生成方式：node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'base64\'))"',
+        "MASTER_ENCRYPTION_KEY 未设置。生成方式：node -e \"console.log(require('crypto').randomBytes(32).toString('base64'))\"",
       );
     }
     const key = Buffer.from(raw, 'base64');
@@ -74,7 +74,11 @@ function buildAad(ctx: CipherContext): Buffer {
 /**
  * 加密。返回 `v1.<iv>.<tag>.<ciphertext>`（各段 base64url）。
  */
-export function encryptSecret(plaintext: string, ctx: CipherContext, provider?: KeyProvider): string {
+export function encryptSecret(
+  plaintext: string,
+  ctx: CipherContext,
+  provider?: KeyProvider,
+): string {
   const keyProvider = provider ?? new EnvKeyProvider();
   const key = keyProvider.getMasterKey();
   const iv = randomBytes(IV_BYTES);
@@ -85,15 +89,22 @@ export function encryptSecret(plaintext: string, ctx: CipherContext, provider?: 
   const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
 
-  return [VERSION, iv.toString('base64url'), tag.toString('base64url'), ciphertext.toString('base64url')].join(
-    '.',
-  );
+  return [
+    VERSION,
+    iv.toString('base64url'),
+    tag.toString('base64url'),
+    ciphertext.toString('base64url'),
+  ].join('.');
 }
 
 /**
  * 解密。上下文不匹配、密文被篡改、主密钥错误都会抛 EncryptionError。
  */
-export function decryptSecret(cipherText: string, ctx: CipherContext, provider?: KeyProvider): string {
+export function decryptSecret(
+  cipherText: string,
+  ctx: CipherContext,
+  provider?: KeyProvider,
+): string {
   const parts = cipherText.split('.');
   if (parts.length !== 4) {
     throw new EncryptionError('密文格式非法：期望 4 段');

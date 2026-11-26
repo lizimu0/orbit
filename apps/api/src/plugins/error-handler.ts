@@ -1,7 +1,7 @@
 import type { FastifyError, FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import fp from 'fastify-plugin';
 import { ZodError } from 'zod';
-import { AppError, isAppError } from '../lib/errors.js';
+import { type AppError, isAppError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 
 /**
@@ -110,11 +110,13 @@ const errorHandlerPlugin: FastifyPluginAsync = async (fastify) => {
     //    并把 Fastify 的 keyword/instancePath 结构压平成与 zod 分支一致的 { path, code, message }，
     //    否则前端要同时处理两种错误结构——这是 ADR-012 明确要避免的。
     if (error.validation) {
-      const issues = error.validation.map((item: { instancePath?: string; keyword?: string; message?: string }) => ({
-        path: (item.instancePath ?? '').replace(/^\//, '').replace(/\//g, '.'),
-        code: item.keyword ?? 'invalid',
-        message: item.message ?? '校验失败',
-      }));
+      const issues = error.validation.map(
+        (item: { instancePath?: string; keyword?: string; message?: string }) => ({
+          path: (item.instancePath ?? '').replace(/^\//, '').replace(/\//g, '.'),
+          code: item.keyword ?? 'invalid',
+          message: item.message ?? '校验失败',
+        }),
+      );
       request.log.warn({ requestId, issues: issues.length }, 'schema validation failed');
       return reply
         .status(422)

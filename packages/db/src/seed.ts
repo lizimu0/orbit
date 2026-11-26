@@ -137,7 +137,11 @@ async function main(): Promise<void> {
           graph: {
             entry: 'retrieve',
             nodes: [
-              { id: 'retrieve', type: 'retrieve', config: { knowledgeBaseId: kb?.id ?? null, topK: 6 } },
+              {
+                id: 'retrieve',
+                type: 'retrieve',
+                config: { knowledgeBaseId: kb?.id ?? null, topK: 6 },
+              },
               { id: 'answer', type: 'llm', config: { route: 'smart', temperature: 0.2 } },
             ],
             edges: [{ from: 'retrieve', to: 'answer' }],

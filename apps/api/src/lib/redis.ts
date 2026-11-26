@@ -49,10 +49,7 @@ export async function pingRedis(timeoutMs = 2_000): Promise<boolean> {
     ]);
     return result === 'PONG';
   } catch (error) {
-    logger.warn(
-      { err: error instanceof Error ? error.message : String(error) },
-      'redis ping 失败',
-    );
+    logger.warn({ err: error instanceof Error ? error.message : String(error) }, 'redis ping 失败');
     return false;
   }
 }

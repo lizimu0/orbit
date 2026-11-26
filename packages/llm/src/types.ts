@@ -197,7 +197,10 @@ export interface GatewayOptions {
   /** 供应商驱动工厂：按 kind 返回驱动实例（含租户 BYO 凭据解析）。允许异步，便于查 DB 解密凭据。 */
   resolveProvider: (kind: ProviderKind) => Provider | Promise<Provider>;
   /** 价格查询：返回 USD / 1M tokens */
-  priceFor?: (provider: ProviderKind, model: string) => Promise<ModelPricing | null> | ModelPricing | null;
+  priceFor?: (
+    provider: ProviderKind,
+    model: string,
+  ) => Promise<ModelPricing | null> | ModelPricing | null;
   /** 可观测钩子 */
   onCall?: (event: CallTelemetry) => void;
   /** 单次调用总超时（含重试），默认 120s */
@@ -238,13 +241,21 @@ export interface GatewayCompletion extends CompletionResult {
 
 /** 网关对外接口 —— 业务层唯一应该依赖的东西 */
 export interface LlmGateway {
-  complete(alias: string, request: Omit<CompletionRequest, 'model'>, signal?: AbortSignal): Promise<GatewayCompletion>;
+  complete(
+    alias: string,
+    request: Omit<CompletionRequest, 'model'>,
+    signal?: AbortSignal,
+  ): Promise<GatewayCompletion>;
   stream(
     alias: string,
     request: Omit<CompletionRequest, 'model'>,
     signal?: AbortSignal,
   ): AsyncIterable<StreamChunk & { alias: string; provider: ProviderKind; model: string }>;
-  embed(alias: string, input: string[], signal?: AbortSignal): Promise<EmbeddingResult & { costUsd: number }>;
+  embed(
+    alias: string,
+    input: string[],
+    signal?: AbortSignal,
+  ): Promise<EmbeddingResult & { costUsd: number }>;
   /** 列出可用别名，给前端做模型选择器 */
   listAliases(): string[];
 }

@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
 import {
   decryptSecret,
+  EncryptionError,
+  EnvKeyProvider,
   encryptSecret,
   generateApiKey,
   generateOneTimeToken,
@@ -9,8 +11,6 @@ import {
   maskSecret,
   safeEqual,
   secretFingerprint,
-  EnvKeyProvider,
-  EncryptionError,
 } from './index.js';
 
 /**
@@ -85,7 +85,7 @@ describe('encryptSecret / decryptSecret', () => {
   });
 
   it('中文与超长内容都能往返', () => {
-    const text = '密钥：' + 'a'.repeat(4000) + '🔑';
+    const text = `密钥：${'a'.repeat(4000)}🔑`;
     expect(decryptSecret(encryptSecret(text, ctx, provider), ctx, provider)).toBe(text);
   });
 });

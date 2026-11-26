@@ -9,8 +9,14 @@
  *   - 不可重试错误（401 / 400 / 内容过滤）→ 立刻换下一个候选（降级）；
  *   - 所有候选都失败 → 抛最后一个错误，由上层决定是否降级到「无模型」路径。
  */
+
 import {
-  ProviderError,
+  computeCompletionCost,
+  computeEmbeddingCost,
+  DEFAULT_PRICES,
+  priceKey,
+} from './pricing.js';
+import {
   type CallTelemetry,
   type CompletionRequest,
   type EmbeddingResult,
@@ -19,12 +25,12 @@ import {
   type LlmGateway,
   type ModelPricing,
   type Provider,
+  ProviderError,
   type ProviderKind,
   type RouteCandidate,
   type StreamChunk,
   type TokenUsage,
 } from './types.js';
-import { computeCompletionCost, computeEmbeddingCost, DEFAULT_PRICES, priceKey } from './pricing.js';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const BASE_BACKOFF_MS = 400;
@@ -254,8 +260,14 @@ export class DefaultLlmGateway implements LlmGateway {
         for await (const chunk of iterator) {
           if (chunk.type === 'usage') {
             // 有的供应商先给 0 后给真实值，取最大，避免被覆盖成 0
-            usageAccumulator.inputTokens = Math.max(usageAccumulator.inputTokens, chunk.usage.inputTokens);
-            usageAccumulator.outputTokens = Math.max(usageAccumulator.outputTokens, chunk.usage.outputTokens);
+            usageAccumulator.inputTokens = Math.max(
+              usageAccumulator.inputTokens,
+              chunk.usage.inputTokens,
+            );
+            usageAccumulator.outputTokens = Math.max(
+              usageAccumulator.outputTokens,
+              chunk.usage.outputTokens,
+            );
             if (chunk.usage.cachedInputTokens !== undefined) {
               usageAccumulator.cachedInputTokens = chunk.usage.cachedInputTokens;
             }

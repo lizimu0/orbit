@@ -1,7 +1,12 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { z } from 'zod';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { clearAuthCookies, readRefreshToken, setAuthCookies, setTenantCookie } from '../../lib/cookies.js';
+import { z } from 'zod';
+import {
+  clearAuthCookies,
+  readRefreshToken,
+  setAuthCookies,
+  setTenantCookie,
+} from '../../lib/cookies.js';
 import { UnauthorizedError } from '../../lib/errors.js';
 import { authenticate } from '../../middleware/auth.js';
 import { loadTenantMembership } from '../../middleware/tenant.js';

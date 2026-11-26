@@ -91,7 +91,10 @@ const securityPlugin: FastifyPluginAsync = async (fastify) => {
     //           否则每个实例各算各的配额。
   });
 
-  fastify.log.debug({ origins, globalPerMin: env.RATE_LIMIT_GLOBAL_PER_MIN }, 'security 插件已注册');
+  fastify.log.debug(
+    { origins, globalPerMin: env.RATE_LIMIT_GLOBAL_PER_MIN },
+    'security 插件已注册',
+  );
 };
 
 export default fp(securityPlugin, {

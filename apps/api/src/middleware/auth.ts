@@ -1,6 +1,6 @@
 import type { FastifyRequest, preHandlerHookHandler } from 'fastify';
-import { readAccessToken } from '../lib/cookies.js';
 import { setContextIdentity } from '../lib/context.js';
+import { readAccessToken } from '../lib/cookies.js';
 import { UnauthorizedError } from '../lib/errors.js';
 import { verifyAccessToken } from '../lib/jwt.js';
 

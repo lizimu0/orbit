@@ -8,19 +8,20 @@
  *   4. 用量字段是 input_tokens / output_tokens / cache_read_input_tokens；
  *   5. 流式事件是 event: 类型化的事件流，不是统一 data 行。
  */
+
+import { estimateTokens } from '../pricing.js';
 import {
-  ProviderError,
   type ChatMessage,
   type CompletionRequest,
   type CompletionResult,
   type EmbeddingRequest,
   type EmbeddingResult,
   type Provider,
+  ProviderError,
   type ProviderKind,
   type StreamChunk,
   type ToolCall,
 } from '../types.js';
-import { estimateTokens } from '../pricing.js';
 
 export interface AnthropicConfig {
   baseUrl?: string;
@@ -33,7 +34,10 @@ export interface AnthropicConfig {
 
 type AnthropicContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } | { type: 'url'; url: string } }
+  | {
+      type: 'image';
+      source: { type: 'base64'; media_type: string; data: string } | { type: 'url'; url: string };
+    }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean };
 
@@ -43,13 +47,20 @@ interface AnthropicMessage {
 }
 
 /** 把统一的 ChatMessage[] 拆成 system + anthropic messages */
-function convertMessages(messages: ChatMessage[]): { system: string; messages: AnthropicMessage[] } {
+function convertMessages(messages: ChatMessage[]): {
+  system: string;
+  messages: AnthropicMessage[];
+} {
   const systemParts: string[] = [];
   const converted: AnthropicMessage[] = [];
 
   for (const message of messages) {
     if (message.role === 'system') {
-      systemParts.push(typeof message.content === 'string' ? message.content : message.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n'));
+      systemParts.push(
+        typeof message.content === 'string'
+          ? message.content
+          : message.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n'),
+      );
       continue;
     }
 
@@ -61,7 +72,10 @@ function convertMessages(messages: ChatMessage[]): { system: string; messages: A
           {
             type: 'tool_result',
             tool_use_id: message.toolCallId ?? '',
-            content: typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
+            content:
+              typeof message.content === 'string'
+                ? message.content
+                : JSON.stringify(message.content),
           },
         ],
       });
@@ -77,7 +91,10 @@ function convertMessages(messages: ChatMessage[]): { system: string; messages: A
             if (dataUrl) {
               const [meta, data] = part.url.split(',');
               const mediaType = meta?.split(':')[1]?.split(';')[0] ?? 'image/png';
-              return { type: 'image', source: { type: 'base64', media_type: mediaType, data: data ?? '' } };
+              return {
+                type: 'image',
+                source: { type: 'base64', media_type: mediaType, data: data ?? '' },
+              };
             }
             return { type: 'image', source: { type: 'url', url: part.url } };
           });
@@ -105,27 +122,64 @@ function normalizeStopReason(reason: string | null | undefined): CompletionResul
 function mapHttpError(status: number, body: string): ProviderError {
   const snippet = body.slice(0, 500);
   if (status === 401 || status === 403) {
-    return new ProviderError({ message: `鉴权失败: ${snippet}`, kind: 'auth', provider: 'anthropic', retryable: false, statusCode: status });
+    return new ProviderError({
+      message: `鉴权失败: ${snippet}`,
+      kind: 'auth',
+      provider: 'anthropic',
+      retryable: false,
+      statusCode: status,
+    });
   }
   if (status === 429) {
-    return new ProviderError({ message: `限流: ${snippet}`, kind: 'rate_limit', provider: 'anthropic', retryable: true, statusCode: status });
+    return new ProviderError({
+      message: `限流: ${snippet}`,
+      kind: 'rate_limit',
+      provider: 'anthropic',
+      retryable: true,
+      statusCode: status,
+    });
   }
   if (status === 529 || status === 503) {
-    return new ProviderError({ message: `过载: ${snippet}`, kind: 'overloaded', provider: 'anthropic', retryable: true, statusCode: status });
+    return new ProviderError({
+      message: `过载: ${snippet}`,
+      kind: 'overloaded',
+      provider: 'anthropic',
+      retryable: true,
+      statusCode: status,
+    });
   }
   if (status === 400 && /prompt is too long|context/i.test(snippet)) {
-    return new ProviderError({ message: `超出上下文: ${snippet}`, kind: 'context_length', provider: 'anthropic', retryable: false, statusCode: status });
+    return new ProviderError({
+      message: `超出上下文: ${snippet}`,
+      kind: 'context_length',
+      provider: 'anthropic',
+      retryable: false,
+      statusCode: status,
+    });
   }
   if (status >= 500) {
-    return new ProviderError({ message: `服务端错误: ${snippet}`, kind: 'server', provider: 'anthropic', retryable: true, statusCode: status });
+    return new ProviderError({
+      message: `服务端错误: ${snippet}`,
+      kind: 'server',
+      provider: 'anthropic',
+      retryable: true,
+      statusCode: status,
+    });
   }
-  return new ProviderError({ message: `请求异常 (${status}): ${snippet}`, kind: 'invalid_request', provider: 'anthropic', retryable: false, statusCode: status });
+  return new ProviderError({
+    message: `请求异常 (${status}): ${snippet}`,
+    kind: 'invalid_request',
+    provider: 'anthropic',
+    retryable: false,
+    statusCode: status,
+  });
 }
 
 export class AnthropicProvider implements Provider {
   readonly kind: ProviderKind = 'anthropic';
   readonly credentialLabel: string;
-  private readonly config: Required<Pick<AnthropicConfig, 'baseUrl' | 'apiVersion' | 'timeoutMs'>> & AnthropicConfig;
+  private readonly config: Required<Pick<AnthropicConfig, 'baseUrl' | 'apiVersion' | 'timeoutMs'>> &
+    AnthropicConfig;
 
   constructor(config: AnthropicConfig) {
     this.config = {
@@ -165,7 +219,9 @@ export class AnthropicProvider implements Provider {
       }));
       if (request.toolChoice && request.toolChoice !== 'auto') {
         body.tool_choice =
-          request.toolChoice === 'none' ? { type: 'none' } : { type: 'tool', name: request.toolChoice.name };
+          request.toolChoice === 'none'
+            ? { type: 'none' }
+            : { type: 'tool', name: request.toolChoice.name };
       }
     }
     if (request.extra) Object.assign(body, request.extra);
@@ -225,7 +281,8 @@ export class AnthropicProvider implements Provider {
       toolCalls,
       finishReason: normalizeStopReason(payload.stop_reason),
       usage: {
-        inputTokens: payload.usage?.input_tokens ?? estimateTokens(JSON.stringify(request.messages)),
+        inputTokens:
+          payload.usage?.input_tokens ?? estimateTokens(JSON.stringify(request.messages)),
         outputTokens: payload.usage?.output_tokens ?? 0,
         ...(payload.usage?.cache_read_input_tokens !== undefined
           ? { cachedInputTokens: payload.usage.cache_read_input_tokens }

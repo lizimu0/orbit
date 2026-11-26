@@ -20,8 +20,8 @@ import { FolderKanban, MoreHorizontal, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { ErrorState } from '@/components/error-state';
 import { toErrorMessage } from '@/lib/api-client';
-import { useDeleteProject, useProjects } from '@/lib/hooks/use-projects';
 import { formatDate } from '@/lib/format';
+import { useDeleteProject, useProjects } from '@/lib/hooks/use-projects';
 import { NewProjectDialog } from './new-project-dialog';
 
 /** 项目列表：GET /v1/projects，含新建弹窗与删除 */

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { HEADERS } from '@orbit/config';
 import type { FastifyPluginAsync } from 'fastify';
 import fp from 'fastify-plugin';
-import { runWithRequestContext, getRequestContext } from '../lib/context.js';
+import { getRequestContext, runWithRequestContext } from '../lib/context.js';
 
 /**
  * 请求上下文插件。

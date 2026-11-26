@@ -87,7 +87,12 @@ export async function usageRollupProcessor(job: Job<UsageRollupJob>): Promise<vo
             ${row.cost_usd}::numeric,
             now()
           )
-          ON CONFLICT (tenant_id, project_id, kind, day)
+          -- ⚠️ 必须用 NULL-safe 的表达式作为冲突目标。
+          -- project_id 可空，而 PostgreSQL 的 UNIQUE 把 NULL 视为互不相等，
+          -- 所以 ON CONFLICT (tenant_id, project_id, kind, day) 对 NULL 行**永不命中**，
+          -- 每次都会插入新行，汇总被重复累加 → 账单算错。
+          -- 对应的唯一索引见 prisma/sql/05_usage_daily_null_fix.sql。
+          ON CONFLICT (tenant_id, COALESCE(project_id, ''), kind, day)
           DO UPDATE SET
             quantity = usage_daily.quantity + EXCLUDED.quantity,
             cost_usd = usage_daily.cost_usd + EXCLUDED.cost_usd,

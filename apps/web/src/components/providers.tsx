@@ -2,8 +2,8 @@
 
 import { ToastProvider } from '@orbit/ui';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useState } from 'react';
 import type { ReactNode } from 'react';
+import { useState } from 'react';
 
 /**
  * 全局 Provider：TanStack Query + Toast。

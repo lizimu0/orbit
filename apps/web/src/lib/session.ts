@@ -1,6 +1,6 @@
 import { cookies } from 'next/headers';
-import { normalizeMeResponse } from './api-types';
 import type { ApiUser } from './api-types';
+import { normalizeMeResponse } from './api-types';
 import { API_BASE_URL } from './env';
 
 /**

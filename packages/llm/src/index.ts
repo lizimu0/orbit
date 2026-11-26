@@ -6,61 +6,61 @@
  *   2. `createGateway()` 工厂
  *   3. 路由与定价的默认值
  */
-export type {
-  Provider,
-  ProviderKind,
-  ProviderErrorKind,
-  LlmGateway,
-  GatewayOptions,
-  GatewayCompletion,
-  ChatMessage,
-  MessageRole,
-  ContentPart,
-  TextPart,
-  ImagePart,
-  ToolDefinition,
-  ToolCall,
-  CompletionRequest,
-  CompletionResult,
-  EmbeddingRequest,
-  EmbeddingResult,
-  StreamChunk,
-  TokenUsage,
-  ModelRoute,
-  RouteCandidate,
-  ModelPricing,
-  CallTelemetry,
-} from './types.js';
 
-export { ProviderError } from './types.js';
-
+export { DefaultLlmGateway } from './gateway.js';
 export {
-  DEFAULT_PRICES,
   computeCompletionCost,
   computeEmbeddingCost,
+  DEFAULT_PRICES,
   estimateTokens,
+  type PriceTable,
   priceKey,
   roundUsd,
-  type PriceTable,
 } from './pricing.js';
-
-export { DEFAULT_ROUTES } from './routes.js';
-export { DefaultLlmGateway } from './gateway.js';
-
+export { AnthropicProvider } from './providers/anthropic.js';
 export {
+  type Credential,
+  type CredentialResolver,
   createProvider,
   envCredentialResolver,
   layeredCredentialResolver,
-  type Credential,
-  type CredentialResolver,
 } from './providers/index.js';
-
 export { OpenAiCompatProvider } from './providers/openai-compat.js';
-export { AnthropicProvider } from './providers/anthropic.js';
+export { DEFAULT_ROUTES } from './routes.js';
+export type {
+  CallTelemetry,
+  ChatMessage,
+  CompletionRequest,
+  CompletionResult,
+  ContentPart,
+  EmbeddingRequest,
+  EmbeddingResult,
+  GatewayCompletion,
+  GatewayOptions,
+  ImagePart,
+  LlmGateway,
+  MessageRole,
+  ModelPricing,
+  ModelRoute,
+  Provider,
+  ProviderErrorKind,
+  ProviderKind,
+  RouteCandidate,
+  StreamChunk,
+  TextPart,
+  TokenUsage,
+  ToolCall,
+  ToolDefinition,
+} from './types.js';
+export { ProviderError } from './types.js';
 
 import { DefaultLlmGateway } from './gateway.js';
+import {
+  type CredentialResolver,
+  createProvider,
+  envCredentialResolver,
+} from './providers/index.js';
 import { DEFAULT_ROUTES } from './routes.js';
-import { envCredentialResolver, createProvider, type CredentialResolver } from './providers/index.js';
 import type { GatewayOptions, LlmGateway } from './types.js';
 
 export interface CreateGatewayOptions {
@@ -102,7 +102,9 @@ export function createGateway(options: CreateGatewayOptions = {}): LlmGateway {
     },
     ...(options.priceFor ? { priceFor: options.priceFor } : {}),
     ...(options.onCall ? { onCall: options.onCall } : {}),
-    ...(options.defaultTimeoutMs !== undefined ? { defaultTimeoutMs: options.defaultTimeoutMs } : {}),
+    ...(options.defaultTimeoutMs !== undefined
+      ? { defaultTimeoutMs: options.defaultTimeoutMs }
+      : {}),
     ...(options.fallbackEnabled !== undefined ? { fallbackEnabled: options.fallbackEnabled } : {}),
   });
 }

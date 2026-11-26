@@ -25,7 +25,10 @@ export function roleRank(role: MembershipRoleName): number {
 }
 
 /** 当前角色是否命中允许列表 */
-export function hasRole(actual: MembershipRoleName, allowed: readonly MembershipRoleName[]): boolean {
+export function hasRole(
+  actual: MembershipRoleName,
+  allowed: readonly MembershipRoleName[],
+): boolean {
   return allowed.includes(actual);
 }
 

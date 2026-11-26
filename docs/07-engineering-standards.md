@@ -29,6 +29,7 @@ packages/<name>/src/
 ```
 
 **规则**：
+
 - `lib/` 里不允许 import `@orbit/db`（工具层不能有数据依赖）
 - `routes.ts` 里不允许直接写 Prisma 查询（必须经 `service.ts`）
 - `service.ts` 里不允许构造 HTTP 响应（返回领域对象，由路由转 DTO）
@@ -59,11 +60,11 @@ await prisma.project.findMany();
 
 只有这些表是**全局表**，可以直接用 `prisma`：
 
-| 表 | 原因 |
-|---|---|
-| `user` | 跨租户身份 |
-| `session` | 登录前无租户上下文 |
-| `plan` / `model_price` | 平台配置，只读 |
+| 表                     | 原因               |
+| ---------------------- | ------------------ |
+| `user`                 | 跨租户身份         |
+| `session`              | 登录前无租户上下文 |
+| `plan` / `model_price` | 平台配置，只读     |
 
 其余一律 `withTenant`。
 
@@ -128,13 +129,13 @@ request.log.info({ requestId, tenantId, userId }, 'event');
 
 ### 4.3 日志级别约定
 
-| 级别 | 用途 |
-|---|---|
+| 级别    | 用途                               |
+| ------- | ---------------------------------- |
 | `fatal` | 进程要退出（启动失败、未捕获异常） |
 | `error` | 请求失败、任务永久失败、对账不一致 |
-| `warn` | 业务错误（4xx）、重试、限流触发 |
-| `info` | 请求完成、任务完成、状态变更 |
-| `debug` | 中间步骤、批次进度 |
+| `warn`  | 业务错误（4xx）、重试、限流触发    |
+| `info`  | 请求完成、任务完成、状态变更       |
+| `debug` | 中间步骤、批次进度                 |
 
 ---
 
@@ -144,10 +145,12 @@ request.log.info({ requestId, tenantId, userId }, 'event');
 
 ```ts
 // ✅
-function parse(input: unknown): Result { /* 收窄 */ }
+function parse(input: unknown): Result {
+  /* 收窄 */
+}
 
 // ❌
-function parse(input: any): Result { }
+function parse(input: any): Result {}
 ```
 
 ### 5.2 `noUncheckedIndexedAccess` 的影响
@@ -166,7 +169,7 @@ const first = items[0]!;   // 仅在确定非空时，且要加注释说明为�
 ```ts
 // ❌ TS 报 "possibly undefined"
 for (let i = 0; i < n && current; i++) {
-  await fn(async () => current.id);   // 闭包执行时 current 可能已变
+  await fn(async () => current.id); // 闭包执行时 current 可能已变
 }
 
 // ✅ 快照到局部常量
@@ -188,11 +191,11 @@ for (let i = 0; i < n && current; i++) {
 
 **消费方如何编译**：
 
-| 消费方 | 方式 |
-|---|---|
+| 消费方                     | 方式                                     |
+| -------------------------- | ---------------------------------------- |
 | `apps/api` / `apps/worker` | tsup 的 `noExternal: [/^@orbit\//]` 内联 |
-| `apps/web` | `next.config.ts` 的 `transpilePackages` |
-| 单元测试 | vitest 直接跑 TS |
+| `apps/web`                 | `next.config.ts` 的 `transpilePackages`  |
+| 单元测试                   | vitest 直接跑 TS                         |
 
 **后果与注意事项**：
 
@@ -211,11 +214,11 @@ for (let i = 0; i < n && current; i++) {
 
 ### 7.1 分层
 
-| 类型 | 位置 | 依赖 | 跑的速度 |
-|---|---|---|---|
-| 单元 | `src/*.test.ts` | 无外部依赖 | < 1s |
-| 集成 | `src/*.integration.test.ts` | Testcontainers（PG + Redis） | 10-30s |
-| E2E | `test/e2e/*.test.ts` | 完整栈 | 分钟级 |
+| 类型 | 位置                        | 依赖                         | 跑的速度 |
+| ---- | --------------------------- | ---------------------------- | -------- |
+| 单元 | `src/*.test.ts`             | 无外部依赖                   | < 1s     |
+| 集成 | `src/*.integration.test.ts` | Testcontainers（PG + Redis） | 10-30s   |
+| E2E  | `test/e2e/*.test.ts`        | 完整栈                       | 分钟级   |
 
 默认 `pnpm test` 只跑单元测试。集成测试在 CI 单独跑。
 
@@ -278,6 +281,11 @@ test(crypto): 覆盖 AAD 上下文不匹配场景
 - [ ] 日志里是否有敏感信息？
 - [ ] 新增错误码是否与已有语义冲突？
 - [ ] 是否可能是破坏性变更（错误码、API 形状、队列名）？
+- [ ] **新增的 `@@unique` 是否包含可空列？** 若是，必须改用 NULL-safe 表达式索引
+      （`COALESCE(col, '')`），并同步修正所有 `ON CONFLICT` 的目标表达式。
+      否则约束静默失效、`ON CONFLICT` 永不命中——见 [05-billing §9.1](05-billing-and-metering.md)。
+- [ ] 新增的 `upsert` / `ON CONFLICT` 是否与某个**真实的**唯一索引精确匹配？
+      （用 `\d+ <table>` 确认索引存在且表达式一致，不要凭 Prisma schema 想象）
 
 ---
 
@@ -304,12 +312,12 @@ pnpm --filter @orbit/worker dev   # 只跑 worker
 
 ## 10. 已知的工程债（诚实记录）
 
-| 债 | 影响 | 计划 |
-|---|---|---|
-| `document_chunks.embedding` 逐条 INSERT | 万级 chunk 慢 | M1-2 改批量 INSERT |
-| 限流用内存存储 | 多实例部署时各算各的 | M4 换 Redis store |
-| `usage_events` 未分区 | 百万行后查询变慢 | M4 按月分区 |
-| 中文全文检索用 `simple` 配置 | 按字切，效果一般 | M3 接 zhparser 或 ES |
-| webhook 密钥解密用动态 import | 略慢，且不利打包分析 | 静态导入即可 |
-| worker 所有队列同进程 | 单队列积压会互相影响 | 按队列拆进程 |
-| 无集成测试（缺 Docker） | DB 层未实测 | 有 Docker 环境后补 |
+| 债                                      | 影响                 | 计划                 |
+| --------------------------------------- | -------------------- | -------------------- |
+| `document_chunks.embedding` 逐条 INSERT | 万级 chunk 慢        | M1-2 改批量 INSERT   |
+| 限流用内存存储                          | 多实例部署时各算各的 | M4 换 Redis store    |
+| `usage_events` 未分区                   | 百万行后查询变慢     | M4 按月分区          |
+| 中文全文检索用 `simple` 配置            | 按字切，效果一般     | M3 接 zhparser 或 ES |
+| webhook 密钥解密用动态 import           | 略慢，且不利打包分析 | 静态导入即可         |
+| worker 所有队列同进程                   | 单队列积压会互相影响 | 按队列拆进程         |
+| 无集成测试（缺 Docker）                 | DB 层未实测          | 有 Docker 环境后补   |

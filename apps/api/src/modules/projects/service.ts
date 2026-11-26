@@ -1,6 +1,6 @@
-import { withTenant, type TenantTx } from '@orbit/db';
 import type { Project } from '@orbit/contracts';
-import { ConflictError, NotFoundError, isPrismaNotFound } from '../../lib/errors.js';
+import { type TenantTx, withTenant } from '@orbit/db';
+import { ConflictError, isPrismaNotFound, NotFoundError } from '../../lib/errors.js';
 import { slugify, withRandomSuffix } from '../../lib/slug.js';
 import type { ListProjectsQuery } from './schemas.js';
 

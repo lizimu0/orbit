@@ -7,19 +7,20 @@
  * 只依赖全局 fetch（Node 18+），不引入 SDK——SDK 会把版本锁定绑死在供应商发版节奏上，
  * 而我们只需要 3 个端点（chat/completions、embeddings、models）。
  */
+
+import { estimateTokens } from '../pricing.js';
 import {
-  ProviderError,
   type ChatMessage,
   type CompletionRequest,
   type CompletionResult,
   type EmbeddingRequest,
   type EmbeddingResult,
   type Provider,
+  ProviderError,
   type ProviderKind,
   type StreamChunk,
   type ToolCall,
 } from '../types.js';
-import { estimateTokens } from '../pricing.js';
 
 export interface OpenAiCompatConfig {
   kind: ProviderKind;
@@ -68,7 +69,9 @@ type ContentPartPayload =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } };
 
-function normalizeFinishReason(reason: string | null | undefined): CompletionResult['finishReason'] {
+function normalizeFinishReason(
+  reason: string | null | undefined,
+): CompletionResult['finishReason'] {
   switch (reason) {
     case 'stop':
       return 'stop';
@@ -245,7 +248,10 @@ export class OpenAiCompatProvider implements Provider {
     const payload = await this.post<{
       model?: string;
       choices?: Array<{
-        message?: { content?: string | null; tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }> };
+        message?: {
+          content?: string | null;
+          tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
+        };
         finish_reason?: string | null;
       }>;
       usage?: {
@@ -293,7 +299,11 @@ export class OpenAiCompatProvider implements Provider {
     const response = await fetch(url, {
       method: 'POST',
       headers: this.headers(),
-      body: JSON.stringify({ ...this.buildBody(request), stream: true, stream_options: { include_usage: true } }),
+      body: JSON.stringify({
+        ...this.buildBody(request),
+        stream: true,
+        stream_options: { include_usage: true },
+      }),
       signal: composed,
     }).catch((error: unknown) => {
       throw new ProviderError({

@@ -1,5 +1,3 @@
-import { z } from 'zod';
-
 /**
  * 认证模块的请求/响应契约。
  *
@@ -12,14 +10,15 @@ import {
   meResponseSchema,
   registerInputSchema,
 } from '@orbit/contracts';
+import { z } from 'zod';
 
-export { loginInputSchema, registerInputSchema, meResponseSchema, authTokensSchema };
 export type {
-  LoginInput,
-  RegisterInput,
-  MeResponse,
   AuthTokens,
+  LoginInput,
+  MeResponse,
+  RegisterInput,
 } from '@orbit/contracts';
+export { authTokensSchema, loginInputSchema, meResponseSchema, registerInputSchema };
 
 /** refresh 允许把令牌放在 body 里（非浏览器客户端），也支持 cookie */
 export const refreshInputSchema = z.object({

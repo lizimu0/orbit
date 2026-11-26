@@ -133,7 +133,9 @@ async function parseErrorResponse(response: Response): Promise<ApiError> {
   return new ApiError(
     response.status,
     `HTTP_${response.status}`,
-    response.statusText ? `请求失败（${response.statusText}）` : `请求失败（HTTP ${response.status}）`,
+    response.statusText
+      ? `请求失败（${response.statusText}）`
+      : `请求失败（HTTP ${response.status}）`,
   );
 }
 

@@ -78,7 +78,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
   const graph = run.agentVersion.graph as unknown as GraphDefinition;
   const maxSteps =
     typeof (run.agentVersion.config as { maxSteps?: unknown }).maxSteps === 'number'
-      ? ((run.agentVersion.config as { maxSteps: number }).maxSteps)
+      ? (run.agentVersion.config as { maxSteps: number }).maxSteps
       : DEFAULT_MAX_STEPS;
 
   if (!graph || typeof graph !== 'object' || !graph.entry || !Array.isArray(graph.nodes)) {
@@ -94,7 +94,12 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
   }
   for (const edge of graph.edges ?? []) {
     if (!nodeMap.has(edge.from) || !nodeMap.has(edge.to)) {
-      await failRun(tenantId, runId, 'INVALID_GRAPH', `边 ${edge.from}→${edge.to} 指向了不存在的节点`);
+      await failRun(
+        tenantId,
+        runId,
+        'INVALID_GRAPH',
+        `边 ${edge.from}→${edge.to} 指向了不存在的节点`,
+      );
       return;
     }
   }
@@ -146,7 +151,12 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
       });
 
       if (!outcome.ok) {
-        await failRun(tenantId, runId, 'STEP_FAILED', outcome.error ?? `节点 ${currentNode.id} 执行失败`);
+        await failRun(
+          tenantId,
+          runId,
+          'STEP_FAILED',
+          outcome.error ?? `节点 ${currentNode.id} 执行失败`,
+        );
         return;
       }
 
@@ -215,7 +225,9 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
   }
 }
 
-function mapStepKind(type: NodeType): 'LLM' | 'TOOL' | 'RETRIEVE' | 'CONDITION' | 'LOOP' | 'APPROVAL' | 'TRANSFORM' {
+function mapStepKind(
+  type: NodeType,
+): 'LLM' | 'TOOL' | 'RETRIEVE' | 'CONDITION' | 'LOOP' | 'APPROVAL' | 'TRANSFORM' {
   switch (type) {
     case 'llm':
       return 'LLM';
@@ -264,15 +276,29 @@ async function executeNode(node: GraphNode, _context: NodeContext): Promise<Node
     case 'condition': {
       const expression = typeof node.config?.expr === 'string' ? node.config.expr : undefined;
       if (!expression) {
-        return { ok: false, error: 'condition 节点缺少 config.expr', latencyMs: Date.now() - startedAt };
+        return {
+          ok: false,
+          error: 'condition 节点缺少 config.expr',
+          latencyMs: Date.now() - startedAt,
+        };
       }
       // TODO(M3): 接入受限表达式求值器（不要用 eval）。当前只支持字面量 true/false。
       const result = expression.trim() === 'true' ? 'true' : 'false';
-      return { ok: true, output: { expr: expression, result }, branchResult: result, latencyMs: Date.now() - startedAt };
+      return {
+        ok: true,
+        output: { expr: expression, result },
+        branchResult: result,
+        latencyMs: Date.now() - startedAt,
+      };
     }
 
     case 'approval':
-      return { ok: true, output: { awaiting: true }, awaitingApproval: true, latencyMs: Date.now() - startedAt };
+      return {
+        ok: true,
+        output: { awaiting: true },
+        awaitingApproval: true,
+        latencyMs: Date.now() - startedAt,
+      };
 
     case 'retrieve':
     case 'llm':

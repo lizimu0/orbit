@@ -94,8 +94,6 @@ export function isAppError(value: unknown): value is AppError {
 /** Prisma 的「记录不存在」错误码，避免为了一处判断而引入 @prisma/client 的类型依赖 */
 export function isPrismaNotFound(value: unknown): boolean {
   return (
-    typeof value === 'object' &&
-    value !== null &&
-    (value as { code?: unknown }).code === 'P2025'
+    typeof value === 'object' && value !== null && (value as { code?: unknown }).code === 'P2025'
   );
 }

@@ -111,9 +111,10 @@ describe('chunkDocument', () => {
   });
 
   it('长文本被切成多个 chunk，且序号连续', () => {
-    const text = Array.from({ length: 80 }, (_, i) => `第${i}段：这是测试内容，用于验证切分逻辑。`).join(
-      '',
-    );
+    const text = Array.from(
+      { length: 80 },
+      (_, i) => `第${i}段：这是测试内容，用于验证切分逻辑。`,
+    ).join('');
     const chunks = chunkDocument(text, { chunkSize: 100, chunkOverlap: 20 });
     expect(chunks.length).toBeGreaterThan(1);
     chunks.forEach((chunk, index) => {
@@ -141,13 +142,9 @@ describe('chunkDocument', () => {
   });
 
   it('markdown 策略保留标题路径到 metadata', () => {
-    const text = [
-      '# 总标题',
-      '## 第一节',
-      '第一节的内容。',
-      '## 第二节',
-      '第二节的内容。',
-    ].join('\n\n');
+    const text = ['# 总标题', '## 第一节', '第一节的内容。', '## 第二节', '第二节的内容。'].join(
+      '\n\n',
+    );
 
     const chunks = chunkDocument(text, { strategy: 'markdown', chunkSize: 500 });
     expect(chunks.length).toBeGreaterThan(0);
@@ -180,7 +177,8 @@ describe('chunkDocument', () => {
   });
 
   it('中文与英文混排不崩', () => {
-    const text = 'Orbit 是一个 AI 原生 SaaS 平台。It supports multi-tenant isolation. 混合测试内容。';
+    const text =
+      'Orbit 是一个 AI 原生 SaaS 平台。It supports multi-tenant isolation. 混合测试内容。';
     const chunks = chunkDocument(text, { chunkSize: 200 });
     expect(chunks.length).toBeGreaterThan(0);
     expect(chunks[0]?.content).toContain('Orbit');

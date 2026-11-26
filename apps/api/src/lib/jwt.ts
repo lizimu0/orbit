@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { SignJWT, jwtVerify, errors as joseErrors, type JWTPayload } from 'jose';
+import { type JWTPayload, errors as joseErrors, jwtVerify, SignJWT } from 'jose';
 import { env } from './env.js';
 import { UnauthorizedError } from './errors.js';
 import { MEMBERSHIP_ROLES, type MembershipRoleName } from './roles.js';

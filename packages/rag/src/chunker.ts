@@ -103,7 +103,9 @@ function tailOverlap(text: string, overlapTokens: number): string {
   const tail = text.slice(-approxChars);
   // 尽量从句子边界开始，避免半个词
   const boundaryIndex = tail.search(/[。！？；.!?]/u);
-  return boundaryIndex >= 0 && boundaryIndex < tail.length - 1 ? tail.slice(boundaryIndex + 1) : tail;
+  return boundaryIndex >= 0 && boundaryIndex < tail.length - 1
+    ? tail.slice(boundaryIndex + 1)
+    : tail;
 }
 
 /**
@@ -252,5 +254,8 @@ export function normalizeText(raw: string): string {
     out[out.length - 1] = joinLines(previous, line);
   }
 
-  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return out
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }

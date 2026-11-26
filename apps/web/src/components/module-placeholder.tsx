@@ -1,6 +1,6 @@
 import { Badge, Card, EmptyState } from '@orbit/ui';
-import { Construction } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { Construction } from 'lucide-react';
 
 export interface ModulePlaceholderProps {
   title: string;

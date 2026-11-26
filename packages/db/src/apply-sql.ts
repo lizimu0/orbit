@@ -11,7 +11,7 @@
  * 幂等：所有语句都写成 CREATE ... IF NOT EXISTS / DROP POLICY IF EXISTS / ON CONFLICT，
  * 可以重复执行。每次 CI 与本地起服务都会跑一遍。
  */
-import { readFile, readdir } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';

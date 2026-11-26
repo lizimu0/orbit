@@ -1,10 +1,10 @@
 'use client';
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../api-client';
-import { normalizeProjectList, normalizeProjectResponse } from '../api-types';
 import type { ApiProject, CreateProjectInput, UpdateProjectInput } from '../api-types';
+import { normalizeProjectList, normalizeProjectResponse } from '../api-types';
 
 export const projectKeys = {
   all: ['projects'] as const,

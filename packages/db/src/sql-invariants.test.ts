@@ -1,0 +1,205 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * SQL 层的不变量检查（纯静态，不需要数据库）。
+ *
+ * 为什么值得写：数据库迁移脚本是本仓库**唯一无法用类型系统保护**的代码。
+ * 一个错误的唯一约束不会让构建失败，只会在生产里静默算错账单。
+ * 这些断言把「已经踩过的坑」固化成可执行的回归测试。
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const prismaDir = join(here, '..', 'prisma');
+const sqlDir = join(prismaDir, 'sql');
+const schemaPath = join(prismaDir, 'schema.prisma');
+
+function readSchema(): string {
+  return readFileSync(schemaPath, 'utf8');
+}
+
+function readAllSql(): Array<{ name: string; content: string }> {
+  return readdirSync(sqlDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort()
+    .map((name) => ({ name, content: readFileSync(join(sqlDir, name), 'utf8') }));
+}
+
+describe('Prisma schema 与 RLS 的一致性', () => {
+  /** 取出所有带 tenantId 的 model 名（这些表必须有 RLS） */
+  function tenantModels(): string[] {
+    const schema = readSchema();
+    const models: string[] = [];
+    // 按 model 块切分，检查块内是否含 tenantId 字段
+    const blocks = schema.split(/^model\s+/m).slice(1);
+    for (const block of blocks) {
+      const nameMatch = /^(\w+)\s*\{/m.exec(block);
+      const name = nameMatch?.[1];
+      if (!name) continue;
+      const body = block.slice(0, block.indexOf('\n}'));
+      if (/^\s*tenantId\s+String/m.test(body)) models.push(name);
+    }
+    return models;
+  }
+
+  /** schema 里 model 名 → 数据库表名（@@map） */
+  function tableNameFor(model: string): string | null {
+    const schema = readSchema();
+    const re = new RegExp(`^model\\s+${model}\\s*\\{([\\s\\S]*?)^\\}`, 'm');
+    const block = re.exec(schema)?.[1];
+    if (!block) return null;
+    const mapped = /@@map\("([^"]+)"\)/.exec(block)?.[1];
+    return mapped ?? null;
+  }
+
+  it('RLS 覆盖了所有带 tenant_id 的表', () => {
+    const rls = readAllSql().find((f) => f.name.includes('02_rls'));
+    expect(rls).toBeDefined();
+    const sql = rls?.content ?? '';
+
+    // 收集 RLS 脚本里列出的表名
+    const declared = new Set<string>();
+    const arrayBlock = /tenant_tables text\[\] := ARRAY\[([\s\S]*?)\];/.exec(sql)?.[1] ?? '';
+    for (const m of arrayBlock.matchAll(/'([a-z_]+)'/g)) {
+      if (m[1]) declared.add(m[1]);
+    }
+    // tenants 表是单独处理的
+    if (/ALTER TABLE tenants ENABLE ROW LEVEL SECURITY/.test(sql)) declared.add('tenants');
+
+    const missing: string[] = [];
+    // 有意的全局表白名单（理由见 02_rls.sql 头部注释）：
+    //   Tenant      —— 按主键自隔离，单独策略
+    //   User        —— 跨租户身份，登录前无租户上下文
+    //   Session     —— 靠不可猜测的 token_hash 访问，登录前无租户上下文
+    //   Plan        —— 平台配置，只读
+    //   ModelPrice  —— 平台价格表，只读
+    const GLOBAL_TABLES = new Set(['Tenant', 'User', 'Session', 'Plan', 'ModelPrice']);
+
+    for (const model of tenantModels()) {
+      if (GLOBAL_TABLES.has(model)) continue;
+      const table = tableNameFor(model);
+      if (!table) continue;
+      if (!declared.has(table)) missing.push(`${model} (${table})`);
+    }
+
+    expect(missing, `以下表含 tenant_id 但缺少 RLS 策略：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('全局表必须有书面理由（防止将来随意扩大白名单）', () => {
+    const sql = readAllSql().find((f) => f.name.includes('02_rls'))?.content ?? '';
+    // 每个全局表都应在注释里被解释过
+    for (const table of ['sessions', 'users', 'plans', 'model_prices']) {
+      expect(sql, `02_rls.sql 未说明 ${table} 为何不做 RLS`).toContain(table);
+    }
+  });
+
+  it('所有 RLS 表都使用了 FORCE ROW LEVEL SECURITY', () => {
+    const sql = readAllSql().find((f) => f.name.includes('02_rls'))?.content ?? '';
+    // 动态 DO 块里必须对每个表同时执行 ENABLE 与 FORCE
+    expect(sql).toMatch(/ALTER TABLE %I ENABLE ROW LEVEL SECURITY/);
+    expect(sql).toMatch(/ALTER TABLE %I FORCE ROW LEVEL SECURITY/);
+  });
+
+  it('审计日志与用量事实表被禁止修改（append-only 触发器）', () => {
+    const sql = readAllSql().find((f) => f.name.includes('02_rls'))?.content ?? '';
+    expect(sql).toMatch(
+      /CREATE TRIGGER audit_logs_append_only[\s\S]*?BEFORE UPDATE OR DELETE ON audit_logs/,
+    );
+    expect(sql).toMatch(
+      /CREATE TRIGGER usage_events_append_only[\s\S]*?BEFORE UPDATE OR DELETE ON usage_events/,
+    );
+  });
+});
+
+describe('可空列唯一约束（曾导致账单错误的真实 bug）', () => {
+  const sqlFiles = readAllSql();
+
+  it('usage_daily 存在 NULL-safe 唯一索引', () => {
+    const found = sqlFiles.some((f) =>
+      /CREATE UNIQUE INDEX[\s\S]*?usage_daily[\s\S]*?COALESCE\(project_id,\s*''\)/i.test(f.content),
+    );
+    expect(
+      found,
+      'usage_daily.project_id 可空，普通 UNIQUE(tenant,project,kind,day) 对 NULL 行失效，' +
+        '必须用 COALESCE 表达式索引（见 05_usage_daily_null_fix.sql）',
+    ).toBe(true);
+  });
+
+  it('model_routes 存在 NULL-safe 唯一索引', () => {
+    const found = sqlFiles.some((f) =>
+      /CREATE UNIQUE INDEX[\s\S]*?model_routes[\s\S]*?COALESCE\(project_id,\s*''\)/i.test(
+        f.content,
+      ),
+    );
+    expect(
+      found,
+      'model_routes.project_id 可空，同样需要 NULL-safe 唯一索引，否则同一别名可配出多条默认路由',
+    ).toBe(true);
+  });
+
+  it('schema 中 projectId 确实是可空的（说明上述修复是必要的）', () => {
+    const schema = readSchema();
+    // 只要 projectId 仍可空，NULL-safe 索引就不是过度设计
+    expect(schema).toMatch(/projectId\s+String\?\s+@map\("project_id"\)/);
+  });
+});
+
+describe('索引脚本', () => {
+  const sqlFiles = readAllSql();
+
+  it('向量列使用 HNSW + cosine 距离', () => {
+    const sql = readAllSql().find((f) => f.name.includes('03_indexes'))?.content ?? '';
+    expect(sql).toMatch(/USING hnsw \(embedding vector_cosine_ops\)/);
+    // 与检索 SQL 的 `<=>` 操作符必须一致，否则索引不被使用
+    expect(sql).toMatch(/vector_cosine_ops/);
+  });
+
+  it('全文检索列是 tsvector 生成列并有 GIN 索引', () => {
+    const sql = readAllSql().find((f) => f.name.includes('03_indexes'))?.content ?? '';
+    expect(sql).toMatch(/content_tsv tsvector\s*\n?\s*GENERATED ALWAYS AS/);
+    expect(sql).toMatch(/USING gin \(content_tsv\)/);
+  });
+
+  it('所有原生 SQL 都是幂等的（可重复执行）', () => {
+    for (const file of sqlFiles) {
+      // CREATE INDEX 必须带 IF NOT EXISTS；CREATE EXTENSION 同理
+      const createIndexes = file.content.match(/CREATE (UNIQUE )?INDEX (?!IF NOT EXISTS)/gi) ?? [];
+      expect(
+        createIndexes,
+        `${file.name} 中有不带 IF NOT EXISTS 的 CREATE INDEX，重复执行会失败`,
+      ).toEqual([]);
+
+      const createExtensions = file.content.match(/CREATE EXTENSION (?!IF NOT EXISTS)/gi) ?? [];
+      expect(createExtensions, `${file.name} 中有不带 IF NOT EXISTS 的 CREATE EXTENSION`).toEqual(
+        [],
+      );
+    }
+  });
+
+  it('策略与触发器在重建前先 DROP，保证可重复执行', () => {
+    const sql = readAllSql().find((f) => f.name.includes('02_rls'))?.content ?? '';
+    expect(sql).toMatch(/DROP POLICY IF EXISTS/);
+    expect(sql).toMatch(/DROP TRIGGER IF EXISTS/);
+  });
+});
+
+describe('套餐种子数据', () => {
+  it('四个档位都有定义', () => {
+    const sql = readAllSql().find((f) => f.name.includes('04_plans'))?.content ?? '';
+    for (const tier of ['FREE', 'PRO', 'TEAM', 'ENTERPRISE']) {
+      expect(sql, `缺少 ${tier} 档位`).toContain(`'${tier}'`);
+    }
+  });
+
+  it('使用 ON CONFLICT 保证可重复执行', () => {
+    const sql = readAllSql().find((f) => f.name.includes('04_plans'))?.content ?? '';
+    expect(sql).toMatch(/ON CONFLICT \(tier\) DO UPDATE/);
+  });
+
+  it('ENTERPRISE 的月费为 NULL（走商务合同）', () => {
+    const sql = readAllSql().find((f) => f.name.includes('04_plans'))?.content ?? '';
+    expect(sql).toMatch(/NULL,\s*\n\s*false/);
+  });
+});

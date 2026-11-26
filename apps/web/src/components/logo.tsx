@@ -1,7 +1,7 @@
+import { cn } from '@orbit/ui';
 import { Orbit } from 'lucide-react';
 import Link from 'next/link';
 import type { ComponentPropsWithoutRef } from 'react';
-import { cn } from '@orbit/ui';
 
 export interface LogoProps extends ComponentPropsWithoutRef<'span'> {
   /** 是否带文字，默认带 */

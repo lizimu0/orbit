@@ -2,8 +2,8 @@
 
 import { useQuery } from '@tanstack/react-query';
 import { apiClient } from '../api-client';
-import { normalizeTenantList, normalizeTenantResponse } from '../api-types';
 import type { ApiTenant } from '../api-types';
+import { normalizeTenantList, normalizeTenantResponse } from '../api-types';
 
 export const tenantKeys = {
   all: ['tenants'] as const,
