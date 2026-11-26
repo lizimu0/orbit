@@ -43,5 +43,5 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { href: '/runs', label: '运行记录', icon: ListChecks, ready: true },
   { href: '/usage', label: '用量', icon: BarChart3, ready: true },
   { href: '/billing', label: '账单', icon: Receipt, ready: true },
-  { href: '/settings', label: '设置', icon: Settings, ready: false },
+  { href: '/settings', label: '设置', icon: Settings, ready: true },
 ] as const;
