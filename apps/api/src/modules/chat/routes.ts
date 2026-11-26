@@ -1,0 +1,174 @@
+import type { SseEvent } from '@orbit/contracts';
+import { withTenant } from '@orbit/db';
+import type { FastifyPluginAsync } from 'fastify';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import { NotFoundError } from '../../lib/errors.js';
+import { logger } from '../../lib/logger.js';
+import { authenticate } from '../../middleware/auth.js';
+import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+import { chatBodySchema } from './schemas.js';
+import { assertGatewayConfigured, runChat } from './service.js';
+
+/**
+ * SSE 序列化。
+ *
+ * 格式（必须严格遵守，前端 EventSource 依赖它）：
+ *   event: <type>\n
+ *   data: <json>\n
+ *   \n            ← 空行表示事件结束
+ *
+ * 为什么不用 `retry:` 字段：我们不做自动重连——
+ * 重连会重新执行一次问答，等于重复计费。前端应显式重试。
+ */
+function toSseFrame(event: SseEvent): string {
+  return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+/** 把租户下第一个活跃项目作为默认（Playground 场景通常只有一个项目） */
+async function resolveDefaultProject(tenantId: string): Promise<string> {
+  return withTenant(tenantId, async (tx) => {
+    const project = await tx.project.findFirst({
+      where: { tenantId, status: 'ACTIVE' },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    if (!project) {
+      throw new NotFoundError('当前租户还没有可用项目，请先创建一个项目');
+    }
+    return project.id;
+  });
+}
+
+export const chatRoutes: FastifyPluginAsync = async (app) => {
+  const router = app.withTypeProvider<ZodTypeProvider>();
+
+  router.post(
+    '/chat',
+    {
+      preHandler: [authenticate, resolveTenant],
+      schema: {
+        tags: ['chat'],
+        summary: '问答（默认流式 SSE）',
+        description:
+          '给定 knowledgeBaseIds 时走 RAG：先检索，citations 事件在正文之前下发。\n\n' +
+          'SSE 事件顺序：start → (citations | error:RETRIEVAL_DEGRADED) → token* → usage? → done\n' +
+          '流中断时发 error 事件且不发 done——不会自动重试，避免重复计费。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        body: chatBodySchema,
+      },
+      config: {
+        // 问答比普通接口贵得多：单独收紧限流
+        rateLimit: { max: 30, timeWindow: '1 minute' },
+      },
+    },
+    async (request, reply) => {
+      const tenantId = requireTenantId(request);
+      const userId = request.auth?.userId;
+      if (!userId) throw new NotFoundError('未认证');
+
+      // 先确认网关可用：缺 Key 时立刻 503，而不是流到一半才崩
+      assertGatewayConfigured();
+
+      const projectId = request.body.projectId ?? (await resolveDefaultProject(tenantId));
+
+      const wantsStream = request.body.stream !== false;
+
+      if (!wantsStream) {
+        // 非流式：聚合成完整响应，便于 SDK / 测试使用
+        const events: SseEvent[] = [];
+        for await (const event of runChat(request.body, { tenantId, projectId, userId })) {
+          events.push(event);
+        }
+        const content = events
+          .filter((e): e is { type: 'token'; delta: string } => e.type === 'token')
+          .map((e) => e.delta)
+          .join('');
+        const citationsEvent = events.find(
+          (e): e is Extract<SseEvent, { type: 'citations' }> => e.type === 'citations',
+        );
+        const usageEvent = events.find(
+          (e): e is Extract<SseEvent, { type: 'usage' }> => e.type === 'usage',
+        );
+        const startEvent = events.find(
+          (e): e is Extract<SseEvent, { type: 'start' }> => e.type === 'start',
+        );
+        const errorEvent = events.find(
+          (e): e is Extract<SseEvent, { type: 'error' }> => e.type === 'error',
+        );
+
+        if (errorEvent && content.length === 0) {
+          return reply.status(502).send({
+            error: {
+              code: errorEvent.code,
+              message: errorEvent.message,
+              requestId: request.requestId,
+            },
+          });
+        }
+
+        return reply.status(200).send({
+          runId: startEvent?.runId ?? '',
+          conversationId: '',
+          messageId: startEvent?.messageId ?? '',
+          content,
+          citations: citationsEvent?.citations ?? [],
+          usage: {
+            inputTokens: usageEvent?.inputTokens ?? 0,
+            outputTokens: usageEvent?.outputTokens ?? 0,
+          },
+        });
+      }
+
+      // --- 流式 ---
+      // 用 AbortController 把「客户端断开」传给上游：否则生成会继续烧 token
+      const controller = new AbortController();
+      request.raw.on('close', () => {
+        if (!reply.raw.writableEnded) {
+          controller.abort();
+        }
+      });
+
+      reply.raw.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        // 关闭 nginx 等反代的缓冲，否则 token 会攒着一次性下发（流式失去意义）
+        'x-accel-buffering': 'no',
+      });
+
+      let finished = false;
+
+      try {
+        for await (const event of runChat(
+          request.body,
+          { tenantId, projectId, userId },
+          controller.signal,
+        )) {
+          if (reply.raw.destroyed) break;
+          reply.raw.write(toSseFrame(event));
+          if (event.type === 'done') finished = true;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.error({ err: message, tenantId }, '问答流异常');
+        // 流已开始，不能再改状态码；只能用 SSE 事件告知
+        if (!reply.raw.destroyed) {
+          reply.raw.write(
+            toSseFrame({ type: 'error', code: 'INTERNAL_ERROR', message: '服务内部错误' }),
+          );
+        }
+      } finally {
+        if (!reply.raw.destroyed) {
+          reply.raw.end();
+        }
+      }
+
+      if (!finished && !reply.raw.destroyed) {
+        logger.warn({ tenantId }, '问答流未正常结束');
+      }
+
+      // 已手动接管 response，告诉 Fastify 不要再发送
+      return reply;
+    },
+  );
+};

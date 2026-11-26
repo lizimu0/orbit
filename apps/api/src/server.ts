@@ -11,6 +11,7 @@ import type { Logger } from 'pino';
 import { env } from './lib/env.js';
 import { logger } from './lib/logger.js';
 import { authRoutes } from './modules/auth/routes.js';
+import { chatRoutes } from './modules/chat/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { projectRoutes } from './modules/projects/routes.js';
 import { tenantRoutes } from './modules/tenants/routes.js';
@@ -85,6 +86,7 @@ export async function buildServer(): Promise<OrbitServer> {
       await scope.register(authRoutes);
       await scope.register(tenantRoutes);
       await scope.register(projectRoutes);
+      await scope.register(chatRoutes);
     },
     { prefix: API_PREFIX },
   );

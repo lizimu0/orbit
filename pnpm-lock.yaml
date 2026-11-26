@@ -89,6 +89,12 @@ importers:
       '@orbit/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@orbit/llm':
+        specifier: workspace:*
+        version: link:../../packages/llm
+      '@orbit/rag':
+        specifier: workspace:*
+        version: link:../../packages/rag
       '@prisma/client':
         specifier: ^6.16.2
         version: 6.19.3(prisma@6.19.3(typescript@5.9.3))(typescript@5.9.3)
@@ -120,6 +126,12 @@ importers:
         specifier: 'catalog:'
         version: 3.25.76
     devDependencies:
+      '@electric-sql/pglite':
+        specifier: 0.6.0
+        version: 0.6.0
+      '@electric-sql/pglite-pgvector':
+        specifier: 0.1.0
+        version: 0.1.0(@electric-sql/pglite@0.6.0)
       '@types/node':
         specifier: ^22.18.0
         version: 22.20.6

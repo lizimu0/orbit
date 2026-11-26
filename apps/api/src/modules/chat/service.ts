@@ -1,0 +1,506 @@
+import type { ChatMessageInput, SseEvent } from '@orbit/contracts';
+import { type TenantTx, withTenant } from '@orbit/db';
+import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
+import {
+  buildContextBlock,
+  createRetriever,
+  type DbRetriever,
+  prismaExecutor,
+  RAG_SYSTEM_PROMPT,
+  type RetrievedChunk,
+  selectWithinBudget,
+} from '@orbit/rag';
+import { AppError, ServiceUnavailableError } from '../../lib/errors.js';
+import { logger } from '../../lib/logger.js';
+import type { ChatBody } from './schemas.js';
+
+/**
+ * 问答服务。
+ *
+ * 职责：把「检索 → 拼 prompt → 调模型 → 落库 → 计费」串成一个流程，
+ * 并以 SSE 事件流的形式把结果吐给前端。
+ *
+ * 关键设计：
+ *   1. **citations 先于正文发送**：前端可以先渲染引用来源，用户边读答案边看出处。
+ *   2. **流中断不重试**：已经吐了 token 再重试会产生重复内容。已消耗的 token 照常计费
+ *      （成本已经发生，不能假装没花）。
+ *   3. **检索失败不阻断回答**：检索挂了就退化为「无 RAG 的直接回答」，
+ *      并在事件里告知用户，而不是整个请求 500。
+ *   4. **计费与运行记录在流结束后统一落库**：流式过程中不写库，避免长事务。
+ */
+
+/** 留给参考资料的 token 预算。塞太多反而降低质量（lost in the middle）。 */
+const CONTEXT_BUDGET_TOKENS = 6000;
+/** 检索召回数（融合后） */
+const RETRIEVAL_TOP_K = 8;
+
+export interface ChatDeps {
+  gateway?: LlmGateway;
+  retriever?: DbRetriever;
+  /** 租户事务执行器：集成测试里注入 PGlite 适配器用 */
+  tenantRunner?: TenantRunner;
+}
+
+let cachedGateway: LlmGateway | null = null;
+let cachedRetriever: DbRetriever | null = null;
+let cachedTenantRunner: TenantRunner | null = null;
+
+/**
+ * 租户事务执行器。
+ *
+ * 为什么抽成可注入：`withTenant` 绑定了模块级的 prisma 实例，
+ * 集成测试里要指向 PGlite 就必须能替换它。
+ * 抽出这一层后，测试可以注入自己的执行器，而不用 mock 整个 DB 层。
+ */
+export type TenantRunner = <T>(
+  tenantId: string,
+  fn: (tx: TenantTx) => Promise<T>,
+  options?: { timeoutMs?: number },
+) => Promise<T>;
+
+function getTenantRunner(): TenantRunner {
+  cachedTenantRunner ??= async (tenantId, fn, options) =>
+    withTenant(
+      tenantId,
+      fn,
+      options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {},
+    );
+  return cachedTenantRunner;
+}
+
+/**
+ * 惰性构造网关与检索器。
+ *
+ * 为什么惰性：模块加载时就构造会要求环境变量齐全，
+ * 而 `GET /healthz` 之类的端点不应该因为缺 OPENAI_API_KEY 而无法加载模块。
+ * 真正的失败推迟到「用户实际发起对话」时，且错误信息更明确。
+ */
+function getGateway(): LlmGateway {
+  cachedGateway ??= createGateway();
+  return cachedGateway;
+}
+
+function getRetriever(gateway: LlmGateway): DbRetriever {
+  cachedRetriever ??= createRetriever({
+    embedQuery: async (text) => {
+      const result = await gateway.embed('embed', [text]);
+      const vector = result.embeddings[0];
+      if (!vector) {
+        throw new Error('嵌入服务未返回向量');
+      }
+      return vector;
+    },
+  });
+  return cachedRetriever;
+}
+
+/** 测试注入用：允许替换全局单例 */
+export function __setChatDepsForTests(deps: ChatDeps | null): void {
+  cachedGateway = deps?.gateway ?? null;
+  cachedRetriever = deps?.retriever ?? null;
+  cachedTenantRunner = deps?.tenantRunner ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// 检索与 prompt 组装
+// ---------------------------------------------------------------------------
+
+interface PreparedContext {
+  systemPrompt: string;
+  citations: Array<{
+    chunkId: string;
+    documentId: string;
+    documentName: string;
+    page: number | null;
+    score: number;
+    snippet: string;
+  }>;
+  /** 检索是否成功；失败时给出原因，前端可提示「未使用知识库」 */
+  retrievalError?: string;
+}
+
+/** 引用片段的最大长度：太长会把 SSE 事件撑大，且 UI 上没必要 */
+const SNIPPET_MAX_CHARS = 240;
+
+function toCitations(chunks: RetrievedChunk[]): PreparedContext['citations'] {
+  return chunks.map((chunk) => ({
+    chunkId: chunk.chunkId,
+    documentId: chunk.documentId,
+    documentName: chunk.documentName,
+    page: chunk.page ?? null,
+    score: chunk.score,
+    snippet:
+      chunk.content.length > SNIPPET_MAX_CHARS
+        ? `${chunk.content.slice(0, SNIPPET_MAX_CHARS)}…`
+        : chunk.content,
+  }));
+}
+
+async function prepareContext(params: {
+  tenantId: string;
+  query: string;
+  knowledgeBaseIds: string[];
+  retriever: DbRetriever;
+}): Promise<PreparedContext> {
+  const basePrompt = RAG_SYSTEM_PROMPT;
+
+  if (params.knowledgeBaseIds.length === 0) {
+    // 未指定知识库：不检索，直接回答（Playground 的「纯对话」模式）
+    return { systemPrompt: '你是 Orbit 的 AI 助手。请准确、简洁地回答用户问题。', citations: [] };
+  }
+
+  try {
+    // 检索必须包在租户事务里：RLS 才会放行，且 set_config 的 hnsw.ef_search 才生效
+    const chunks = await getTenantRunner()(params.tenantId, async (tx) => {
+      const executor = prismaExecutor(tx as unknown as Parameters<typeof prismaExecutor>[0]);
+      return params.retriever.retrieve({
+        tenantId: params.tenantId,
+        knowledgeBaseIds: params.knowledgeBaseIds,
+        query: params.query,
+        topK: RETRIEVAL_TOP_K,
+        executor,
+      });
+    });
+
+    if (chunks.length === 0) {
+      return {
+        systemPrompt: basePrompt.replace('{{context}}', '（知识库中没有找到相关内容）'),
+        citations: [],
+        retrievalError: '知识库中没有找到相关内容',
+      };
+    }
+
+    const selected = selectWithinBudget(chunks, CONTEXT_BUDGET_TOKENS, estimateTokens);
+    return {
+      systemPrompt: basePrompt.replace('{{context}}', buildContextBlock(selected)),
+      citations: toCitations(selected),
+    };
+  } catch (error) {
+    // 检索失败不阻断回答：降级为无上下文回答，但要明确告知
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn({ err: message, tenantId: params.tenantId }, 'RAG 检索失败，降级为无上下文回答');
+    return {
+      systemPrompt: '你是 Orbit 的 AI 助手。请准确、简洁地回答用户问题。',
+      citations: [],
+      retrievalError: '知识库检索失败，本次回答未使用文档',
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 会话与消息持久化
+// ---------------------------------------------------------------------------
+
+/**
+ * 找到或创建会话。
+ *
+ * 注意：这里用 withTenant，因为 conversations/messages 都有 RLS。
+ * 用**第一条用户消息**做标题（截断），这是最常见的做法且无额外成本。
+ */
+async function resolveConversation(params: {
+  tenantId: string;
+  projectId: string;
+  userId: string;
+  conversationId?: string;
+  firstUserMessage: string;
+}): Promise<string> {
+  return getTenantRunner()(params.tenantId, async (tx) => {
+    if (params.conversationId) {
+      const existing = await tx.conversation.findFirst({
+        where: { id: params.conversationId, tenantId: params.tenantId },
+        select: { id: true },
+      });
+      // 传了 id 但不属于当前租户/不存在：当作新会话处理，不报错（避免泄露存在性）
+      if (existing) return existing.id;
+    }
+
+    const title = params.firstUserMessage.slice(0, 60);
+    const created = await tx.conversation.create({
+      data: {
+        tenantId: params.tenantId,
+        projectId: params.projectId,
+        userId: params.userId,
+        title,
+      },
+      select: { id: true },
+    });
+    return created.id;
+  });
+}
+
+/** 把用户消息写库（在调用模型之前，保证即使流失败也有记录） */
+async function persistUserMessage(params: {
+  tenantId: string;
+  conversationId: string;
+  userId: string;
+  content: string;
+}): Promise<void> {
+  await getTenantRunner()(params.tenantId, async (tx) => {
+    await tx.message.create({
+      data: {
+        tenantId: params.tenantId,
+        conversationId: params.conversationId,
+        userId: params.userId,
+        role: 'USER',
+        content: params.content,
+      },
+    });
+  });
+}
+
+/** 流结束后落库：助手消息 + run + 计费事实 */
+async function persistAssistantTurn(params: {
+  tenantId: string;
+  projectId: string;
+  conversationId: string;
+  content: string;
+  citations: PreparedContext['citations'];
+  runId: string;
+  inputTokens: number;
+  outputTokens: number;
+  model: string;
+  latencyMs: number;
+  aborted: boolean;
+}): Promise<void> {
+  await getTenantRunner()(
+    params.tenantId,
+    async (tx: TenantTx) => {
+      const message = await tx.message.create({
+        data: {
+          tenantId: params.tenantId,
+          conversationId: params.conversationId,
+          role: 'ASSISTANT',
+          content: params.content,
+          parts: [],
+          citations: params.citations as never,
+          inputTokens: params.inputTokens,
+          outputTokens: params.outputTokens,
+          model: params.model,
+          runId: params.runId,
+        },
+        select: { id: true },
+      });
+
+      await tx.run.update({
+        where: { id: params.runId },
+        data: {
+          status: params.aborted ? 'CANCELLED' : 'SUCCEEDED',
+          output: { messageId: message.id } as never,
+          inputTokens: params.inputTokens,
+          outputTokens: params.outputTokens,
+          latencyMs: params.latencyMs,
+          endedAt: new Date(),
+        },
+      });
+
+      // 计费事实：幂等键按 run 维度，重放不会重复计费
+      if (params.inputTokens > 0 || params.outputTokens > 0) {
+        await tx.usageEvent.createMany({
+          data: [
+            {
+              tenantId: params.tenantId,
+              projectId: params.projectId,
+              kind: 'LLM_INPUT_TOKENS',
+              quantity: params.inputTokens,
+              unitCostUsd: 0,
+              costUsd: 0,
+              model: params.model,
+              runId: params.runId,
+              idempotencyKey: `run:${params.runId}:input`,
+            },
+            {
+              tenantId: params.tenantId,
+              projectId: params.projectId,
+              kind: 'LLM_OUTPUT_TOKENS',
+              quantity: params.outputTokens,
+              unitCostUsd: 0,
+              costUsd: 0,
+              model: params.model,
+              runId: params.runId,
+              idempotencyKey: `run:${params.runId}:output`,
+            },
+          ],
+          skipDuplicates: true,
+        });
+      }
+    },
+    { timeoutMs: 30_000 },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 主流程
+// ---------------------------------------------------------------------------
+
+export interface ChatContext {
+  tenantId: string;
+  projectId: string;
+  userId: string;
+}
+
+/**
+ * 执行一次问答，返回 SSE 事件流。
+ *
+ * 用 AsyncGenerator 而非直接写 response：路由层负责序列化成 SSE 文本，
+ * 这样这段逻辑可以脱离 HTTP 测试。
+ */
+export async function* runChat(
+  input: ChatBody & { knowledgeBaseIds: string[] },
+  ctx: ChatContext,
+  signal?: AbortSignal,
+): AsyncGenerator<SseEvent> {
+  const gateway = getGateway();
+  const retriever = getRetriever(gateway);
+
+  const lastUserMessage = [...input.messages].reverse().find((m) => m.role === 'user');
+  if (!lastUserMessage) {
+    throw new AppError('VALIDATION_FAILED', '至少需要一条用户消息', 422);
+  }
+
+  const conversationId = await resolveConversation({
+    tenantId: ctx.tenantId,
+    projectId: ctx.projectId,
+    userId: ctx.userId,
+    ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+    firstUserMessage: lastUserMessage.content,
+  });
+
+  await persistUserMessage({
+    tenantId: ctx.tenantId,
+    conversationId,
+    userId: ctx.userId,
+    content: lastUserMessage.content,
+  });
+
+  const startedAt = Date.now();
+  const prepared = await prepareContext({
+    tenantId: ctx.tenantId,
+    query: lastUserMessage.content,
+    knowledgeBaseIds: input.knowledgeBaseIds,
+    retriever,
+  });
+
+  // 先建 run 记录，才能把 message 与 usage 关联起来
+  const runId = await getTenantRunner()(ctx.tenantId, async (tx) => {
+    const run = await tx.run.create({
+      data: {
+        tenantId: ctx.tenantId,
+        projectId: ctx.projectId,
+        conversationId,
+        status: 'RUNNING',
+        input: { messages: input.messages, knowledgeBaseIds: input.knowledgeBaseIds } as never,
+        startedAt: new Date(),
+      },
+      select: { id: true },
+    });
+    return run.id;
+  });
+
+  // 组装最终发给模型的 messages：system(prompt) + 历史消息
+  const chatMessages = [
+    { role: 'system' as const, content: prepared.systemPrompt },
+    ...input.messages.map((m: ChatMessageInput) => ({
+      role: m.role as 'system' | 'user' | 'assistant' | 'tool',
+      content: m.content,
+    })),
+  ];
+
+  yield {
+    type: 'start',
+    runId,
+    messageId: `${runId}-assistant`,
+  };
+
+  // 引用先发：前端可预渲染，边读答案边看出处
+  if (prepared.citations.length > 0) {
+    yield { type: 'citations', citations: prepared.citations };
+  } else if (prepared.retrievalError) {
+    // 用 error 事件告知「降级」，但不中断流
+    yield { type: 'error', code: 'RETRIEVAL_DEGRADED', message: prepared.retrievalError };
+  }
+
+  let text = '';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let model = input.route;
+  let aborted = false;
+  let failed: { code: string; message: string } | null = null;
+
+  try {
+    const stream = gateway.stream(
+      input.route,
+      {
+        messages: chatMessages,
+        ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+        ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      },
+      signal,
+    );
+
+    for await (const chunk of stream) {
+      model = chunk.model;
+      if (chunk.type === 'text') {
+        text += chunk.delta;
+        yield { type: 'token', delta: chunk.delta };
+      } else if (chunk.type === 'usage') {
+        // 供应商可能多次上报，取最大值避免被 0 覆盖
+        inputTokens = Math.max(inputTokens, chunk.usage.inputTokens);
+        outputTokens = Math.max(outputTokens, chunk.usage.outputTokens);
+      }
+    }
+  } catch (error) {
+    aborted = signal?.aborted === true;
+    const message = error instanceof Error ? error.message : String(error);
+    failed = {
+      code: aborted ? 'ABORTED' : 'PROVIDER_ERROR',
+      message: aborted ? '回答已取消' : message,
+    };
+    // 流中断不再重试：已吐出的内容会重复。错误直接告知前端。
+    yield { type: 'error', code: failed.code, message: failed.message };
+  }
+
+  // 无论成功失败都落库：已发生的成本必须记录
+  try {
+    await persistAssistantTurn({
+      tenantId: ctx.tenantId,
+      projectId: ctx.projectId,
+      conversationId,
+      content: text,
+      citations: prepared.citations,
+      runId,
+      inputTokens,
+      outputTokens,
+      model,
+      latencyMs: Date.now() - startedAt,
+      aborted: aborted || failed !== null,
+    });
+  } catch (error) {
+    // 落库失败不应该让用户看到错误：内容已经发出去了
+    logger.error({ err: error, runId }, '问答落库失败');
+  }
+
+  if (inputTokens > 0 || outputTokens > 0) {
+    yield { type: 'usage', inputTokens, outputTokens };
+  }
+
+  if (!failed) {
+    yield { type: 'done' };
+  }
+}
+
+/** 供路由层在流开始前确认网关可用（缺 Key 时给出明确 503 而不是流到一半崩） */
+export function assertGatewayConfigured(): void {
+  try {
+    const gateway = getGateway();
+    const aliases = gateway.listAliases();
+    if (aliases.length === 0) {
+      throw new ServiceUnavailableError('模型网关未配置任何路由别名');
+    }
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new ServiceUnavailableError(
+      `模型网关未就绪：${error instanceof Error ? error.message : String(error)}。` +
+        '请在 .env 配置至少一个供应商密钥（如 OPENAI_API_KEY）。',
+    );
+  }
+}
