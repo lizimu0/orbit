@@ -27,6 +27,7 @@ export const QUEUE_NAMES = {
   AGENT_RUN: 'agent-run',
   WEBHOOK_DELIVER: 'webhook-deliver',
   USAGE_ROLLUP: 'usage-rollup',
+  BILLING_RUN: 'billing-run',
 } as const;
 export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
 

@@ -3,6 +3,7 @@ import { prisma } from '@orbit/db';
 import { type Job, Worker } from 'bullmq';
 import { logger } from './logger.js';
 import { type AgentRunJob, agentRunProcessor } from './processors/agent-run.js';
+import { type BillingRunJob, billingRunProcessor } from './processors/billing-run.js';
 import { type DocumentIngestJob, documentIngestProcessor } from './processors/document-ingest.js';
 import { type UsageRollupJob, usageRollupProcessor } from './processors/usage-rollup.js';
 import { type WebhookDeliverJob, webhookDeliverProcessor } from './processors/webhook-deliver.js';
@@ -103,6 +104,24 @@ async function main(): Promise<void> {
     'hourly-usage-rollup',
     { pattern: '5 * * * *' }, // 每小时的第 5 分钟，避开整点高峰
     { name: 'hourly-rollup', data: {} },
+  );
+
+  const billingWorker = new Worker<BillingRunJob>(QUEUE_NAMES.BILLING_RUN, billingRunProcessor, {
+    connection,
+    // 出账是重 SQL + 逐租户循环，并发 1 避免锁竞争
+    concurrency: 1,
+    lockDuration: 600_000,
+  });
+  attachEvents(billingWorker, QUEUE_NAMES.BILLING_RUN);
+  workers.push(billingWorker);
+
+  // 每月 1 日凌晨 03:17 出上月账单。
+  // 为什么不是 00:00：整点是其他定时任务与国际结算高峰，错峰能避免竞争；
+  // 为什么选 1 号：上一月的 usage_daily 已完整（rollup 每小时跑，最迟 1 号 01:00 完成）。
+  await getQueue(QUEUE_NAMES.BILLING_RUN).upsertJobScheduler(
+    'monthly-billing',
+    { pattern: '17 3 1 * *' },
+    { name: 'monthly-billing', data: {} },
   );
 
   logger.info(

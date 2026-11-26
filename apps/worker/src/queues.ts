@@ -52,6 +52,13 @@ const perQueueOptions: Record<QueueName, JobsOptions> = {
     attempts: 8,
     backoff: { type: 'exponential', delay: 10_000 },
   },
+  [QUEUE_NAMES.BILLING_RUN]: {
+    ...defaultJobOptions,
+    attempts: 5,
+    // 出账是财务任务，失败重试要保守（幂等保证不会重复出账）
+    backoff: { type: 'exponential', delay: 60_000 },
+    removeOnComplete: { count: 100 },
+  },
   [QUEUE_NAMES.USAGE_ROLLUP]: {
     ...defaultJobOptions,
     attempts: 5,
