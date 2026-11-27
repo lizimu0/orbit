@@ -1,0 +1,288 @@
+# 生产部署指南
+
+> 本文覆盖「从零到可对外服务」的完整步骤，以及**每一步的真实坑**。
+> 写这份文档的目的不是走流程，而是把「只有部署时才会发现」的问题提前暴露。
+
+---
+
+## 0. 先读这一节：上线前的真实状态
+
+| 项                        | 状态                            | 影响                         |
+| ------------------------- | ------------------------------- | ---------------------------- |
+| Dockerfile / 生产 compose | ✅ 已就绪                       | 可直接构建运行               |
+| 数据库迁移                | ✅ 独立服务先跑                 | 避免并发迁移冲突             |
+| 优雅关闭超时              | ✅ 已加（api 25s / worker 60s） | 避免编排 SIGKILL 硬中断      |
+| CI 流水线                 | ✅ 已就绪                       | 类型/测试/构建/镜像四道关卡  |
+| **限流多实例**            | ⚠️ **内存实现**                 | 多实例时限流实际放宽 N 倍    |
+| **无真实集成测试**        | ⚠️ 本地无 Docker                | 首次部署需人工验证           |
+| **无压测数据**            | ⚠️ 未知                         | 容量规划靠估算               |
+| Stripe 真实计费           | ❌ 未接                         | `BILLING_MODE=mock` 只能演示 |
+
+**明确建议**：先按本文跑通「单实例 + 托管数据库」的最小配置，再扩多实例。
+多实例前**必须**先把限流切到 Redis。
+
+---
+
+## 1. 前置条件
+
+| 依赖        | 版本 | 说明                     |
+| ----------- | ---- | ------------------------ |
+| Docker      | ≥ 24 | 构建与运行               |
+| PostgreSQL  | 16   | **必须装 pgvector 扩展** |
+| Redis       | ≥ 7  | 队列与限流               |
+| S3 兼容存储 | —    | AWS S3 / R2 / MinIO 均可 |
+
+### 关于数据库
+
+生产**强烈建议**用托管 PostgreSQL（RDS / Cloud SQL / Supabase），而不是容器内跑：
+
+- 自动备份与 PITR（容器卷的备份要自己做，容易漏）
+- 连接池管理（PgBouncer 或托管服务自带）
+- 扩展安装权限（pgvector 需要 `CREATE EXTENSION`，部分托管服务需在控制台开启）
+
+⚠️ **确认 pgvector 已安装**：
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+SELECT extversion FROM pg_extension WHERE extname = 'vector';
+-- 期望 >= 0.7（HNSW 索引从 0.5 开始支持，0.7+ 更稳定）
+```
+
+如果托管服务不允许装扩展，**这个平台跑不起来**——向量检索是核心功能。
+
+---
+
+## 2. 首次部署
+
+### 2.1 准备环境变量
+
+```bash
+cp .env.production.example .env.production
+```
+
+**必须在服务器上生成密钥**，不要在本地生成后传输：
+
+```bash
+# JWT 密钥（两个，互不相同）
+node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+
+# 主密钥（32 字节 base64）—— 备份它！
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+```
+
+⚠️ **`MASTER_ENCRYPTION_KEY` 丢失 = 所有租户的 BYO 密钥与 Webhook 签名密钥永久失效**。
+这份密钥必须离线备份（密码管理器 / KMS / 纸质保险柜），且**不能**与数据库备份放在一起
+（否则数据库泄露时主密钥也一起泄露，加密就失去意义）。
+
+### 2.2 构建并启动
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+```
+
+启动顺序由 `depends_on` 保证：
+
+```
+postgres(healthy) → migrate(completed) → api / worker
+redis(healthy)    →                      api / worker
+```
+
+**为什么 migrate 是独立服务**：
+
+1. 多实例同时启动会并发执行迁移 → Prisma 报锁冲突
+2. 迁移失败应阻止应用启动，而不是让应用带着不完整 schema 跑
+3. 迁移耗时与启动耗时无关，混在一起会让健康检查误判
+
+### 2.3 验证
+
+```bash
+# 存活（不查依赖，永远快）
+curl -f http://localhost:4000/healthz
+
+# 就绪（查 DB + Redis，失败返回 503）
+curl -f http://localhost:4000/readyz
+
+# 接口契约
+curl -s http://localhost:4000/openapi.json | head -c 200
+```
+
+**两个端点语义不同，不能混用**：
+
+| 端点       | 用途           | 依赖故障时                                                 |
+| ---------- | -------------- | ---------------------------------------------------------- |
+| `/healthz` | liveness 探针  | **仍返回 200**（否则编排会疯狂重启，把下游故障放大成雪崩） |
+| `/readyz`  | readiness 探针 | 返回 503（停止接流量，依赖恢复后自动重新就绪）             |
+
+---
+
+## 3. 反向代理配置
+
+必须做两件事：**终止 TLS** + **关闭 SSE 缓冲**。
+
+### nginx
+
+```nginx
+server {
+  listen 443 ssl http2;
+  server_name api.orbit.example.com;
+
+  ssl_certificate     /etc/ssl/orbit.crt;
+  ssl_certificate_key /etc/ssl/orbit.key;
+
+  # 安全头（应用层也有 helmet，这里再兜一层）
+  add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+  add_header X-Content-Type-Options    "nosniff" always;
+  add_header X-Frame-Options           "DENY" always;
+
+  location / {
+    proxy_pass         http://api:4000;
+    proxy_http_version 1.1;
+    proxy_set_header   Host              $host;
+    proxy_set_header   X-Real-IP         $remote_addr;
+    proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header   X-Forwarded-Proto $scheme;
+
+    # ⚠️ SSE 必须关闭缓冲，否则 token 会攒着一次性下发 —— 流式失去意义
+    proxy_buffering    off;
+    proxy_cache        off;
+    proxy_read_timeout 300s;
+  }
+}
+```
+
+> 应用层已设置 `x-accel-buffering: no`，但不同反代认不同的头，
+> 保险起见在 nginx 侧也显式 `proxy_buffering off`。
+
+### Caddy（更简单）
+
+```caddyfile
+api.orbit.example.com {
+  reverse_proxy api:4000 {
+    flush_interval -1   # 立即 flush，等价于关闭缓冲
+  }
+}
+```
+
+---
+
+## 4. 上线检查清单
+
+按顺序逐项确认，**任何一项不通过都不要上线**：
+
+### 安全
+
+- [ ] `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET` 各 ≥ 32 字符且互不相同
+- [ ] `MASTER_ENCRYPTION_KEY` 已生成并**离线备份**
+- [ ] 所有密钥通过环境变量注入，**没有**写进镜像或代码
+- [ ] `NODE_ENV=production`（影响错误详情是否对外暴露）
+- [ ] `COOKIE_DOMAIN` 与真实域名一致（否则鉴权 cookie 不下发）
+- [ ] CORS `CORS_ORIGINS` 只包含真实前端域名
+- [ ] 数据库与 Redis **不**对外暴露端口（compose 里已不映射）
+- [ ] TLS 已配置，HTTP 自动跳转 HTTPS
+
+### 数据
+
+- [ ] pgvector 扩展已安装且版本 ≥ 0.7
+- [ ] `prisma migrate deploy` 成功（不是 `migrate dev`！）
+- [ ] `apply-sql.ts` 执行成功（RLS / 索引 / 套餐种子）
+- [ ] 数据库自动备份已开启，且**做过一次恢复演练**
+- [ ] 对象存储桶权限正确（不公开读）
+
+### 运行
+
+- [ ] `/healthz` 返回 200
+- [ ] `/readyz` 返回 200（DB + Redis 都通）
+- [ ] worker 日志显示队列已消费
+- [ ] 一次真实问答能跑通（含 SSE 流式）
+- [ ] 上传一个文档能入库（含嵌入与索引）
+- [ ] 账单能生成（`BILLING_MODE=mock` 下验证计算逻辑）
+
+### 可观测
+
+- [ ] 日志输出到 stdout（容器标准做法，由采集器收集）
+- [ ] `LOG_LEVEL` 设为 `info`（`debug` 会输出大量细节且可能含敏感信息）
+- [ ] 磁盘告警（Postgres 卷 / 对象存储）
+- [ ] 队列积压告警（BullMQ 队列长度）
+
+---
+
+## 5. 扩容路径
+
+| 瓶颈       | 信号                   | 做法                    | 前置条件                  |
+| ---------- | ---------------------- | ----------------------- | ------------------------- |
+| API QPS    | P95 延迟上升           | 加 `api` 实例           | **必须先把限流切 Redis**  |
+| 队列积压   | 队列长度持续增长       | 加 `worker` 实例        | 无需改动（worker 无状态） |
+| PG 连接数  | `too many connections` | 加 PgBouncer            | 调整 `connection_limit`   |
+| 向量检索慢 | P95 > 300ms            | 提高 `ef_search` / 分片 | 见 docs/02 §9             |
+
+### 多实例前必须做的事
+
+**限流从内存切到 Redis**。当前实现（`@fastify/rate-limit` 默认内存 store）在 N 个实例下
+实际放宽 N 倍——3 个实例意味着每个租户能发 3 倍请求量。
+
+这是已知债，记在 `docs/07-engineering-standards.md`。
+
+---
+
+## 6. 常见故障排查
+
+| 现象                 | 原因                       | 排查                                                                   |
+| -------------------- | -------------------------- | ---------------------------------------------------------------------- |
+| 容器反复重启         | `/healthz` 失败            | 看 `docker logs`；多半是端口占用或启动异常                             |
+| `/readyz` 一直 503   | DB 或 Redis 不可达         | 检查网络策略与连接串                                                   |
+| 迁移失败             | schema 与已有数据冲突      | `prisma migrate status` 看状态；**不要**用 `migrate reset`（会删数据） |
+| SSE 不流式           | 反代缓冲未关               | 确认 `proxy_buffering off` / `flush_interval -1`                       |
+| 登录后立刻 401       | `COOKIE_DOMAIN` 不匹配     | 检查域名与 cookie 配置                                                 |
+| 上传文档一直 PENDING | worker 未启动或队列不通    | `docker logs` worker；检查 `REDIS_URL`                                 |
+| 账单金额为 0         | `model_prices` 未配置      | 检查价格表种子是否写入                                                 |
+| BYO 客户仍被收模型费 | `credential_source` 未记录 | 检查调用是否走新版网关（返回 `credentialLabel`）                       |
+
+---
+
+## 7. 回滚
+
+```bash
+# 1. 回滚到上一个镜像
+docker compose -f docker-compose.prod.yml down
+git checkout <上一个 tag>
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+
+# 2. 数据库回滚（谨慎）
+#    Prisma 不支持自动回滚。需要手工写 down migration，
+#    或从备份恢复。所以迁移必须在**有备份的前提下**执行。
+```
+
+**迁移纪律**：
+
+- 迁移只做「加法」（加列、加表、加索引），不做破坏性变更
+- 删列/改类型分两步：先发兼容版本（新旧字段并存）→ 确认无旧代码读 → 再删
+- 每次迁移前确认备份可用
+
+---
+
+## 8. 监控建议（最小集）
+
+| 指标                        | 阈值             | 含义                       |
+| --------------------------- | ---------------- | -------------------------- |
+| `http_request_duration_p99` | > 8s             | 用户明显感知慢             |
+| `http_errors_5xx_ratio`     | > 1%             | 服务端有问题               |
+| `queue_length`              | > 1000 持续 5min | worker 不够                |
+| `provider_429_ratio`        | > 5%             | 上游限流，需扩容或换供应商 |
+| `tenant_hourly_cost`        | 突增 5 倍        | 可能被刷量                 |
+| `disk_usage`                | > 80%            | 数据库/存储告警            |
+
+---
+
+## 9. 已知限制（诚实记录）
+
+1. **没有真实集成测试**：本仓库的验证脚本用 PGlite（PostgreSQL WASM），
+   覆盖了 SQL 语义与 RLS，但**没有覆盖**真实网络、连接池、并发竞争。
+   首次部署后建议手工跑一遍完整流程。
+2. **没有压测数据**：所有容量数字都是估算，第一次真实流量前应做小规模压测。
+3. **限流是单实例的**：见上文。
+4. **Stripe 未接**：`BILLING_MODE=stripe` 目前不会真的调 Stripe API。
+5. **Web 端的 Next 镜像未包含**：本文只覆盖 api / worker。前端需要单独的
+   Next 构建产物（`pnpm --filter @orbit/web build` 后 `next start`），
+   或用 Vercel 之类的托管部署。
+```
+```

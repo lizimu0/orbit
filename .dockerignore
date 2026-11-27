@@ -1,0 +1,40 @@
+# 构建上下文排除项：不把这些打进镜像，否则体积暴涨、构建变慢。
+# 注意：**不要**排除 pnpm-lock.yaml / package.json，构建需要它们。
+
+node_modules
+**/node_modules
+
+# 构建产物（镜像内会重新构建）
+dist
+**/dist
+.next
+**/.next
+.turbo
+**/.turbo
+
+# 本地数据与日志
+.data
+*.log
+
+# 敏感文件：绝对不能进镜像
+.env
+.env.*
+!.env.example
+
+# 开发与 CI 配置
+.git
+.github
+.vscode
+.idea
+
+# 文档与测试（运行时不需要）
+docs
+**/*.test.ts
+**/*.test.tsx
+coverage
+playwright-report
+test-results
+
+# OS
+.DS_Store
+Thumbs.db

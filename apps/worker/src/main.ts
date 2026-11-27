@@ -130,8 +130,31 @@ async function main(): Promise<void> {
   );
 }
 
+/**
+ * 关闭总超时。
+ *
+ * 与 api 的差异：worker 的任务可能跑很久（文档解析 + 嵌入可达数分钟）。
+ * 如果无限等待，容器编排会在宽限期后 SIGKILL，正在写的 chunks 可能留下半截数据。
+ *
+ * 折中：
+ *   - 给一个**明确的上限**（比编排宽限略小），到点强制退出；
+ *   - 提前取消的任务会由 BullMQ 重新投递（stalled 检测），不会永久丢失。
+ *
+ * 这个取舍比「永远等着」安全：强杀至少是可预期的，无限等待会让整个部署卡死。
+ */
+const WORKER_SHUTDOWN_TIMEOUT_MS = 60_000;
+
 async function shutdown(signal: string): Promise<void> {
-  logger.info({ signal }, 'worker 正在关闭');
+  logger.info({ signal, timeoutMs: WORKER_SHUTDOWN_TIMEOUT_MS }, 'worker 正在关闭');
+
+  const watchdog = setTimeout(() => {
+    logger.error(
+      { timeoutMs: WORKER_SHUTDOWN_TIMEOUT_MS },
+      'worker 关闭超时，强制退出（在途任务将由 BullMQ 重新投递）',
+    );
+    process.exit(1);
+  }, WORKER_SHUTDOWN_TIMEOUT_MS);
+  watchdog.unref();
 
   // close() 会等待当前任务完成（不强制中断），避免半途写坏数据
   await Promise.all(workers.map((worker) => worker.close().catch(() => undefined)));
@@ -139,6 +162,7 @@ async function shutdown(signal: string): Promise<void> {
   await connection.quit().catch(() => undefined);
   await prisma.$disconnect();
 
+  clearTimeout(watchdog);
   logger.info('worker 已关闭');
   process.exit(0);
 }

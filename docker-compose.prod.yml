@@ -1,0 +1,167 @@
+# =============================================================================
+# Orbit — 生产部署编排
+#
+# 与 docker-compose.yml（本地开发）的区别：
+#   - 不含 MinIO / Mailpit 这类开发专用依赖（生产用真实 S3 与 SMTP）
+#   - 应用服务有 restart 策略、资源限制、健康检查
+#   - **迁移作为独立的一次性服务**先跑，应用服务依赖它完成
+#   - 所有密钥从环境变量注入，不写死
+#
+# 用法：
+#   cp .env.production.example .env.production
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d
+# =============================================================================
+name: orbit-prod
+
+x-app-env: &app-env
+  NODE_ENV: production
+  DATABASE_URL: ${DATABASE_URL}
+  REDIS_URL: ${REDIS_URL}
+  API_URL: ${API_URL}
+  APP_URL: ${APP_URL}
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+  MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY}
+  S3_ENDPOINT: ${S3_ENDPOINT}
+  S3_BUCKET: ${S3_BUCKET}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
+  SMTP_HOST: ${SMTP_HOST}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER}
+  SMTP_PASSWORD: ${SMTP_PASSWORD}
+  SMTP_FROM: ${SMTP_FROM}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  BILLING_MODE: ${BILLING_MODE:-mock}
+  STORAGE_DIR: /app/.data/storage
+
+services:
+  # ---------------------------------------------------------------------------
+  # 一次性迁移任务
+  #
+  # 为什么单独一个服务而不是在应用启动时跑 migrate：
+  #   1. 多个 API 实例同时启动会并发执行迁移（Prisma 会报 lock 冲突）
+  #   2. 迁移失败时应该阻止应用启动，而不是让应用带着不完整的 schema 跑
+  #   3. 迁移需要的时间与启动时间无关，混在一起会让健康检查误判
+  # ---------------------------------------------------------------------------
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: >
+      sh -c "
+      npx prisma migrate deploy --schema packages/db/prisma/schema.prisma &&
+      npx tsx packages/db/src/apply-sql.ts
+      "
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-orbit}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-orbit}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    # 生产建议接外部托管（RDS / Cloud SQL）而不是容器内跑；
+    # 这里保留是为了单机部署可用。
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orbit} -d ${POSTGRES_DB:-orbit}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      # 队列是业务数据：内存满时拒绝写入而不是静默丢弃
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      PORT: 4000
+    ports:
+      - "${API_PORT:-4000}:4000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    volumes:
+      # 本地存储驱动时的数据目录（用 S3 时可去掉）
+      - app-storage:/app/.data/storage
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    # 关闭宽限期：必须大于应用内部的 SHUTDOWN_TIMEOUT（25s）
+    stop_grace_period: 30s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # 同一镜像换 command：减少镜像数量与分发时间
+    command: ["node", "apps/worker/dist/main.js"]
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      # worker 的长任务可能需要更长的关闭宽限
+      WORKER_SHUTDOWN_TIMEOUT_MS: 60000
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    volumes:
+      - app-storage:/app/.data/storage
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    # 必须大于 worker 内部的 60s 超时
+    stop_grace_period: 70s
+
+volumes:
+  postgres-data:
+  redis-data:
+  app-storage:
+
+  # -----------------------------------------------------------------------------
+  # 生产环境的额外要求（不在本文件内实现，写在文档里）：
+  #   - 反向代理（nginx/caddy）终止 TLS，并关闭 SSE 缓冲（x-accel-buffering: no）
+  #   - 数据库与 Redis 应使用托管服务，且开启自动备份
+  #   - 应用实例数 >= 2 时，限流必须切到 Redis（当前是内存实现，见 docs/07 已知债）
+  #   - S3 使用真实对象存储，STORAGE_DIR 可省略
+  # -----------------------------------------------------------------------------

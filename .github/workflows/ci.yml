@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# 同一分支上的新推送取消旧任务，节省 CI 资源
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # CI 里 DATABASE_URL 只是让 Prisma 生成/校验通过，不会真的连库
+  DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+  JWT_ACCESS_SECRET: ci_access_secret_at_least_32_characters_long
+  JWT_REFRESH_SECRET: ci_refresh_secret_at_least_32_characters_long
+
+jobs:
+  verify:
+    name: 类型检查 / Lint / 测试 / 构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # --frozen-lockfile：lockfile 与 package.json 不一致时直接失败，
+      # 避免 CI 通过而生产装出不同版本
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 生成 Prisma Client
+        run: pnpm --filter @orbit/db run generate
+
+      - name: Lint
+        run: pnpm biome check .
+
+      - name: 类型检查
+        run: pnpm typecheck
+
+      - name: 单元测试
+        run: pnpm test
+
+      - name: 构建
+        run: pnpm build
+
+  db-verify:
+    name: 数据库层验证（真实 PG 语义）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @orbit/db run generate
+
+      # 用 PGlite 跑真实 PG 语义（不需要 Docker）：
+      # 验证 RLS、向量索引、NULL-safe 唯一约束、凭据来源维度等
+      - name: 数据库层验证
+        run: pnpm --filter @orbit/db run verify:db
+
+  e2e-verify:
+    name: 端到端验证（SSE / 计费 / 工具 / 审批）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @orbit/db run generate
+
+      # 这些脚本起真实 HTTP 服务并跑真实代码路径，
+      # 覆盖单元测试测不到的跨端契约（如 SSE 帧格式、SSRF 防护的实际请求拦截）
+      - name: 问答链路
+        run: pnpm --filter @orbit/api run verify:chat
+      - name: SDK 契约
+        run: pnpm --filter @orbit/sdk run verify:sdk
+      - name: Agent 运行时
+        run: pnpm --filter @orbit/worker run verify:agent
+      - name: 审批挂起与恢复
+        run: pnpm --filter @orbit/worker run verify:approval
+      - name: HTTP 工具 + SSRF 防护
+        run: pnpm --filter @orbit/worker run verify:tool
+
+  docker-build:
+    name: 生产镜像构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 只验证「能否构建」，不推送镜像。
+      # 镜像构建失败往往在本地测不出来（pnpm workspace 解析、Prisma 引擎等），
+      # 必须在 CI 里跑一次。
+      - name: 构建镜像
+        run: docker build -t orbit:ci .
+
+      - name: 验证镜像可启动（healthz）
+        run: |
+          docker run -d --name orbit-smoke \
+            -e DATABASE_URL="${{ env.DATABASE_URL }}" \
+            -e JWT_ACCESS_SECRET="${{ env.JWT_ACCESS_SECRET }}" \
+            -e JWT_REFRESH_SECRET="${{ env.JWT_REFRESH_SECRET }}" \
+            -e REDIS_URL="redis://127.0.0.1:6379" \
+            -p 4000:4000 orbit:ci
+          # 容器会在 DB 不可达时仍监听（readyz 失败但 healthz 通过），
+          # 这正是 liveness/readiness 分离的设计意图。
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:4000/healthz > /dev/null; then
+              echo "healthz OK"; exit 0
+            fi
+            sleep 2
+          done
+          echo "healthz 未通过"; docker logs orbit-smoke; exit 1
+
+      - name: 清理
+        if: always()
+        run: docker rm -f orbit-smoke || true

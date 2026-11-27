@@ -161,6 +161,7 @@ function ApiKeySection() {
             secret={newSecret.token}
             usage={
               '用法：在请求头中带上 Authorization: Bearer <密钥>。\n' +
+              // biome-ignore lint/suspicious/noTemplateCurlyInString: 文档示例，KEY 是占位符
               '示例：curl -H "Authorization: Bearer ${KEY}" https://api.example.com/v1/chat'
             }
             onAcknowledge={() => {

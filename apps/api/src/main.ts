@@ -20,23 +20,44 @@ async function main(): Promise<void> {
 
   let shuttingDown = false;
 
+  /**
+   * 关闭总超时。
+   *
+   * 为什么必须有：容器编排（K8s terminationGracePeriodSeconds / Docker stop -t）
+   * 只等固定时间，超时就 SIGKILL。如果 app.close() 因为在途请求卡住而挂起，
+   * 进程会被强杀——正在处理的请求被硬中断，客户端看到连接重置。
+   *
+   * 取值：比常见编排的默认宽限（30s）略小，留出 reaper 处理时间。
+   */
+  const SHUTDOWN_TIMEOUT_MS = 25_000;
+
   const shutdown = async (signal: string): Promise<void> => {
     // 防止连续两次 Ctrl+C 触发并发关闭
     if (shuttingDown) return;
     shuttingDown = true;
 
-    logger.info({ signal }, 'shutting down');
+    logger.info({ signal, timeoutMs: SHUTDOWN_TIMEOUT_MS }, 'shutting down');
+
+    // 超时看门狗：无论卡在哪一步，到点强制退出。
+    // 用 unref 避免它自己阻止进程退出。
+    const watchdog = setTimeout(() => {
+      logger.error({ timeoutMs: SHUTDOWN_TIMEOUT_MS }, 'shutdown timed out, forcing exit');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    watchdog.unref();
 
     try {
-      // 1. 先停止接新请求，并等待在途请求完成（Fastify 默认 10s 超时）
+      // 1. 先停止接新请求，并等待在途请求完成（Fastify 默认 10s 内部超时）
       await app.close();
       // 2. 再断开依赖连接
       await closeQueues();
       await closeRedis();
       await prisma.$disconnect();
+      clearTimeout(watchdog);
       logger.info('shutdown complete');
       process.exit(0);
     } catch (error) {
+      clearTimeout(watchdog);
       logger.error({ err: error }, 'shutdown failed');
       process.exit(1);
     }
