@@ -101,6 +101,22 @@ function isUnlimited(value: number): boolean {
   return value < 0;
 }
 
+/**
+ * 计算用量百分比。
+ *
+ * 三种边界：
+ *   - 无限（limit < 0）→ 0（前端据此隐藏进度条）
+ *   - **限额为 0** → 有用量就是 100，否则 0。
+ *     不能直接相除：0/0 = NaN（JSON 序列化成 null，前端读 number 会崩），
+ *     x/0 = Infinity。语义上 0 限额意味着"一个都不许用"。
+ *   - 正常 → 百分比，上限 100
+ */
+function computePercent(used: number, limit: number): number {
+  if (isUnlimited(limit)) return 0;
+  if (limit === 0) return used > 0 ? 100 : 0;
+  return Math.min(100, Math.round((used / limit) * 100));
+}
+
 /** 本期时间窗：自然月（UTC）。与账单周期一致，避免「月中重置」的困惑。 */
 export function currentPeriod(now: Date = new Date()): { start: Date; end: Date } {
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0));
@@ -173,12 +189,15 @@ export async function getUsageSnapshot(
       where: { tenantId, createdAt: { gte: start, lt: end } },
     });
 
-    const tokensPercent = isUnlimited(limits.llmTokensPerMonth)
-      ? 0
-      : Math.min(100, Math.round((tokensUsed / limits.llmTokensPerMonth) * 100));
-    const runsPercent = isUnlimited(limits.runsPerMonth)
-      ? 0
-      : Math.min(100, Math.round((runsUsed / limits.runsPerMonth) * 100));
+    // ⚠️ 限额为 0 时必须特殊处理：`used / 0` 得到 Infinity 或 NaN。
+    //    后者会让 JSON 序列化为 null，前端读 number 会崩；
+    //    前者在 Math.min(100, ...) 后虽然是 100，但语义错了
+    //    （0 限额意味着**一个都不许用**，不是"用满了"）。
+    //
+    //    实际场景：管理员把某套餐的 tokens 设为 0（暂停该档），
+    //    或新建租户的配额尚未配置。
+    const tokensPercent = computePercent(tokensUsed, limits.llmTokensPerMonth);
+    const runsPercent = computePercent(runsUsed, limits.runsPerMonth);
 
     return {
       periodStart: start,

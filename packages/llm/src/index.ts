@@ -60,7 +60,7 @@ import {
   createProvider,
   envCredentialResolver,
 } from './providers/index.js';
-import { DEFAULT_ROUTES } from './routes.js';
+import { buildDefaultRoutes } from './routes.js';
 import type { GatewayOptions, LlmGateway } from './types.js';
 
 export interface CreateGatewayOptions {
@@ -90,7 +90,9 @@ export function createGateway(options: CreateGatewayOptions = {}): LlmGateway {
   const credentialResolver = options.resolveCredential ?? envCredentialResolver();
 
   return new DefaultLlmGateway({
-    routes: options.routes ?? DEFAULT_ROUTES,
+    // 用 buildDefaultRoutes 而不是静态的 DEFAULT_ROUTES：
+    // 前者会读 EMBEDDING_MODEL 等环境变量，让「配置了就生效」成为可能。
+    routes: options.routes ?? buildDefaultRoutes(),
     resolveProvider: async (kind) => {
       const credential = await credentialResolver(kind);
       if (!credential) {

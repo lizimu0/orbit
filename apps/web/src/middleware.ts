@@ -82,8 +82,30 @@ export function middleware(request: NextRequest) {
     return NextResponse.redirect(loginUrl);
   }
 
-  if (authenticated && AUTH_ONLY_PATHS.some((path) => pathname === path)) {
+  // ⚠️ 已登录用户访问 /login 时跳回控制台 —— 但**判据必须是 orbit_at**
+  //
+  // 不能用 hasSessionCookie()：它把 `orbit_tid` 也算作"已登录"
+  // （那是为了不让 access 过期的人被踢，见文件顶部说明）。
+  //
+  // 如果这里也用它，就会出现：用户退出后 `orbit_tid` 还残留 30 天，
+  // 访问 /login 被判定"已登录"→ 弹回 /dashboard
+  // → 而 SSR 拿不到用户 → 空态。
+  // 用户表现为「**永远进不了登录页，也进不了控制台**」——彻底锁死。
+  //
+  // 所以这里只看 orbit_at（真正的访问凭证）。
+  // 同时把残留 cookie 清掉，让用户能干净地重新登录。
+  if (readCookie(request, ACCESS_COOKIE) && AUTH_ONLY_PATHS.some((path) => pathname === path)) {
     return NextResponse.redirect(new URL('/dashboard', request.url));
+  }
+
+  // 有残留的提示 cookie 但没有访问凭证：清掉它们，让登录页正常工作。
+  // 这是「用户被锁在外面」的兜底修复 —— 宁可要求重新登录。
+  if (!readCookie(request, ACCESS_COOKIE) && AUTH_ONLY_PATHS.some((path) => pathname === path)) {
+    const response = NextResponse.next();
+    if (readCookie(request, SESSION_HINT_COOKIE)) {
+      response.cookies.delete(SESSION_HINT_COOKIE);
+    }
+    return response;
   }
 
   return NextResponse.next();

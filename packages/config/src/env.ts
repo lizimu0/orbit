@@ -61,6 +61,24 @@ export const envSchema = z.object({
 
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_BASE_URL: optionalUrl,
+  /**
+   * 向量化模型（可选）。
+   *
+   * 为什么单独配置：chat 与 embedding 常常来自不同供应商
+   * （很多推理服务商只提供 chat，没有 /embeddings）。
+   *
+   * 不配置时 embed 别名无候选，mbed() 会明确报错
+   * 「alias embed 没有可用候选」—— 比静默用一个 chat 模型好。
+   *
+   * ⚠️ 模型输出维度必须是 PLATFORM_EMBEDDING_DIMENSIONS（1536，ADR-013），
+   *    否则写入会被数据库 CHECK 约束拒绝。若模型支持 dimensions 参数降维，
+   *    网关会自动传 1536。
+   */
+  EMBEDDING_MODEL: z.string().optional(),
+  /** embedding 专用 baseURL；缺省复用 OPENAI_BASE_URL */
+  EMBEDDING_BASE_URL: optionalUrl,
+  /** embedding 专用 API key；缺省复用 OPENAI_API_KEY */
+  EMBEDDING_API_KEY: z.string().optional(),
   ANTHROPIC_API_KEY: z.string().optional(),
   GOOGLE_AI_API_KEY: z.string().optional(),
   DEEPSEEK_API_KEY: z.string().optional(),

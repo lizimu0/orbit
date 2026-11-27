@@ -33,6 +33,8 @@ const DEFAULT_BASE_URLS: Record<ProviderKind, string | undefined> = {
   dashscope: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
   moonshot: 'https://api.moonshot.cn/v1',
   'openai-compat': undefined,
+  // embedding 专用端点没有默认值：必须显式配置 EMBEDDING_BASE_URL
+  'openai-embed': undefined,
   'azure-openai': undefined,
 };
 
@@ -48,6 +50,14 @@ export function envCredentialResolver(source: NodeJS.ProcessEnv = process.env): 
           baseUrl: source.OPENAI_BASE_URL || DEFAULT_BASE_URLS.openai,
           label: 'platform:openai',
         };
+      }
+      case 'openai-embed': {
+        // 向量化专用端点：优先用自己的 key/baseURL，缺省回落到 OPENAI_*
+        const apiKey = source.EMBEDDING_API_KEY ?? source.OPENAI_API_KEY;
+        if (!apiKey) return null;
+        const baseUrl = source.EMBEDDING_BASE_URL ?? source.OPENAI_BASE_URL;
+        if (!baseUrl) return null;
+        return { apiKey, baseUrl, label: 'platform:openai-embed' };
       }
       case 'anthropic': {
         const apiKey = source.ANTHROPIC_API_KEY;
@@ -107,6 +117,7 @@ export function createProvider(kind: ProviderKind, credential: Credential): Prov
     case 'moonshot':
     case 'google':
     case 'openai-compat':
+    case 'openai-embed':
     case 'azure-openai': {
       const baseUrl = credential.baseUrl ?? DEFAULT_BASE_URLS[kind];
       if (!baseUrl) {

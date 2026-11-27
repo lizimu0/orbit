@@ -1,4 +1,4 @@
-import { prisma, withBypass } from '@orbit/db';
+import { withBypass } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -30,9 +30,31 @@ import { platformAdminGuards, requireAdminUserId } from '../../middleware/platfo
 const tenantStatusSchema = z.enum(['ACTIVE', 'SUSPENDED', 'DELETED']);
 const planTierSchema = z.enum(['FREE', 'PRO', 'TEAM', 'ENTERPRISE']);
 
-/** 取操作者邮箱（平台审计需要可读的操作者标识） */
-async function loadActorEmail(adminId: string): Promise<string | null> {
-  const user = await prisma.user.findUnique({
+/**
+ * 取操作者邮箱（平台审计需要可读的操作者标识）。
+ *
+ * ⚠️ **必须传入事务客户端**。
+ *
+ * 早期版本用全局 `prisma`，在 `withBypass(async (tx) => { ... })` 内部调用它
+ * 会**另开一个连接**：
+ *   1. 该连接不持有事务的 RLS bypass 设置（虽然 users 表没开 RLS，但这很脆弱）
+ *   2. 每个管理操作多占一个连接 —— 高并发下会耗尽连接池
+ *   3. 极端情况下（池满）会**死锁**：事务等新连接，新连接等事务释放
+ *
+ * 用 tx 查则在同一个连接与事务内，没有这些问题。
+ */
+async function loadActorEmail(
+  tx: {
+    user: {
+      findUnique: (args: {
+        where: { id: string };
+        select: { email: true };
+      }) => Promise<{ email: string } | null>;
+    };
+  },
+  adminId: string,
+): Promise<string | null> {
+  const user = await tx.user.findUnique({
     where: { id: adminId },
     select: { email: true },
   });
@@ -394,7 +416,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         //
         // 这是有意的透明性：封禁决定不该是黑箱。
         // 但其他平台操作（授予管理员、改套餐）不写租户审计 —— 见各自实现。
-        const actorEmail = await loadActorEmail(adminId);
+        const actorEmail = await loadActorEmail(tx, adminId);
         await tx.platformAuditLog.create({
           data: {
             actorUserId: adminId,
@@ -587,7 +609,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         // 该租户的管理员会在自己的审计页面看到
         // 「平台把某人的管理员权限授予了别人」—— 这是跨租户的运维行为，
         // 不该泄露给被运维的租户。
-        const actorEmail = await loadActorEmail(adminId);
+        const actorEmail = await loadActorEmail(tx, adminId);
         await tx.platformAuditLog.create({
           data: {
             actorUserId: adminId,
@@ -706,7 +728,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         });
 
         // 套餐是全局配置，不属于任何租户 → 只写平台审计。
-        const actorEmail = await loadActorEmail(adminId);
+        const actorEmail = await loadActorEmail(tx, adminId);
         await tx.platformAuditLog.create({
           data: {
             actorUserId: adminId,
@@ -946,23 +968,79 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       const { tenantId, action, platformOnly, limit, cursor } = request.query;
 
       return withBypass(async (tx) => {
-        // 数据源：platform_audit_logs（平台级操作）。
-        //
-        // 为什么不查 audit_logs：
-        //   平台操作不再写入租户审计（避免跨租户信息泄露）。
-        //   历史上曾有部分记录写进了 audit_logs，那些记录仍可通过
-        //   租户内的 /v1/audit-logs 查到 —— 这里只展示新的平台审计。
-        const where = {
-          ...(tenantId ? { targetTenantId: tenantId } : {}),
+        /**
+         * 合并两个数据源。
+         *
+         * ── 为什么必须合并 ──
+         *
+         * 平台审计（platform_audit_logs）只记录**平台级操作**
+         * （停用租户 / 授予管理员 / 改套餐）。
+         * 而运维排障真正要看的是**全部**安全事件：
+         * 哪个租户的谁在什么时候登录失败、吊销了密钥、改了成员角色。
+         * 那些记录在 audit_logs（租户内审计）里。
+         *
+         * 早期实现只查 platform_audit_logs —— 管理员在「平台审计」
+         * 页面看不到任何租户内事件，等于丢了一半信息。
+         *
+         * ── 为什么不用 UNION ──
+         *
+         * 两张表结构不同（audit_logs 有 tenant_id，platform_audit_logs 有
+         * target_tenant_id），且筛选条件要分别应用。
+         * 分别查询后在内存里按时间合并 + 截断，逻辑更直白，
+         * 数据量也在可控范围（每表取 limit 条）。
+         *
+         * ── 游标 ──
+         *
+         * 合并两个源后**无法用单一游标**（各自的 id 空间独立）。
+         * 所以改用「时间戳游标」：cursor 编码为 ISO 时间，取该时间之前的记录。
+         * 精度到毫秒，配合 id 去重足够。
+         */
+        const cursorTime = cursor ? new Date(cursor) : null;
+        const before = cursorTime && !Number.isNaN(cursorTime.getTime()) ? cursorTime : null;
+
+        const tenantWhere = {
+          ...(tenantId ? { tenantId } : {}),
           ...(action ? { action } : {}),
-          ...(platformOnly ? { action: { startsWith: 'platform.' } } : {}),
+          // platformOnly 时只查平台表（租户表里理论上没有 platform.* 前缀，
+          // 但历史数据可能混入过，明确排除更干净）
+          ...(before ? { createdAt: { lt: before } } : {}),
         };
 
-        const [total, rows] = await Promise.all([
-          tx.platformAuditLog.count({ where }),
+        const platformWhere = {
+          ...(tenantId ? { targetTenantId: tenantId } : {}),
+          ...(action ? { action } : {}),
+          ...(before ? { createdAt: { lt: before } } : {}),
+        };
+
+        const [tenantTotal, platformTotal] = await Promise.all([
+          platformOnly ? Promise.resolve(0) : tx.auditLog.count({ where: tenantWhere }),
+          tx.platformAuditLog.count({ where: platformWhere }),
+        ]);
+
+        // 各取 limit 条，合并后统一排序截断。
+        const [tenantRows, platformRows] = await Promise.all([
+          platformOnly
+            ? Promise.resolve([])
+            : tx.auditLog.findMany({
+                where: tenantWhere,
+                take: limit,
+                orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                select: {
+                  id: true,
+                  tenantId: true,
+                  action: true,
+                  resourceType: true,
+                  resourceId: true,
+                  actorUserId: true,
+                  actorType: true,
+                  ip: true,
+                  createdAt: true,
+                  tenant: { select: { name: true } },
+                  actorUser: { select: { email: true } },
+                },
+              }),
           tx.platformAuditLog.findMany({
-            where,
-            ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+            where: platformWhere,
             take: limit,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             select: {
@@ -979,22 +1057,41 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           }),
         ]);
 
-        // 目标租户名：一次查询拿全，避免 N+1
-        const targetIds = [
-          ...new Set(rows.map((r) => r.targetTenantId).filter(Boolean)),
-        ] as string[];
-        const tenants = await tx.tenant.findMany({
-          where: { id: { in: targetIds } },
-          select: { id: true, name: true },
-        });
-        const nameMap = new Map(tenants.map((t) => [t.id, t.name]));
+        // 统一成同一形状
+        type Merged = {
+          id: string;
+          tenantId: string;
+          tenantName: string | null;
+          action: string;
+          resourceType: string;
+          resourceId: string | null;
+          actorType: string;
+          actorUserId: string | null;
+          actorEmail: string | null;
+          ip: string | null;
+          createdAt: Date;
+          source: 'tenant' | 'platform';
+        };
 
-        const last = rows[rows.length - 1];
-        return {
-          items: rows.map((row) => ({
+        const merged: Merged[] = [
+          ...tenantRows.map((row) => ({
+            id: row.id,
+            tenantId: row.tenantId,
+            tenantName: row.tenant?.name ?? null,
+            action: row.action,
+            resourceType: row.resourceType,
+            resourceId: row.resourceId,
+            actorType: row.actorType,
+            actorUserId: row.actorUserId,
+            actorEmail: row.actorUser?.email ?? null,
+            ip: row.ip,
+            createdAt: row.createdAt,
+            source: 'tenant' as const,
+          })),
+          ...platformRows.map((row) => ({
             id: row.id,
             tenantId: row.targetTenantId ?? '',
-            tenantName: row.targetTenantId ? (nameMap.get(row.targetTenantId) ?? null) : null,
+            tenantName: null, // 下面统一补齐
             action: row.action,
             resourceType: row.resourceType,
             resourceId: row.resourceId,
@@ -1002,10 +1099,50 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
             actorUserId: row.actorUserId,
             actorEmail: row.actorEmail,
             ip: row.ip,
+            createdAt: row.createdAt,
+            source: 'platform' as const,
+          })),
+        ];
+
+        merged.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        const page = merged.slice(0, limit);
+
+        // 补齐缺失的租户名（一次查询，避免 N+1）
+        const missingNames = [
+          ...new Set(page.filter((r) => !r.tenantName && r.tenantId).map((r) => r.tenantId)),
+        ];
+        if (missingNames.length > 0) {
+          const tenants = await tx.tenant.findMany({
+            where: { id: { in: missingNames } },
+            select: { id: true, name: true },
+          });
+          const nameMap = new Map(tenants.map((t) => [t.id, t.name]));
+          for (const row of page) {
+            if (!row.tenantName && row.tenantId) {
+              row.tenantName = nameMap.get(row.tenantId) ?? null;
+            }
+          }
+        }
+
+        // 时间游标：取本页最后一条的时间
+        const last = page[page.length - 1];
+
+        return {
+          items: page.map((row) => ({
+            id: row.id,
+            tenantId: row.tenantId,
+            tenantName: row.tenantName,
+            action: row.action,
+            resourceType: row.resourceType,
+            resourceId: row.resourceId,
+            actorType: row.actorType,
+            actorUserId: row.actorUserId,
+            actorEmail: row.actorEmail,
+            ip: row.ip,
             createdAt: row.createdAt.toISOString(),
           })),
-          nextCursor: rows.length === limit && last ? last.id : null,
-          total,
+          nextCursor: page.length === limit && last ? last.createdAt.toISOString() : null,
+          total: tenantTotal + platformTotal,
         };
       });
     },

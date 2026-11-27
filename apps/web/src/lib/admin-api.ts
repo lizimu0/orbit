@@ -129,12 +129,14 @@ export async function listUsers(params?: {
   q?: string;
   platformAdminsOnly?: boolean;
   limit?: number;
+  cursor?: string;
 }): Promise<{ items: AdminUserSummary[]; nextCursor: string | null; total: number }> {
   return request('/admin/users', {
     query: {
       ...(params?.q ? { q: params.q } : {}),
       ...(params?.platformAdminsOnly ? { platformAdminsOnly: params.platformAdminsOnly } : {}),
       ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+      ...(params?.cursor ? { cursor: params.cursor } : {}),
     },
   });
 }

@@ -15,6 +15,16 @@ export type ProviderKind =
   | 'dashscope'
   | 'moonshot'
   | 'openai-compat'
+  /**
+   * 专用于向量化的 OpenAI 兼容端点。
+   *
+   * 为什么要单独一个 kind 而不是复用 'openai'：
+   *   Credential 只能带一个 baseUrl，而 chat 与 embedding 常常来自
+   *   不同供应商（很多推理服务商只提供 /chat/completions）。
+   *   分成两个 kind 后，chat 用 OPENAI_BASE_URL、embedding 用
+   *   EMBEDDING_BASE_URL，互不干扰。
+   */
+  | 'openai-embed'
   | 'azure-openai';
 
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';

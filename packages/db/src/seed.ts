@@ -45,16 +45,25 @@ async function main(): Promise<void> {
    * ── 为什么需要它 ──
    *
    * 管理端（/v1/admin/*）要求 `User.isPlatformAdmin = true`，
-   * 但没有管理端就无法把任何人设成管理员 —— 这是个鸡生蛋问题。
+   * 但没有管理端就无法把任何人设成管理员 —— 鸡生蛋问题。
+   * 标准部署的解法是 seed 时预置第一位管理员。
    *
-   * 标准部署的解法：由 seed 把**首位**管理员预置出来。
-   * 生产环境通过 `PLATFORM_ADMIN_EMAIL` 指定（默认用 demo 账号）。
+   * ── ⚠️ 安全默认：不指定就不提升 ──
    *
-   * ⚠️ 后续的管理员授予走管理端（/v1/admin/users/:id/platform-admin），
-   *    不需要再改环境变量。
+   * 早期版本写成 `PLATFORM_ADMIN_EMAIL ?? DEMO.ownerEmail` ——
+   * 也就是**默认把 demo@orbit.local 提升为平台管理员**。
+   * 而 demo 账号的密码是文档里公开的 `orbit-demo-2026`。
+   *
+   * 后果：任何人拿到部署地址就能用已知密码登录，
+   * 直接获得全平台最高权限（看所有租户数据、停用租户、改价格）。
+   *
+   * 现在必须显式指定 PLATFORM_ADMIN_EMAIL 才会提升。
+   * 不指定时，管理员需要通过 SQL 手工授予：
+   *   UPDATE users SET is_platform_admin = true WHERE email = 'you@example.com';
+   * —— 宁可多一步操作，也不能默认留一个公开口令的后门。
    */
-  const platformAdminEmail = process.env.PLATFORM_ADMIN_EMAIL ?? DEMO.ownerEmail;
-  const isFirstPlatformAdmin = platformAdminEmail.toLowerCase() === DEMO.ownerEmail.toLowerCase();
+  const platformAdminEmail = process.env.PLATFORM_ADMIN_EMAIL?.trim().toLowerCase();
+  const isFirstPlatformAdmin = Boolean(platformAdminEmail);
 
   const user = await withBypass(async (tx) =>
     tx.user.upsert({
@@ -66,19 +75,27 @@ async function main(): Promise<void> {
         passwordHash,
         emailVerifiedAt: new Date(),
         locale: 'zh-CN',
-        // demo 账号即首位平台管理员（仅当它被指定为管理员时）
+        // 只有显式指定 PLATFORM_ADMIN_EMAIL 时才提升
         isPlatformAdmin: isFirstPlatformAdmin,
       },
     }),
   );
 
-  // 若已存在但不是管理员（旧部署升级），补设为管理员
+  // 旧部署升级：已存在但不是管理员时补设
   if (isFirstPlatformAdmin && !user.isPlatformAdmin) {
     await withBypass(async (tx) =>
       tx.user.update({
         where: { id: user.id },
         data: { isPlatformAdmin: true },
       }),
+    );
+  }
+
+  // 若指定了别的账号作为管理员，显式告知（不自动改别人的账号）
+  if (platformAdminEmail && platformAdminEmail !== DEMO.ownerEmail.toLowerCase()) {
+    console.warn(
+      `[seed] PLATFORM_ADMIN_EMAIL=${platformAdminEmail}，但 seed 只创建 demo 账号。\n` +
+        `       请手工授予：UPDATE users SET is_platform_admin = true WHERE email = '${platformAdminEmail}';`,
     );
   }
 

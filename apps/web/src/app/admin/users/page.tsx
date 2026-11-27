@@ -32,17 +32,19 @@ export default function AdminUsersPage() {
   const [adminsOnly, setAdminsOnly] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<AdminUserSummary | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cursor, setCursor] = useState<string | null>(null);
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      setData(
-        await listUsers({
-          ...(q.trim() ? { q: q.trim() } : {}),
-          ...(adminsOnly ? { platformAdminsOnly: true } : {}),
-          limit: 100,
-        }),
-      );
+      const result = await listUsers({
+        ...(q.trim() ? { q: q.trim() } : {}),
+        ...(adminsOnly ? { platformAdminsOnly: true } : {}),
+        limit: 100,
+      });
+      setData({ items: result.items, total: result.total });
+      setCursor(result.nextCursor);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载用户列表失败'));
       setData(null);
@@ -52,6 +54,28 @@ export default function AdminUsersPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /** 追加下一页（游标分页，不重载已有数据） */
+  const loadMore = async (): Promise<void> => {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const next = await listUsers({
+        ...(q.trim() ? { q: q.trim() } : {}),
+        ...(adminsOnly ? { platformAdminsOnly: true } : {}),
+        limit: 100,
+        cursor,
+      });
+      setData((prev) =>
+        prev ? { items: [...prev.items, ...next.items], total: next.total } : next,
+      );
+      setCursor(next.nextCursor);
+    } catch (cause) {
+      toast.toast({ title: '加载失败', description: toErrorMessage(cause), variant: 'error' });
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const handleToggle = async (user: AdminUserSummary): Promise<void> => {
     setBusyId(user.id);
@@ -183,6 +207,21 @@ export default function AdminUsersPage() {
             </li>
           ))}
         </ul>
+      )}
+
+      {/* 分页：用户多时只显示前 100 条会让管理员找不到目标账号 */}
+      {cursor && (
+        <div className="flex justify-center pt-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loadingMore}
+            onClick={() => void loadMore()}
+          >
+            {loadingMore ? <Spinner className="mr-2 size-4" /> : null}
+            加载更多
+          </Button>
+        </div>
       )}
 
       {/* 撤销确认 */}

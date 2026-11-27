@@ -3,7 +3,7 @@ import { withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { NotFoundError } from '../../lib/errors.js';
+import { AppError, NotFoundError } from '../../lib/errors.js';
 import { getQueue } from '../../lib/queue.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requireRole, requireTenantId, resolveTenant } from '../../middleware/tenant.js';
@@ -190,13 +190,38 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
         'nextNodeId' in result &&
         result.nextNodeId
       ) {
-        await getQueue(QUEUE_NAMES.AGENT_RUN).add(
-          'resume',
-          { runId, tenantId, resumeFromNodeId: result.nextNodeId },
-          // jobId 带上时间戳：同一 run 可能多次挂起（多个 approval 节点），
-          // 用固定 jobId 会被 BullMQ 当作重复任务丢弃。
-          { jobId: `run_${runId}_resume_${Date.now()}` },
-        );
+        try {
+          await getQueue(QUEUE_NAMES.AGENT_RUN).add(
+            'resume',
+            { runId, tenantId, resumeFromNodeId: result.nextNodeId },
+            // jobId 带上时间戳：同一 run 可能多次挂起（多个 approval 节点），
+            // 用固定 jobId 会被 BullMQ 当作重复任务丢弃。
+            { jobId: `run_${runId}_resume_${Date.now()}` },
+          );
+        } catch (error) {
+          // ⚠️ 与 Agent 运行那条同源的问题：状态已改成 QUEUED 并提交，
+          //    但任务没进队列 → 这个 run 会**永久停在 QUEUED**。
+          //    审批人看到"已通过"，实际什么都不会发生。
+          //
+          // 回滚成 FAILED 并说明原因，让用户能重新发起（或重试审批）。
+          await withTenant(tenantId, async (tx) => {
+            await tx.run.update({
+              where: { id: runId },
+              data: {
+                status: 'FAILED',
+                errorCode: 'QUEUE_UNAVAILABLE',
+                errorMessage: '审批已通过，但恢复任务投递失败（队列不可用）。请重试。',
+                endedAt: new Date(),
+              },
+            });
+          }).catch(() => undefined);
+
+          throw new AppError(
+            'QUEUE_UNAVAILABLE',
+            `审批已记录，但恢复任务投递失败：${error instanceof Error ? error.message : String(error)}`,
+            503,
+          );
+        }
       }
 
       return { runId: result.runId, status: result.status, deduplicated: result.deduplicated };
