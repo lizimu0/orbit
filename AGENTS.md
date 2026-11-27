@@ -1,0 +1,208 @@
+# AGENTS.md —— 给 AI 协作者的工作约定
+
+> 这份文件会被 AI 编码助手自动加载。**请在每个任务开始时读完它**，
+> 尤其是「工作流铁律」一节。
+
+---
+
+## 一、工作流铁律
+
+### 1. 任务状态必须**实时**更新，不能等用户问
+
+使用 `todo_write` 建立任务列表后，**每完成一项就立即标记 `completed`**。
+
+❌ 错误做法：
+- 建了 9 个任务 → 全部做完 → 提交推送 → **忘记更新状态**
+- 用户看到进度条一直停在「1 进行中 / 9 待处理」，与实际严重脱节
+
+✅ 正确做法：
+- 建任务 → 做一项 → **立刻更新一项** → 做下一项
+- 一批任务完成后，回头确认列表里没有残留的 `pending` / `in_progress`
+
+**为什么重要**：进度条是用户判断「还要等多久」的唯一依据。
+长期不更新等于欺骗用户，不如不建任务列表。
+
+> 教训来源：2026-11-28 连续两轮都忘记更新，用户两次提醒。
+
+### 2. 声称「已验证」前必须真的跑过
+
+本项目的历史教训（都是实际踩过的）：
+
+| 声称 | 实际 |
+|---|---|
+| 「生产 compose 可用」 | 缺 `RUNTIME_DATABASE_URL`，启动即失败 |
+| 「管理端完成」 | 接口全部 403（前置检查逻辑错误） |
+| 「审计已落地」 | 只有 1 个写入点，查询接口 0 个 |
+| 「文档已更新」 | 数字写错（552 vs 566、17 页 vs 14 页） |
+
+**规则**：
+- 每个「✅」都要有**可执行的复核命令**
+- 改完文档要重跑文档一致性测试
+- 用真实服务验证，不能只看类型检查通过
+
+### 3. 改完代码必须重跑 lint
+
+`biome check` 会因格式化差异报错，而**单次 `--write` 未必收敛**。
+实际遇到过多次「改完文件 → lint exit 1 → 再 write 一次才过」。
+
+固定流程：
+```bash
+pnpm lint          # 只读，必须 exit 0
+```
+若失败，再跑 `npx biome check --write .` 并复查。
+
+### 4. 用 `edit` 工具改代码，不要用 PowerShell 做字符串替换
+
+PowerShell 会：
+- 把 `` `n `` 当字面字符写入（产生残留代码）
+- 破坏中文编码（产生 U+FFFD）
+- 在含引号/反引号的模板字符串上直接语法报错
+
+**只用 PowerShell 做**：读文件、跑命令、查状态。
+**改文件一律用** `edit` / `write`。
+
+改完中文文件后，扫一遍 U+FFFD：
+
+```powershell
+$c=[System.IO.File]::ReadAllText($f); if($c.Contains([char]0xFFFD)){"DAMAGED"}else{"OK"}
+```
+
+---
+
+## 二、项目结构速查
+
+```
+apps/
+  api/       Fastify 服务（REST + SSE），47 个路由
+  worker/    BullMQ 消费者（5 个队列）
+  web/       Next.js（20 个页面：租户端 14 + 管理端 6）
+
+packages/
+  config/    环境变量校验 + 常量（含 PLATFORM_EMBEDDING_DIMENSIONS）
+  contracts/ 前后端共享 Zod schema —— **唯一契约来源**
+  crypto/    AES-256-GCM 信封加密 + 哈希
+  db/        Prisma schema + 迁移 SQL + 计费计算
+  llm/       模型网关（重试 / 降级 / 成本 / 路由）
+  rag/       切分、解析、混合检索
+  sdk/       对外 TypeScript SDK
+  storage/   对象存储（本地 / 内存 / S3 接口）
+  ui/        设计系统
+```
+
+---
+
+## 三、关键约束（违反会导致运行时错误）
+
+### 数据库连接是两条
+
+| 变量 | 角色 | 用途 |
+|---|---|---|
+| `DATABASE_URL` | 表 owner / 迁移账号 | `migrate deploy`、`sql:apply` |
+| `RUNTIME_DATABASE_URL` | **非特权**（NOSUPERUSER NOBYPASSRLS） | api / worker 运行时 |
+
+⚠️ **生产环境缺 `RUNTIME_DATABASE_URL` 会启动失败**（有意为之）。
+用 owner 连接时 PostgreSQL 的 RLS **不生效**，多租户隔离只剩应用层自觉过滤。
+
+验证：`SELECT row_security_active('public.projects')` 必须返回 `t`。
+
+### 向量维度固定 1536（ADR-013）
+
+改动涉及四处，必须同步：
+1. `schema.prisma` 的 `vector(1536)`
+2. SQL 的 `app.embedding_dimensions()`
+3. `packages/config` 的 `PLATFORM_EMBEDDING_DIMENSIONS`
+4. `knowledge_bases` 的 CHECK 约束
+
+**入库与查询必须同维度**，否则相似度计算无意义且不报错。
+
+### `prisma db push` 会删掉原生 SQL 创建的索引
+
+HNSW / NULL-safe 唯一索引是 `sql:apply` 建的，Prisma schema 不认识它们。
+
+```bash
+pnpm db:push
+pnpm --filter @orbit/db run sql:apply   # ← 不能省
+```
+
+生产用 `migrate deploy` 不受影响。
+
+### BullMQ jobId 不能含冒号
+
+会抛 `Custom Id cannot contain :`。用 `run_` / `wh_` / `doc_` 前缀。
+
+### 计费维度必须四处同步
+
+任何影响计费的维度（来源、区域、币种）都要同时出现在：
+1. 事实表（usage_events）
+2. 汇总表（usage_daily）
+3. 唯一索引
+4. `ON CONFLICT` 目标
+
+缺一处就会算错账。这是**第三次**踩同类坑。
+
+---
+
+## 四、验证命令
+
+```bash
+pnpm test              # 653 个单元测试
+pnpm typecheck         # 12 个包
+pnpm lint              # 只读，exit 0
+pnpm build             # 4 个产物
+pnpm verify:browser    # 32 项真实 Chrome E2E
+pnpm smoke             # 部署后自助验证（20 项）
+
+# 集成验证（起真实服务）
+pnpm --filter @orbit/db run verify:db          # 29 项
+pnpm --filter @orbit/api run verify:chat       # 11 项
+pnpm --filter @orbit/sdk run verify:sdk        # 17 项
+pnpm --filter @orbit/worker run verify:agent   # 16 项
+pnpm --filter @orbit/worker run verify:approval # 20 项
+pnpm --filter @orbit/worker run verify:tool    # 26 项
+```
+
+**干净部署演练**（改迁移后必跑）：
+
+```bash
+# 1. 空库
+docker exec orbit-postgres psql -U orbit -d postgres -c "DROP DATABASE IF EXISTS orbit_fresh; CREATE DATABASE orbit_fresh;"
+
+# 2. 迁移（用项目内的 prisma 6，不要用全局 prisma 8）
+cd packages/db
+node ../../node_modules/.pnpm/prisma@6.19.3_typescript@5.9.3/node_modules/prisma/build/index.js \
+  migrate deploy --schema prisma/schema.prisma
+
+# 3. SQL + 运行时角色
+DATABASE_URL=...orbit_fresh RUNTIME_DATABASE_URL=... pnpm run sql:apply
+
+# 4. seed（不会自动提权，需手工指定 PLATFORM_ADMIN_EMAIL）
+pnpm run seed
+
+# 5. 冒烟
+node ../../scripts/smoke-test.mjs --api http://127.0.0.1:4000
+```
+
+---
+
+## 五、代码风格约定
+
+- **注释解释「为什么」，不解释「是什么」**。
+  尤其是那些「看起来多余但缺了会出事」的防御性代码。
+- **踩过的坑写进注释**，标注「⚠️」与真实后果。
+- 提交信息用中文，包含：问题背景 → 根因 → 修复 → 验证方式。
+- 每个修复配**回归测试**（优先源码级断言，防止被改回去）。
+
+---
+
+## 六、当前已知限制
+
+| 项 | 状态 |
+|---|---|
+| 真实 embedding | ❌ 需付费额度；配置 `EMBEDDING_MODEL` 后可用 |
+| Docker 容器内运行 | ⚠️ 镜像能构建，容器内冒烟未验证 |
+| Webhook 真实投递 | ⚠️ 修过 jobId bug，未做端到端验证 |
+| 限流多实例 | ✅ 已切 Redis（含熔断降级） |
+| Stripe 真实收款 | ❌ 未接入 |
+| SSO / GDPR | ❌ 未实现 |
+
+详见 `docs/09-delivery-status.md`（**诚实交付说明**）。
