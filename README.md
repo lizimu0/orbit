@@ -47,7 +47,7 @@ pnpm dev
 ## 验证
 
 ```bash
-pnpm test              # 580 个单元测试
+pnpm test              # 599 个单元测试
 pnpm typecheck         # 12 个包的类型检查
 pnpm lint              # biome（只读，有问题会失败）
 pnpm build             # 4 个产物
@@ -60,6 +60,9 @@ pnpm --filter @orbit/worker run verify:agent   # 16 项：Agent 图执行
 pnpm --filter @orbit/worker run verify:approval # 20 项：审批挂起与恢复
 pnpm --filter @orbit/worker run verify:tool    # 26 项：HTTP 工具 + SSRF
 pnpm verify:browser                            # 32 项：真实 Chrome E2E
+
+# 部署后冒烟测试（生产环境跑，5 分钟验证环境是否可用）
+pnpm smoke --api https://api.example.com
 ```
 
 ## 目录结构

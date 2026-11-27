@@ -115,6 +115,47 @@ curl -s http://localhost:4000/openapi.json | head -c 200
 
 ---
 
+## 2.4 部署后冒烟测试（强烈建议）
+
+启动完成后，**先跑冒烟测试再做任何其他事**。它会在 5 分钟内告诉你环境是否真的可用，
+失败时给出具体的修复方向——比逐个手工 curl 快得多。
+
+```bash
+# 最小检查（只验证服务活着，无需凭据）
+node scripts/smoke-test.mjs --api https://api.orbit.example.com
+
+# 完整检查（推荐：验证认证、业务链路、数据库结构）
+SMOKE_EMAIL=admin@yourcompany.com \
+SMOKE_PASSWORD='your-password' \
+DATABASE_URL='postgresql://orbit:xxx@postgres:5432/orbit' \
+node scripts/smoke-test.mjs --api https://api.orbit.example.com
+```
+
+> `SMOKE_EMAIL` 需要是**已注册**的账号。首次部署请先调 `/v1/auth/register` 创建。
+> L3 检查需要 `pg` 客户端（`pnpm add -D pg`）。
+
+### 它检查什么
+
+| 层                     | 检查项                                                         | 能发现的问题                                                |
+| ---------------------- | -------------------------------------------------------------- | ----------------------------------------------------------- |
+| **L1** 无需认证        | `/healthz`、`/readyz`、OpenAPI、安全头、未认证访问、SSE 端点   | 服务没起来、DB/Redis 不通、路由没装载、鉴权失效             |
+| **L2** 需账号          | 登录、读项目、读用量、读审计、**SSE 流式问答**                 | 数据库读写失败、RLS 误伤、模型 API key 缺失、SSE 被反代缓冲 |
+| **L3** 需 DATABASE_URL | pgvector 版本、**RLS 与 FORCE RLS**、NULL-safe 索引、HNSW 索引 | 迁移 SQL 未执行、多租户隔离失效、向量检索退化为全表扫描     |
+
+### 为什么 L3 的三项特别重要
+
+- **FORCE RLS**：没有它，表 owner（迁移脚本用的账号）会**绕过所有租户隔离策略**。
+  应用连的若是 owner 账号，多租户隔离形同虚设——这是最危险的一类部署配置错误。
+- **NULL-safe 唯一索引**：缺它时用量汇总会重复累加，直接导致**账单算错**。
+- **HNSW 索引**：缺它时向量检索退化为全表扫描，数据量上万后查询会慢到不可用。
+
+### 退出码
+
+- `0`：全部通过（或仅有跳过的检查）
+- `1`：有失败项——脚本会打印每项的「修复方向」
+
+---
+
 ## 3. 反向代理配置
 
 必须做两件事：**终止 TLS** + **关闭 SSE 缓冲**。
