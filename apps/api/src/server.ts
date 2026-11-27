@@ -20,6 +20,7 @@ import { chatRoutes } from './modules/chat/routes.js';
 import { documentRoutes } from './modules/documents/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { knowledgeBaseRoutes } from './modules/knowledge-bases/routes.js';
+import { memberRoutes } from './modules/members/routes.js';
 import { projectRoutes } from './modules/projects/routes.js';
 import { tenantRoutes } from './modules/tenants/routes.js';
 import { usageRoutes } from './modules/usage/routes.js';
@@ -103,6 +104,7 @@ export async function buildServer(): Promise<OrbitServer> {
       await scope.register(approvalRoutes);
       await scope.register(billingRoutes);
       await scope.register(auditRoutes);
+      await scope.register(memberRoutes);
       await scope.register(knowledgeBaseRoutes);
       await scope.register(documentRoutes);
     },

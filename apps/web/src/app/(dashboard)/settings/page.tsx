@@ -26,11 +26,13 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  Users,
   Webhook,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { SecretReveal } from '@/components/secret-reveal';
+import { MemberSection } from '@/components/settings/member-section';
 import { toErrorMessage } from '@/lib/api-client';
 import {
   API_KEY_SCOPES,
@@ -53,7 +55,7 @@ import {
  * 所以创建流程统一为「填表 → 展示密钥（强制确认）→ 回到列表」。
  */
 export default function SettingsPage() {
-  const [tab, setTab] = useState<'keys' | 'webhooks'>('keys');
+  const [tab, setTab] = useState<'members' | 'keys' | 'webhooks'>('members');
 
   return (
     <div className="space-y-4">
@@ -66,6 +68,9 @@ export default function SettingsPage() {
 
       {/* Tab 切换 */}
       <div className="flex gap-1 border-b border-border">
+        <TabButton active={tab === 'members'} onClick={() => setTab('members')} icon={Users}>
+          成员
+        </TabButton>
         <TabButton active={tab === 'keys'} onClick={() => setTab('keys')} icon={KeyRound}>
           API Key
         </TabButton>
@@ -74,7 +79,9 @@ export default function SettingsPage() {
         </TabButton>
       </div>
 
-      {tab === 'keys' ? <ApiKeySection /> : <WebhookSection />}
+      {tab === 'members' && <MemberSection />}
+      {tab === 'keys' && <ApiKeySection />}
+      {tab === 'webhooks' && <WebhookSection />}
     </div>
   );
 }
