@@ -687,7 +687,22 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
   for (const deliveryId of deliveryIds) {
     await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
       .add('deliver', { deliveryId, tenantId }, { jobId: `wh:${deliveryId}` })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        // 入队失败必须记录：delivery 行已写入（在业务事务内），
+        // 但没有队列任务就不会被投递 —— 表现为「Webhook 静默不触发」，
+        // 是最难排查的一类故障。
+        //
+        // 不抛出：run 本身已成功，不能因为通知失败把运行标记为失败。
+        // 但必须留下可被告警捕获的日志（含 deliveryId，可据此补投）。
+        log.error(
+          {
+            err: error instanceof Error ? error.message : String(error),
+            deliveryId,
+            tenantId,
+          },
+          'Webhook 投递任务入队失败（delivery 已记录，需人工补投）',
+        );
+      });
   }
 
   log.info(

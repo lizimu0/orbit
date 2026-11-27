@@ -242,7 +242,20 @@ export async function generateInvoice(
         } as never,
       },
     });
-  }).catch(() => undefined);
+  }).catch((error: unknown) => {
+    // 审计失败不能回滚账单（账单已写入，重复出账更糟），
+    // 但**必须留下痕迹**：出账是财务事件，缺审计记录在合规审计时是硬伤。
+    // 日志里带 invoiceId，运维可据此补写审计。
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        msg: '账单审计写入失败（账单已生成，需补写审计）',
+        invoiceId: invoice.id,
+        tenantId,
+        err: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  });
 
   return {
     created: true,
