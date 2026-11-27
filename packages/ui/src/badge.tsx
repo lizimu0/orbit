@@ -6,16 +6,17 @@ import * as React from 'react';
 import { cn } from './cn';
 
 const badgeVariants = cva(
-  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium transition-colors',
+  'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium leading-tight tracking-[0.01em] transition-colors',
   {
     variants: {
       variant: {
-        default: 'border-transparent bg-brand-50 text-brand-700',
+        default: 'border-brand-200/80 bg-brand-50 text-brand-700',
         secondary: 'border-transparent bg-muted text-muted-foreground',
-        outline: 'border-border bg-transparent text-foreground',
-        success: 'border-transparent bg-emerald-50 text-emerald-700',
-        warning: 'border-transparent bg-amber-50 text-amber-700',
-        destructive: 'border-transparent bg-red-50 text-red-700',
+        outline: 'border-border-strong bg-transparent text-foreground',
+        success: 'border-[#cbe6d6] bg-[#ecf6f0] text-[#1e6b45]',
+        warning: 'border-[#f3dfb5] bg-[#fdf5e6] text-[#9a5b13]',
+        destructive: 'border-[#f5cfcb] bg-[#fdeeec] text-[#b33a2e]',
+        info: 'border-[#cfe0f0] bg-[#eef3f8] text-[#2b5682]',
       },
     },
     defaultVariants: {

@@ -1,9 +1,13 @@
 'use client';
 
 import {
+  Badge,
   Button,
   Card,
   CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
   cn,
   Dialog,
   DialogContent,
@@ -14,13 +18,18 @@ import {
   EmptyState,
   Input,
   Label,
+  Select,
   Skeleton,
   Spinner,
+  Textarea,
   useToast,
 } from '@orbit/ui';
-import { AlertCircle, Bot, CheckCircle2, Clock, Play, Plus, RefreshCw } from 'lucide-react';
+import { Bot, Play, Plus } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
+import { AgentGraphPreview } from '@/components/agent-graph-preview';
+import { ErrorState } from '@/components/error-state';
+import { PageHeader } from '@/components/page-header';
 import {
   AGENT_TEMPLATES,
   type AgentSummary,
@@ -30,16 +39,9 @@ import {
   startRun,
 } from '@/lib/agent-api';
 import { toErrorMessage } from '@/lib/api-client';
+import { formatDate } from '@/lib/format';
+import { type KnowledgeBaseDto, listKnowledgeBases } from '@/lib/knowledge-api';
 
-/**
- * Agent 列表页。
- *
- * 设计决策：
- *   1. **模板优先**：从零填图定义门槛太高，90% 场景是「检索→判断→回答」。
- *      模板让用户 3 秒内跑通第一个 Agent。
- *   2. **运行后跳转到详情**：运行的每一步都要能看，列表页展示不下。
- *   3. 状态用图标 + 颜色双重编码（不只靠颜色，色盲用户也能分辨）。
- */
 export default function AgentsPage() {
   const router = useRouter();
   const toast = useToast();
@@ -47,7 +49,7 @@ export default function AgentsPage() {
   const [agents, setAgents] = useState<AgentSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
-  const [startingId, setStartingId] = useState<string | null>(null);
+  const [runTarget, setRunTarget] = useState<AgentSummary | null>(null);
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
@@ -63,117 +65,101 @@ export default function AgentsPage() {
     void load();
   }, [load]);
 
-  const handleRun = async (agent: AgentSummary): Promise<void> => {
-    if (!agent.activeVersionId) {
-      toast.toast({
-        title: '无法运行',
-        description: '该 Agent 还没有已发布的版本。',
-        variant: 'error',
-      });
-      return;
-    }
-
-    setStartingId(agent.id);
-    try {
-      const result = await startRun({
-        agentId: agent.id,
-        input: { query: '你好，请介绍一下你能做什么' },
-      });
-      toast.toast({
-        title: result.deduplicated ? '已存在相同运行' : '运行已启动',
-        description: `runId: ${result.runId.slice(0, 12)}…`,
-      });
-      router.push(`/runs?runId=${encodeURIComponent(result.runId)}`);
-    } catch (cause) {
-      toast.toast({
-        title: '启动失败',
-        description: toErrorMessage(cause),
-        variant: 'error',
-      });
-    } finally {
-      setStartingId(null);
-    }
-  };
-
-  if (error && agents?.length === 0) {
-    return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            重试
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
-
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold">Agent</h1>
-          <p className="text-sm text-muted-foreground">
-            用图编排定义流程，发布为不可变版本后由运行时执行。
-          </p>
-        </div>
-        <Button size="sm" onClick={() => setShowCreate(true)}>
-          <Plus className="mr-2 size-4" />
-          新建 Agent
-        </Button>
-      </div>
+    <div className="editorial-enter space-y-6">
+      <PageHeader
+        eyebrow="Agent Runtime"
+        title="Agent 编排"
+        description="基于声明式有向图构建多步骤智能体，发布不可变版本并在运行时全链路追踪。"
+        badge={
+          agents && !error ? (
+            <Badge variant="secondary" className="font-mono tabular-nums">
+              {agents.length} 个 Agent
+            </Badge>
+          ) : null
+        }
+        actions={
+          <Button size="sm" onClick={() => setShowCreate(true)}>
+            <Plus className="size-4" aria-hidden="true" />
+            新建 Agent
+          </Button>
+        }
+      />
 
-      {agents === null ? (
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <Skeleton className="h-36 w-full" />
-          <Skeleton className="h-36 w-full" />
+      {error && agents?.length === 0 ? (
+        <ErrorState
+          variant="card"
+          title="加载 Agent 失败"
+          message={error}
+          onRetry={() => void load()}
+        />
+      ) : agents === null ? (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {[0, 1, 2].map((index) => (
+            <Card key={index} className="p-6">
+              <div className="flex items-center justify-between">
+                <Skeleton className="size-10 rounded-xl" />
+                <Skeleton className="h-5 w-14 rounded-full" />
+              </div>
+              <Skeleton className="mt-5 h-5 w-32" />
+              <Skeleton className="mt-2 h-3.5 w-full" />
+              <Skeleton className="mt-6 h-8 w-full" />
+            </Card>
+          ))}
         </div>
       ) : agents.length === 0 ? (
-        <Card>
-          <CardContent className="p-8">
-            <EmptyState
-              icon={<Bot className="size-6" />}
-              title="还没有 Agent"
-              description="从模板创建一个，几秒就能跑通第一个流程。"
-            />
-          </CardContent>
+        <Card className="border-dashed bg-surface/35 shadow-none">
+          <EmptyState
+            className="py-16"
+            icon={<Bot className="size-5" aria-hidden="true" />}
+            title="还没有创建 Agent"
+            description="选择一个内置工作流模板，3 秒即可发布并运行你的第一个智能体。"
+            action={
+              <Button size="sm" onClick={() => setShowCreate(true)}>
+                <Plus className="size-4" aria-hidden="true" />
+                从模板创建
+              </Button>
+            }
+          />
         </Card>
       ) : (
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {agents.map((agent) => (
-            <Card key={agent.id} className="flex flex-col">
-              <CardContent className="flex flex-1 flex-col gap-3 p-4">
+            <Card
+              key={agent.id}
+              className="group flex flex-col transition-all duration-150 hover:border-border-strong hover:shadow-[0_8px_24px_-14px_rgba(25,24,21,0.12)]"
+            >
+              <CardHeader className="pb-4">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h3 className="truncate font-medium">{agent.name}</h3>
-                    {agent.description && (
-                      <p className="line-clamp-2 text-xs text-muted-foreground">
-                        {agent.description}
-                      </p>
-                    )}
-                  </div>
-                  <StatusBadge status={agent.status} />
+                  <span className="grid size-10 place-items-center rounded-xl border border-border bg-surface text-foreground transition-colors group-hover:text-accent">
+                    <Bot className="size-[18px]" strokeWidth={1.7} aria-hidden="true" />
+                  </span>
+                  <AgentStatusBadge status={agent.status} />
                 </div>
 
-                <div className="mt-auto flex items-center justify-between">
-                  <span className="text-xs text-muted-foreground">
-                    {agent.activeVersion !== null ? `v${agent.activeVersion}` : '未发布'}
-                  </span>
-                  <Button
-                    size="sm"
-                    disabled={startingId === agent.id || !agent.activeVersionId}
-                    onClick={() => void handleRun(agent)}
-                  >
-                    {startingId === agent.id ? (
-                      <Spinner className="mr-1 size-3" />
-                    ) : (
-                      <Play className="mr-1 size-3" />
-                    )}
-                    运行
-                  </Button>
+                <div className="pt-4">
+                  <CardTitle className="truncate">{agent.name}</CardTitle>
+                  <CardDescription className="mt-1.5 min-h-10 line-clamp-2 text-xs">
+                    {agent.description ?? '基于工作流图模板创建'}
+                  </CardDescription>
                 </div>
+              </CardHeader>
+
+              <CardContent className="mt-auto flex items-center justify-between border-t border-border/70 py-3.5">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Badge variant="outline" className="font-mono">
+                    {agent.activeVersion !== null ? `v${agent.activeVersion}` : '未发布'}
+                  </Badge>
+                  <span>{formatDate(agent.createdAt)}</span>
+                </div>
+                <Button
+                  size="sm"
+                  disabled={!agent.activeVersionId}
+                  onClick={() => setRunTarget(agent)}
+                >
+                  <Play className="size-3.5" aria-hidden="true" />
+                  运行
+                </Button>
               </CardContent>
             </Card>
           ))}
@@ -185,39 +171,118 @@ export default function AgentsPage() {
         onOpenChange={setShowCreate}
         onCreated={async (name) => {
           await load();
-          toast.toast({ title: `Agent「${name}」已创建` });
+          toast.toast({ variant: 'success', title: `Agent「${name}」已创建并发布` });
+        }}
+      />
+
+      <RunAgentDialog
+        agent={runTarget}
+        onOpenChange={(open) => !open && setRunTarget(null)}
+        onStarted={(runId, deduplicated) => {
+          toast.toast({
+            variant: 'success',
+            title: deduplicated ? '命中相同幂等运行' : 'Agent 运行已启动',
+            description: `runId: ${runId.slice(0, 12)}…`,
+          });
+          router.push(
+            `/runs?runId=${encodeURIComponent(runId)}` as Parameters<typeof router.push>[0],
+          );
         }}
       />
     </div>
   );
 }
 
-function StatusBadge({ status }: { status: AgentSummary['status'] }) {
-  const config = {
-    DRAFT: { label: '草稿', className: 'bg-muted text-muted-foreground', icon: Clock },
-    ACTIVE: {
-      label: '已发布',
-      className: 'bg-emerald-500/10 text-emerald-600',
-      icon: CheckCircle2,
-    },
-    ARCHIVED: { label: '已归档', className: 'bg-muted text-muted-foreground', icon: AlertCircle },
-  }[status];
+function AgentStatusBadge({ status }: { status: AgentSummary['status'] }) {
+  switch (status) {
+    case 'ACTIVE':
+      return <Badge variant="success">已发布</Badge>;
+    case 'ARCHIVED':
+      return <Badge variant="secondary">已归档</Badge>;
+    default:
+      return <Badge variant="warning">草稿</Badge>;
+  }
+}
 
-  const Icon = config.icon;
+function RunAgentDialog({
+  agent,
+  onOpenChange,
+  onStarted,
+}: {
+  agent: AgentSummary | null;
+  onOpenChange: (open: boolean) => void;
+  onStarted: (runId: string, deduplicated: boolean) => void;
+}) {
+  const toast = useToast();
+  const [query, setQuery] = useState('你好，请介绍一下你能做什么，并给出示例步骤。');
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleRun = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    if (!agent || !query.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      const result = await startRun({
+        agentId: agent.id,
+        input: { query: query.trim() },
+      });
+      onOpenChange(false);
+      onStarted(result.runId, result.deduplicated);
+    } catch (cause) {
+      toast.toast({
+        title: '启动失败',
+        description: toErrorMessage(cause),
+        variant: 'error',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
-    <span
-      className={cn(
-        'inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-xs',
-        config.className,
-      )}
-    >
-      <Icon className="size-3" />
-      {config.label}
-    </span>
+    <Dialog open={agent !== null} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <form onSubmit={(event) => void handleRun(event)}>
+          <DialogHeader>
+            <DialogTitle>运行 Agent · {agent?.name}</DialogTitle>
+            <DialogDescription>
+              输入本次工作流的初始请求参数（input.query），启动后将进入运行详情实时追踪每一步执行。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="run-query">输入内容</Label>
+              <Textarea
+                id="run-query"
+                rows={4}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="输入希望 Agent 处理的任务或问题…"
+                autoFocus
+              />
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button type="submit" variant="accent" disabled={!query.trim() || submitting}>
+              {submitting ? (
+                <Spinner size="sm" />
+              ) : (
+                <Play className="size-3.5" aria-hidden="true" />
+              )}
+              {submitting ? '正在启动…' : '立即运行'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
-/** 创建对话框：选择模板 + 名称，自动带出当前项目 */
 function CreateAgentDialog({
   open,
   onOpenChange,
@@ -228,33 +293,59 @@ function CreateAgentDialog({
   onCreated: (name: string) => Promise<void>;
 }) {
   const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
   const [template, setTemplate] = useState<'rag' | 'direct'>('rag');
   const [knowledgeBaseId, setKnowledgeBaseId] = useState('');
+  const [bases, setBases] = useState<KnowledgeBaseDto[]>([]);
+  const [manualKb, setManualKb] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    void listKnowledgeBases()
+      .then((items) => {
+        setBases(items);
+        if (items.length > 0) {
+          setKnowledgeBaseId((prev) => prev || (items[0]?.id ?? ''));
+          setManualKb(false);
+        } else {
+          setManualKb(true);
+        }
+      })
+      .catch(() => {
+        setBases([]);
+        setManualKb(true);
+      });
+  }, [open]);
+
+  const previewGraph =
+    template === 'rag'
+      ? AGENT_TEMPLATES.rag(knowledgeBaseId.trim() || 'kb_selected')
+      : AGENT_TEMPLATES.direct();
 
   const handleSubmit = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
     if (!name.trim() || submitting) return;
 
     if (template === 'rag' && !knowledgeBaseId.trim()) {
-      setError('RAG 模板需要填写知识库 ID（可在「知识库」页面查看）');
+      setError('RAG 模板需要选择或填写一个知识库 ID');
       return;
     }
 
     setSubmitting(true);
     setError(null);
-
     try {
       const projectId = await resolveFirstProjectId();
       if (!projectId) {
-        setError('当前租户还没有项目。请先在「项目」页面创建一个。');
+        setError('当前工作区还没有活跃项目，请先在「项目」页面创建一个。');
         return;
       }
 
       await createAgent({
         projectId,
         name: name.trim(),
+        ...(description.trim() ? { description: description.trim() } : {}),
         graph:
           template === 'rag'
             ? AGENT_TEMPLATES.rag(knowledgeBaseId.trim())
@@ -263,7 +354,7 @@ function CreateAgentDialog({
 
       await onCreated(name.trim());
       setName('');
-      setKnowledgeBaseId('');
+      setDescription('');
       onOpenChange(false);
     } catch (cause) {
       setError(toErrorMessage(cause, '创建失败'));
@@ -274,65 +365,99 @@ function CreateAgentDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="max-w-xl">
         <form onSubmit={(event) => void handleSubmit(event)}>
           <DialogHeader>
-            <DialogTitle>新建 Agent</DialogTitle>
+            <DialogTitle>新建并发布 Agent</DialogTitle>
             <DialogDescription>
-              从模板开始，创建即发布 v1 版本。之后可在运行详情里看到每一步的输入输出与成本。
+              选择工作流模板创建即发布 v1 不可变版本。下方可实时预览执行图结构。
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label htmlFor="agent-name">名称</Label>
-              <Input
-                id="agent-name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="如：文档问答助手"
-                autoFocus
-              />
+          <div className="space-y-4">
+            {error ? <ErrorState title="创建失败" message={error} /> : null}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="agent-name">名称</Label>
+                <Input
+                  id="agent-name"
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="如：客服问答助手"
+                  autoFocus
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="agent-desc">简介（选填）</Label>
+                <Input
+                  id="agent-desc"
+                  value={description}
+                  onChange={(event) => setDescription(event.target.value)}
+                  placeholder="用途说明"
+                />
+              </div>
             </div>
 
             <fieldset className="space-y-2">
-              <legend className="text-sm font-medium">模板</legend>
-              <div className="space-y-2">
+              <legend className="text-sm font-medium text-foreground">编排模板</legend>
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 <TemplateOption
                   value="rag"
                   selected={template}
                   onSelect={setTemplate}
-                  title="文档问答（RAG）"
-                  description="先检索知识库，命中则基于资料回答，未命中则直接回答。"
+                  title="知识库问答（RAG）"
+                  description="检索 → 条件判断 → 依据资料回答或回退"
                 />
                 <TemplateOption
                   value="direct"
                   selected={template}
                   onSelect={setTemplate}
-                  title="直接对话"
-                  description="单节点：把输入直接交给模型。适合验证链路是否通畅。"
+                  title="直接模型对话"
+                  description="单节点直连大模型，适合快速校验链路"
                 />
               </div>
             </fieldset>
 
-            {template === 'rag' && (
-              <div className="space-y-2">
-                <Label htmlFor="kb-id">知识库 ID</Label>
-                <Input
-                  id="kb-id"
-                  value={knowledgeBaseId}
-                  onChange={(event) => setKnowledgeBaseId(event.target.value)}
-                  placeholder="在「知识库」页面复制"
-                />
-              </div>
-            )}
+            {template === 'rag' ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="kb-select">关联知识库</Label>
+                  {bases.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setManualKb((prev) => !prev)}
+                      className="text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      {manualKb ? '从列表选择' : '手动填写 ID'}
+                    </button>
+                  ) : null}
+                </div>
 
-            {error && (
-              <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 size-3 shrink-0" />
-                <span>{error}</span>
+                {!manualKb && bases.length > 0 ? (
+                  <Select
+                    id="kb-select"
+                    value={knowledgeBaseId}
+                    onChange={(event) => setKnowledgeBaseId(event.target.value)}
+                  >
+                    {bases.map((base) => (
+                      <option key={base.id} value={base.id}>
+                        {base.name}（{base.documentCount ?? 0} 文档）
+                      </option>
+                    ))}
+                  </Select>
+                ) : (
+                  <Input
+                    id="kb-select"
+                    value={knowledgeBaseId}
+                    onChange={(event) => setKnowledgeBaseId(event.target.value)}
+                    placeholder="在「知识库」页面复制知识库 ID"
+                  />
+                )}
               </div>
-            )}
+            ) : null}
+
+            <AgentGraphPreview graph={previewGraph} />
           </div>
 
           <DialogFooter>
@@ -340,8 +465,8 @@ function CreateAgentDialog({
               取消
             </Button>
             <Button type="submit" disabled={!name.trim() || submitting}>
-              {submitting && <Spinner className="mr-2 size-4" />}
-              创建并发布
+              {submitting ? <Spinner size="sm" /> : null}
+              创建并发布 v1
             </Button>
           </DialogFooter>
         </form>
@@ -369,12 +494,16 @@ function TemplateOption<T extends string>({
       type="button"
       onClick={() => onSelect(value)}
       className={cn(
-        'w-full rounded-md border px-3 py-2 text-left transition-colors',
-        active ? 'border-primary bg-primary/5' : 'border-border hover:bg-muted',
+        'rounded-xl border p-3 text-left transition-all',
+        active
+          ? 'border-accent/60 bg-brand-50/70 shadow-[0_1px_2px_rgba(201,100,66,0.08)]'
+          : 'border-border bg-card hover:border-border-strong hover:bg-surface/60',
       )}
     >
-      <span className="block text-sm font-medium">{title}</span>
-      <span className="block text-xs text-muted-foreground">{description}</span>
+      <span className="block text-sm font-medium text-foreground">{title}</span>
+      <span className="mt-1 block text-xs leading-relaxed text-muted-foreground">
+        {description}
+      </span>
     </button>
   );
 }

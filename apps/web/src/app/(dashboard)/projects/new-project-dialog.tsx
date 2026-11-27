@@ -11,6 +11,7 @@ import {
   Input,
   Label,
   Spinner,
+  Textarea,
   useToast,
 } from '@orbit/ui';
 import type { FormEvent } from 'react';
@@ -35,7 +36,6 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // 关闭时重置表单，避免下次打开残留上次输入
   useEffect(() => {
     if (!open) {
       setName('');
@@ -81,7 +81,7 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
         <DialogHeader>
           <DialogTitle>新建项目</DialogTitle>
           <DialogDescription>
-            项目是知识库、Agent 与运行记录的隔离单元，可随时改名或归档。
+            项目是知识库、Agent 与运行记录的隔离单元，创建后可随时归档或删除。
           </DialogDescription>
         </DialogHeader>
 
@@ -94,26 +94,29 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
               id="project-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="例如：客服助手"
+              placeholder="例如：企业客服助手"
               aria-invalid={Boolean(fieldErrors.name)}
               disabled={pending}
               autoFocus
             />
-            {fieldErrors.name ? <p className="text-xs text-red-600">{fieldErrors.name}</p> : null}
+            {fieldErrors.name ? (
+              <p className="text-xs text-destructive">{fieldErrors.name}</p>
+            ) : null}
           </div>
 
           <div className="space-y-1.5">
             <Label htmlFor="project-description">描述（选填）</Label>
-            <Input
+            <Textarea
               id="project-description"
               value={description}
               onChange={(event) => setDescription(event.target.value)}
-              placeholder="一句话说明这个项目做什么"
+              placeholder="简要说明这个项目的业务场景与数据范围"
+              rows={3}
               aria-invalid={Boolean(fieldErrors.description)}
               disabled={pending}
             />
             {fieldErrors.description ? (
-              <p className="text-xs text-red-600">{fieldErrors.description}</p>
+              <p className="text-xs text-destructive">{fieldErrors.description}</p>
             ) : null}
           </div>
 

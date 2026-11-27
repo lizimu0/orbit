@@ -17,7 +17,7 @@ export const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     data-orbit-overlay=""
-    className={cn('fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-[2px]', className)}
+    className={cn('fixed inset-0 z-50 bg-ink/35 backdrop-blur-[3px]', className)}
     {...props}
   />
 ));
@@ -33,8 +33,8 @@ export const DialogContent = React.forwardRef<
       ref={ref}
       data-orbit-content=""
       className={cn(
-        'fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2',
-        'rounded-panel border border-border bg-background p-6 shadow-xl focus:outline-none',
+        'fixed left-1/2 top-1/2 z-50 max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto',
+        'rounded-panel border border-border bg-card p-6 shadow-[0_24px_64px_rgba(25,24,21,0.14)] focus:outline-none',
         className,
       )}
       {...props}
@@ -42,9 +42,9 @@ export const DialogContent = React.forwardRef<
       {children}
       <DialogPrimitive.Close
         className={cn(
-          'absolute right-4 top-4 rounded-md p-1 text-muted-foreground transition-colors',
+          'absolute right-4 top-4 rounded-lg p-1.5 text-muted-foreground transition-colors',
           'hover:bg-muted hover:text-foreground focus-visible:outline-none',
-          'focus-visible:ring-2 focus-visible:ring-ring',
+          'focus-visible:ring-2 focus-visible:ring-accent/35',
         )}
       >
         <X className="size-4" />
@@ -74,7 +74,7 @@ export const DialogTitle = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Title
     ref={ref}
-    className={cn('text-lg font-semibold leading-tight tracking-tight', className)}
+    className={cn('text-lg font-semibold leading-snug tracking-[-0.02em]', className)}
     {...props}
   />
 ));
@@ -86,7 +86,7 @@ export const DialogDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Description
     ref={ref}
-    className={cn('text-sm text-muted-foreground', className)}
+    className={cn('text-sm leading-relaxed text-muted-foreground', className)}
     {...props}
   />
 ));

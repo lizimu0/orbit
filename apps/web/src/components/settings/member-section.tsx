@@ -1,9 +1,12 @@
 'use client';
 
 import {
+  Badge,
   Button,
   Card,
   CardContent,
+  CardHeader,
+  CardTitle,
   cn,
   Dialog,
   DialogContent,
@@ -13,22 +16,14 @@ import {
   DialogTitle,
   Input,
   Label,
+  Select,
   Skeleton,
   Spinner,
   useToast,
 } from '@orbit/ui';
-import {
-  AlertCircle,
-  Check,
-  Clock,
-  Copy,
-  Mail,
-  Plus,
-  RefreshCw,
-  Trash2,
-  UserX,
-} from 'lucide-react';
+import { Check, Clock, Copy, Mail, Plus, Trash2, UserX } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { ErrorState } from '@/components/error-state';
 import { toErrorMessage } from '@/lib/api-client';
 import {
   changeMemberRole,
@@ -45,15 +40,7 @@ import {
 } from '@/lib/members-api';
 
 /**
- * 成员与角色管理。
- *
- * ── UI 层的核心原则：主动禁用，而不是让用户点了才报错 ──
- *
- * 后端有三条硬约束（不能改自己、不能降级最后一个 OWNER、只有 OWNER 能授予 OWNER）。
- * 如果 UI 让用户点了按钮才收到 409，体验很差且容易误解为系统故障。
- *
- * 所以这里对每个约束都在 UI 上提前禁用并给出原因。
- * 后端仍然是最终防线（防绕过），但用户不该走到那一步。
+ * 成员与角色管理：主动禁用不可操作项（不能改自己 / 不能降级最后一个 OWNER）。
  */
 export function MemberSection() {
   const toast = useToast();
@@ -92,7 +79,10 @@ export function MemberSection() {
     try {
       await changeMemberRole(member.userId, role);
       await load();
-      toast.toast({ title: `${member.email} 的角色已改为${ROLE_LABEL[role]}` });
+      toast.toast({
+        variant: 'success',
+        title: `${member.email} 的角色已变更为${ROLE_LABEL[role]}`,
+      });
     } catch (cause) {
       toast.toast({
         title: '修改失败',
@@ -109,7 +99,7 @@ export function MemberSection() {
     try {
       await removeMember(member.userId);
       await load();
-      toast.toast({ title: `${member.email} 已移出工作区` });
+      toast.toast({ variant: 'success', title: `${member.email} 已移出工作区` });
     } catch (cause) {
       toast.toast({
         title: '移除失败',
@@ -123,24 +113,15 @@ export function MemberSection() {
 
   if (error) {
     return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            重试
-          </Button>
-        </CardContent>
-      </Card>
+      <ErrorState variant="card" title="加载成员失败" message={error} onRetry={() => void load()} />
     );
   }
 
   if (!data) {
     return (
-      <div className="space-y-2">
-        <Skeleton className="h-20 w-full" />
-        <Skeleton className="h-20 w-full" />
+      <div className="space-y-2.5">
+        <Skeleton className="h-20 w-full rounded-card" />
+        <Skeleton className="h-20 w-full rounded-card" />
       </div>
     );
   }
@@ -148,60 +129,60 @@ export function MemberSection() {
   const ownerCount = data.items.filter((m) => m.role === 'OWNER' && m.status === 'ACTIVE').length;
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
-          成员的权限由角色决定。所有者拥有完全控制权。
+          成员操作权限由角色决定；所有者拥有工作区完全控制权。
         </p>
         <Button size="sm" onClick={() => setInviting(true)}>
-          <Plus className="mr-2 size-4" />
+          <Plus className="size-4" aria-hidden="true" />
           邀请成员
         </Button>
       </div>
 
-      {/* 成员列表 */}
-      <ul className="space-y-2">
-        {data.items.map((member) => {
-          const isSelf = member.userId === data.currentUserId;
-          const isLastOwner =
-            member.role === 'OWNER' && ownerCount <= 1 && member.status === 'ACTIVE';
+      <Card className="overflow-hidden">
+        <ul className="divide-y divide-border">
+          {data.items.map((member) => {
+            const isSelf = member.userId === data.currentUserId;
+            const isLastOwner =
+              member.role === 'OWNER' && ownerCount <= 1 && member.status === 'ACTIVE';
+            const displayName = member.name ?? member.email;
 
-          return (
-            <li key={member.userId}>
-              <Card>
-                <CardContent className="flex flex-wrap items-center gap-3 p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium">
-                        {member.name ?? member.email}
-                      </span>
-                      {isSelf && (
-                        <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
-                          你
-                        </span>
-                      )}
-                      <StatusBadge status={member.status} />
-                    </div>
-                    <p className="truncate text-xs text-muted-foreground">
-                      {member.name ? `${member.email} · ` : ''}
-                      {member.lastLoginAt
-                        ? `最近登录 ${formatDate(member.lastLoginAt)}`
-                        : '尚未登录'}
-                    </p>
+            return (
+              <li
+                key={member.userId}
+                className="flex flex-wrap items-center gap-3.5 px-4 py-3.5 sm:px-5"
+              >
+                <span className="grid size-9 shrink-0 place-items-center rounded-full border border-border bg-surface text-xs font-semibold text-foreground">
+                  {displayName.slice(0, 1).toUpperCase()}
+                </span>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate text-sm font-medium text-foreground">
+                      {displayName}
+                    </span>
+                    {isSelf ? <Badge variant="default">你</Badge> : null}
+                    <MemberStatusBadge status={member.status} />
                   </div>
+                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                    {member.name ? `${member.email} · ` : ''}
+                    {member.lastLoginAt ? `最近登录 ${formatDate(member.lastLoginAt)}` : '尚未登录'}
+                  </p>
+                </div>
 
-                  {/* 角色选择：自己/最后一个 OWNER 禁用 */}
-                  <div className="flex items-center gap-2">
-                    <select
+                <div className="flex items-center gap-2">
+                  <div className="w-28">
+                    <Select
+                      size="sm"
                       value={member.role}
                       disabled={busyUserId === member.userId || isSelf || isLastOwner}
                       onChange={(event) =>
                         void handleRoleChange(member, event.target.value as MemberRole)
                       }
-                      className="rounded-md border border-input bg-background px-2 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50"
                       title={
                         isSelf
-                          ? '不能修改自己的角色（防止把自己锁在门外）'
+                          ? '不能修改自己的角色'
                           : isLastOwner
                             ? '这是唯一的所有者，不能降级'
                             : undefined
@@ -212,61 +193,66 @@ export function MemberSection() {
                           {role.label}
                         </option>
                       ))}
-                    </select>
-
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={busyUserId === member.userId || isSelf || isLastOwner}
-                      onClick={() => void handleRemove(member)}
-                      title={
-                        isSelf ? '不能移除自己' : isLastOwner ? '不能移除唯一的所有者' : '移除成员'
-                      }
-                    >
-                      {busyUserId === member.userId ? (
-                        <Spinner className="size-3" />
-                      ) : (
-                        <UserX className="size-3" />
-                      )}
-                    </Button>
+                    </Select>
                   </div>
-                </CardContent>
-              </Card>
-            </li>
-          );
-        })}
-      </ul>
 
-      {/* 待处理邀请 */}
-      {invitations.length > 0 && (
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    disabled={busyUserId === member.userId || isSelf || isLastOwner}
+                    onClick={() => void handleRemove(member)}
+                    title={
+                      isSelf ? '不能移除自己' : isLastOwner ? '不能移除唯一的所有者' : '移除成员'
+                    }
+                    className="text-muted-foreground hover:text-destructive"
+                  >
+                    {busyUserId === member.userId ? (
+                      <Spinner size="sm" />
+                    ) : (
+                      <UserX className="size-4" aria-hidden="true" />
+                    )}
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
+
+      {invitations.length > 0 ? (
         <Card>
-          <CardContent className="p-4">
-            <h3 className="mb-2 flex items-center gap-1.5 text-sm font-medium">
-              <Mail className="size-4 text-muted-foreground" />
-              待处理的邀请（{invitations.length}）
-            </h3>
-            <ul className="space-y-1.5">
+          <CardHeader className="pb-3">
+            <CardTitle className="flex items-center gap-2 text-sm">
+              <Mail className="size-4 text-accent" aria-hidden="true" />
+              待处理邀请（{invitations.length}）
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ul className="divide-y divide-border/80">
               {invitations.map((invite) => (
                 <li
                   key={invite.id}
-                  className="flex items-center justify-between gap-2 rounded px-2 py-1.5 text-xs hover:bg-muted/50"
+                  className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0 text-xs"
                 >
-                  <div className="min-w-0">
-                    <span className="truncate font-medium">{invite.email}</span>
-                    <span className="ml-2 text-muted-foreground">{ROLE_LABEL[invite.role]}</span>
-                    <span
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate font-medium text-foreground">{invite.email}</span>
+                      <Badge variant="outline">{ROLE_LABEL[invite.role]}</Badge>
+                    </div>
+                    <p
                       className={cn(
-                        'ml-2 inline-flex items-center gap-0.5',
+                        'mt-0.5 inline-flex items-center gap-1',
                         invite.expired ? 'text-destructive' : 'text-muted-foreground',
                       )}
                     >
-                      <Clock className="size-3" />
+                      <Clock className="size-3" aria-hidden="true" />
                       {invite.expired ? '已过期' : `${formatDate(invite.expiresAt)} 到期`}
-                    </span>
+                    </p>
                   </div>
                   <Button
-                    size="sm"
+                    size="icon-sm"
                     variant="ghost"
+                    aria-label={`撤销 ${invite.email} 的邀请`}
                     onClick={() =>
                       void revokeInvitation(invite.id)
                         .then(() => load())
@@ -278,23 +264,23 @@ export function MemberSection() {
                           }),
                         )
                     }
+                    className="text-muted-foreground hover:text-destructive"
                   >
-                    <Trash2 className="size-3" />
+                    <Trash2 className="size-3.5" aria-hidden="true" />
                   </Button>
                 </li>
               ))}
             </ul>
           </CardContent>
         </Card>
-      )}
+      ) : null}
 
-      {data.items.length === 1 && (
+      {data.items.length === 1 ? (
         <p className="text-xs text-muted-foreground">
-          目前只有你一个人。邀请同事一起协作，或创建只读成员给外部顾问。
+          目前工作区仅你一人，可随时邀请同事加入协作或授予外部顾问只读权限。
         </p>
-      )}
+      ) : null}
 
-      {/* 邀请对话框 */}
       <InviteDialog
         open={inviting}
         onOpenChange={setInviting}
@@ -305,23 +291,22 @@ export function MemberSection() {
         }}
       />
 
-      {/* 邀请链接展示（token 只出现一次） */}
       <Dialog open={newInvite !== null} onOpenChange={(open) => !open && setNewInvite(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>邀请已创建</DialogTitle>
+            <DialogTitle>邀请链接已就绪</DialogTitle>
             <DialogDescription>
               {newInvite?.reused
-                ? '该邮箱已有未过期的邀请。由于安全原因，旧链接无法再次显示——如需新链接，请先撤销再重新邀请。'
-                : '把下面的链接发给对方。链接 7 天内有效，且只显示这一次。'}
+                ? '该邮箱已有未过期邀请；出于安全原因，旧链接无法再次明文查看。如需新链接请先撤销再重新邀请。'
+                : '将下方链接发给受邀成员，有效期 7 天且仅展示这一次。'}
             </DialogDescription>
           </DialogHeader>
-          {newInvite && !newInvite.reused && (
-            <div className="space-y-2 py-2">
-              <p className="text-xs text-muted-foreground">发送给 {newInvite.email}：</p>
+          {newInvite && !newInvite.reused ? (
+            <div className="space-y-2">
+              <p className="text-xs text-muted-foreground">发送至 {newInvite.email}：</p>
               <InviteLink token={newInvite.token} />
             </div>
-          )}
+          ) : null}
           <DialogFooter>
             <Button onClick={() => setNewInvite(null)}>完成</Button>
           </DialogFooter>
@@ -331,10 +316,8 @@ export function MemberSection() {
   );
 }
 
-/** 邀请链接展示与复制 */
 function InviteLink({ token }: { token: string }) {
   const [copied, setCopied] = useState(false);
-  // 链接基于当前站点：用 window.location.origin 而不是硬编码域名
   const link =
     typeof window !== 'undefined'
       ? `${window.location.origin}/accept-invite?token=${encodeURIComponent(token)}`
@@ -346,20 +329,18 @@ function InviteLink({ token }: { token: string }) {
       setCopied(true);
       setTimeout(() => setCopied(false), 3000);
     } catch {
-      // 非 HTTPS 时 clipboard 不可用：让用户手动选中
+      // 忽略剪贴板权限错误
     }
   };
 
   return (
-    <div className="flex items-center gap-2">
-      <code className="min-w-0 flex-1 break-all rounded bg-muted/60 px-2 py-1.5 font-mono text-[11px]">
-        {link}
-      </code>
-      <Button size="sm" variant="outline" onClick={() => void copy()}>
+    <div className="flex items-center gap-2 rounded-xl border border-border bg-surface/65 p-2.5">
+      <code className="min-w-0 flex-1 break-all font-mono text-[11px] text-foreground">{link}</code>
+      <Button size="sm" variant="outline" onClick={() => void copy()} className="shrink-0">
         {copied ? (
-          <Check className="mr-1 size-3 text-emerald-600" />
+          <Check className="size-3.5 text-[#1e6b45]" aria-hidden="true" />
         ) : (
-          <Copy className="mr-1 size-3" />
+          <Copy className="size-3.5" aria-hidden="true" />
         )}
         {copied ? '已复制' : '复制'}
       </Button>
@@ -404,15 +385,17 @@ function InviteDialog({
       <DialogContent>
         <form onSubmit={(event) => void handleSubmit(event)}>
           <DialogHeader>
-            <DialogTitle>邀请成员</DialogTitle>
+            <DialogTitle>邀请团队成员</DialogTitle>
             <DialogDescription>
-              对方通过邀请链接加入。只有所有者可以邀请其他所有者。
+              受邀者通过专属链接加入；所有者角色需在加入后由现有所有者单独授予。
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label htmlFor="invite-email">邮箱</Label>
+          <div className="space-y-4">
+            {error ? <ErrorState title="邀请失败" message={error} /> : null}
+
+            <div className="space-y-1.5">
+              <Label htmlFor="invite-email">受邀邮箱</Label>
               <Input
                 id="invite-email"
                 type="email"
@@ -424,14 +407,16 @@ function InviteDialog({
             </div>
 
             <fieldset className="space-y-2">
-              <legend className="text-sm font-medium">角色</legend>
+              <legend className="text-sm font-medium text-foreground">初始角色</legend>
               <div className="space-y-1.5">
                 {MEMBER_ROLES.filter((r) => r.value !== 'OWNER').map((r) => (
                   <label
                     key={r.value}
                     className={cn(
-                      'flex cursor-pointer items-start gap-2 rounded border px-2 py-1.5',
-                      role === r.value ? 'border-primary bg-primary/5' : 'border-border',
+                      'flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition-colors',
+                      role === r.value
+                        ? 'border-accent/60 bg-brand-50/70'
+                        : 'border-border bg-card hover:bg-surface/60',
                     )}
                   >
                     <input
@@ -439,26 +424,16 @@ function InviteDialog({
                       name="role"
                       checked={role === r.value}
                       onChange={() => setRole(r.value)}
-                      className="mt-0.5 size-3.5 shrink-0"
+                      className="mt-0.5 size-3.5 shrink-0 accent-accent"
                     />
                     <span className="text-xs">
-                      <span className="font-medium">{r.label}</span>
-                      <span className="block text-muted-foreground">{r.description}</span>
+                      <span className="font-semibold text-foreground">{r.label}</span>
+                      <span className="mt-0.5 block text-muted-foreground">{r.description}</span>
                     </span>
                   </label>
                 ))}
               </div>
-              <p className="text-[11px] text-muted-foreground">
-                所有者角色需要由现有所有者单独授予。
-              </p>
             </fieldset>
-
-            {error && (
-              <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 size-3 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
           </div>
 
           <DialogFooter>
@@ -466,7 +441,7 @@ function InviteDialog({
               取消
             </Button>
             <Button type="submit" disabled={!email.trim() || submitting}>
-              {submitting && <Spinner className="mr-2 size-4" />}
+              {submitting ? <Spinner size="sm" /> : null}
               发送邀请
             </Button>
           </DialogFooter>
@@ -476,21 +451,9 @@ function InviteDialog({
   );
 }
 
-function StatusBadge({ status }: { status: Member['status'] }) {
-  if (status === 'SUSPENDED') {
-    return (
-      <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] text-destructive">
-        已暂停
-      </span>
-    );
-  }
-  if (status === 'INVITED') {
-    return (
-      <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-600">
-        待接受
-      </span>
-    );
-  }
+function MemberStatusBadge({ status }: { status: Member['status'] }) {
+  if (status === 'SUSPENDED') return <Badge variant="destructive">已暂停</Badge>;
+  if (status === 'INVITED') return <Badge variant="warning">待接受</Badge>;
   return null;
 }
 

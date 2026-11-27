@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Badge,
   Button,
   Card,
   CardContent,
@@ -16,16 +17,10 @@ import {
   Spinner,
   useToast,
 } from '@orbit/ui';
-import {
-  AlertCircle,
-  CheckCircle2,
-  Clock,
-  FileText,
-  Receipt,
-  RefreshCw,
-  XCircle,
-} from 'lucide-react';
+import { ChevronDown, FileText, Receipt, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { ErrorState } from '@/components/error-state';
+import { PageHeader } from '@/components/page-header';
 import { toErrorMessage } from '@/lib/api-client';
 import {
   generateInvoice,
@@ -34,16 +29,6 @@ import {
   listInvoices,
 } from '@/lib/billing-api';
 
-/**
- * 账单页面。
- *
- * 设计决策：
- *   1. **未付总额置顶**：客户最关心「我还欠多少」，而不是账单条数。
- *   2. **明细默认折叠**：多数时候只看总额，对账时才展开——
- *      但展开后必须能逐项核对（这是账单的基本要求）。
- *   3. **先预演再出账**：手工出账提供 dryRun，让用户先看到金额再确认，
- *      避免误操作产生真实账单。
- */
 export default function BillingPage() {
   const toast = useToast();
   const [invoices, setInvoices] = useState<Invoice[] | null>(null);
@@ -67,85 +52,78 @@ export default function BillingPage() {
     void load();
   }, [load]);
 
-  if (error && invoices?.length === 0) {
-    return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            重试
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
-
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-lg font-semibold">账单</h1>
-          <p className="text-sm text-muted-foreground">
-            按自然月出账。账单一旦生成不可修改；金额口径见「用量」页说明。
-          </p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            刷新
-          </Button>
-          <Button size="sm" onClick={() => setShowGenerate(true)}>
-            <Receipt className="mr-2 size-4" />
-            生成账单
-          </Button>
-        </div>
-      </div>
+    <div className="editorial-enter space-y-6">
+      <PageHeader
+        eyebrow="Billing & Invoices"
+        title="账单管理"
+        description="按自然月汇总结算。账单一旦正式生成不可变更，手工出账支持先预演核对。"
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              刷新
+            </Button>
+            <Button size="sm" onClick={() => setShowGenerate(true)}>
+              <Receipt className="size-3.5" aria-hidden="true" />
+              生成账单
+            </Button>
+          </>
+        }
+      />
 
-      {/* 未付总额 */}
-      <Card>
-        <CardContent className="flex items-center justify-between p-4">
-          <div>
-            <p className="text-xs text-muted-foreground">待支付总额</p>
-            <p
-              className={cn(
-                'mt-1 font-mono text-2xl',
-                outstanding > 0 ? 'text-amber-600' : 'text-foreground',
-              )}
-            >
-              ${outstanding.toFixed(2)}
-            </p>
-          </div>
-          {outstanding > 0 && (
-            <span className="rounded bg-amber-500/10 px-2 py-1 text-xs text-amber-600">
-              有未结账单
-            </span>
-          )}
-        </CardContent>
-      </Card>
-
-      {invoices === null ? (
-        <div className="space-y-2">
-          <Skeleton className="h-20 w-full" />
-          <Skeleton className="h-20 w-full" />
-        </div>
-      ) : invoices.length === 0 ? (
-        <Card>
-          <CardContent className="p-8">
-            <EmptyState
-              icon={<FileText className="size-6" />}
-              title="还没有账单"
-              description="每月 1 日自动出上月账单；也可以点「生成账单」立即生成。"
-            />
-          </CardContent>
-        </Card>
+      {error && invoices?.length === 0 ? (
+        <ErrorState
+          variant="card"
+          title="加载账单失败"
+          message={error}
+          onRetry={() => void load()}
+        />
       ) : (
-        <ul className="space-y-3">
-          {invoices.map((invoice) => (
-            <InvoiceCard key={invoice.id} invoice={invoice} />
-          ))}
-        </ul>
+        <>
+          <Card className="bg-surface/65">
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 p-5 sm:p-6">
+              <div>
+                <p className="text-xs font-medium text-muted-foreground">当前待支付总额</p>
+                <p
+                  className={cn(
+                    'mt-1.5 font-mono text-3xl font-semibold tracking-[-0.02em] tabular-nums',
+                    outstanding > 0 ? 'text-accent' : 'text-foreground',
+                  )}
+                >
+                  ${outstanding.toFixed(2)}
+                </p>
+              </div>
+              {outstanding > 0 ? (
+                <Badge variant="warning">存在待结算账单</Badge>
+              ) : (
+                <Badge variant="success">账目已结清</Badge>
+              )}
+            </CardContent>
+          </Card>
+
+          {invoices === null ? (
+            <div className="space-y-3">
+              <Skeleton className="h-24 w-full rounded-card" />
+              <Skeleton className="h-24 w-full rounded-card" />
+            </div>
+          ) : invoices.length === 0 ? (
+            <Card className="border-dashed bg-surface/35 shadow-none">
+              <EmptyState
+                className="py-16"
+                icon={<FileText className="size-5" aria-hidden="true" />}
+                title="还没有历史账单"
+                description="系统每月 1 日自动结算上月用量；也可点击「生成账单」先预演并立即出账。"
+              />
+            </Card>
+          ) : (
+            <ul className="space-y-3">
+              {invoices.map((invoice) => (
+                <InvoiceCard key={invoice.id} invoice={invoice} />
+              ))}
+            </ul>
+          )}
+        </>
       )}
 
       <GenerateDialog
@@ -153,7 +131,7 @@ export default function BillingPage() {
         onOpenChange={setShowGenerate}
         onDone={async () => {
           await load();
-          toast.toast({ title: '账单已生成' });
+          toast.toast({ variant: 'success', title: '账单已生成' });
         }}
       />
     </div>
@@ -165,66 +143,79 @@ function InvoiceCard({ invoice }: { invoice: Invoice }) {
 
   return (
     <Card>
-      <CardContent className="p-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-sm font-medium">{invoice.number}</span>
+      <CardContent className="p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-sm font-semibold text-foreground">
+                {invoice.number}
+              </span>
               <InvoiceStatusBadge status={invoice.status} />
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               {formatPeriod(invoice.periodStart, invoice.periodEnd)}
-              {invoice.dueAt && ` · 到期 ${formatDate(invoice.dueAt)}`}
+              {invoice.dueAt ? ` · 到期 ${formatDate(invoice.dueAt)}` : ''}
             </p>
           </div>
 
-          <div className="text-right">
-            <p className="font-mono text-lg">${invoice.totalUsd.toFixed(2)}</p>
-            <button
+          <div className="flex items-center gap-4">
+            <p className="font-mono text-xl font-semibold tabular-nums text-foreground">
+              ${invoice.totalUsd.toFixed(2)}
+            </p>
+            <Button
               type="button"
+              variant="outline"
+              size="xs"
               onClick={() => setExpanded((prev) => !prev)}
-              className="text-xs text-primary hover:underline"
             >
-              {expanded ? '收起明细' : `查看明细（${invoice.lineItems.length} 项）`}
-            </button>
+              <span>{expanded ? '收起明细' : `明细 (${invoice.lineItems.length})`}</span>
+              <ChevronDown
+                className={cn('size-3.5 transition-transform', expanded && 'rotate-180')}
+                aria-hidden="true"
+              />
+            </Button>
           </div>
         </div>
 
-        {expanded && (
-          <div className="mt-3 space-y-2 border-t border-border pt-3">
+        {expanded ? (
+          <div className="mt-4 overflow-x-auto border-t border-border pt-4">
             <table className="w-full text-xs">
               <thead>
-                <tr className="text-muted-foreground">
-                  <th className="pb-1 text-left font-normal">项目</th>
-                  <th className="pb-1 text-right font-normal">金额</th>
+                <tr className="border-b border-border/80 text-muted-foreground">
+                  <th className="pb-2 text-left font-medium">计费项目</th>
+                  <th className="pb-2 text-right font-medium">金额 (USD)</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-border/50">
                 {invoice.lineItems.map((item, index) => (
                   <LineItemRow key={`${item.kind}-${index}`} item={item} />
                 ))}
               </tbody>
               <tfoot className="border-t border-border">
                 <tr>
-                  <td className="pt-1.5 text-muted-foreground">小计</td>
-                  <td className="pt-1.5 text-right font-mono">${invoice.subtotalUsd.toFixed(2)}</td>
+                  <td className="pt-2.5 text-muted-foreground">小计</td>
+                  <td className="pt-2.5 text-right font-mono tabular-nums">
+                    ${invoice.subtotalUsd.toFixed(2)}
+                  </td>
                 </tr>
-                {invoice.taxUsd > 0 && (
+                {invoice.taxUsd > 0 ? (
                   <tr>
-                    <td className="text-muted-foreground">税</td>
-                    <td className="text-right font-mono">${invoice.taxUsd.toFixed(2)}</td>
+                    <td className="pt-1 text-muted-foreground">税费</td>
+                    <td className="pt-1 text-right font-mono tabular-nums">
+                      ${invoice.taxUsd.toFixed(2)}
+                    </td>
                   </tr>
-                )}
+                ) : null}
                 <tr>
-                  <td className="pt-1 font-medium">合计</td>
-                  <td className="pt-1 text-right font-mono font-medium">
+                  <td className="pt-2 font-semibold text-foreground">账单合计</td>
+                  <td className="pt-2 text-right font-mono text-sm font-semibold tabular-nums text-foreground">
                     ${invoice.totalUsd.toFixed(2)}
                   </td>
                 </tr>
               </tfoot>
             </table>
           </div>
-        )}
+        ) : null}
       </CardContent>
     </Card>
   );
@@ -235,20 +226,20 @@ function LineItemRow({ item }: { item: InvoiceLineItem }) {
 
   return (
     <tr>
-      <td className="py-0.5 pr-2">
+      <td className="py-2 pr-3">
         <span className="text-foreground">{item.description}</span>
-        {item.details && (
-          <span className="ml-1 text-muted-foreground">
+        {item.details ? (
+          <span className="ml-2 font-mono text-[11px] text-muted-foreground">
             {Object.entries(item.details)
               .map(([key, value]) => `${key}=${String(value)}`)
               .join(', ')}
           </span>
-        )}
+        ) : null}
       </td>
       <td
         className={cn(
-          'py-0.5 text-right font-mono',
-          isDiscount ? 'text-emerald-600' : 'text-foreground',
+          'py-2 text-right font-mono tabular-nums',
+          isDiscount ? 'text-[#1e6b45]' : 'text-foreground',
         )}
       >
         {isDiscount ? `-$${Math.abs(item.amountUsd).toFixed(2)}` : `$${item.amountUsd.toFixed(2)}`}
@@ -258,33 +249,20 @@ function LineItemRow({ item }: { item: InvoiceLineItem }) {
 }
 
 function InvoiceStatusBadge({ status }: { status: Invoice['status'] }) {
-  const config = {
-    DRAFT: { label: '草稿', icon: Clock, className: 'bg-muted text-muted-foreground' },
-    OPEN: { label: '待支付', icon: Clock, className: 'bg-amber-500/10 text-amber-600' },
-    PAID: { label: '已支付', icon: CheckCircle2, className: 'bg-emerald-500/10 text-emerald-600' },
-    VOID: { label: '已作废', icon: XCircle, className: 'bg-muted text-muted-foreground' },
-    UNCOLLECTIBLE: {
-      label: '无法收回',
-      icon: AlertCircle,
-      className: 'bg-destructive/10 text-destructive',
-    },
-  }[status];
-
-  const Icon = config.icon;
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]',
-        config.className,
-      )}
-    >
-      <Icon className="size-3" />
-      {config.label}
-    </span>
-  );
+  switch (status) {
+    case 'PAID':
+      return <Badge variant="success">已支付</Badge>;
+    case 'OPEN':
+      return <Badge variant="warning">待支付</Badge>;
+    case 'UNCOLLECTIBLE':
+      return <Badge variant="destructive">无法收回</Badge>;
+    case 'VOID':
+      return <Badge variant="secondary">已作废</Badge>;
+    default:
+      return <Badge variant="secondary">草稿</Badge>;
+  }
 }
 
-/** 生成账单对话框：先预演，确认后再真正写入 */
 function GenerateDialog({
   open,
   onOpenChange,
@@ -314,7 +292,6 @@ function GenerateDialog({
     try {
       const result = await generateInvoice({ dryRun: true });
       if (result.created) {
-        // dryRun 不会 created；这条分支理论上不可达，但类型上要处理
         setPreview({ totalUsd: result.invoice.totalUsd, lineItems: result.invoice.lineItems });
       } else if (result.preview) {
         setPreview({ totalUsd: result.preview.totalUsd, lineItems: result.preview.lineItems });
@@ -359,31 +336,37 @@ function GenerateDialog({
         <DialogHeader>
           <DialogTitle>生成上月账单</DialogTitle>
           <DialogDescription>
-            先预演查看金额，确认后再写入。同一周期已出账时不会重复生成。
+            先执行「预演计算」核对费用明细，确认无误后再正式出账。同一周期不会重复生成。
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-3 py-4">
+        <div className="space-y-3">
+          {error ? <ErrorState title="操作失败" message={error} /> : null}
+
           {preview === null ? (
-            <p className="text-sm text-muted-foreground">
-              点击「预演」计算上月应付金额。预演不会写入任何数据。
-            </p>
+            <div className="rounded-xl border border-dashed border-border bg-surface/50 p-4 text-xs leading-relaxed text-muted-foreground">
+              点击下方「预演金额」模拟核算上个计费周期的应付账单，不会写入数据库。
+            </div>
           ) : preview.reason ? (
-            <p className="text-sm text-muted-foreground">{preview.reason}</p>
+            <div className="rounded-xl border border-border bg-surface/65 p-4 text-sm text-muted-foreground">
+              {preview.reason}
+            </div>
           ) : (
-            <div className="space-y-2">
-              <div className="rounded-md border border-border p-3">
-                <p className="text-xs text-muted-foreground">预计应付</p>
-                <p className="font-mono text-xl">${preview.totalUsd.toFixed(2)}</p>
+            <div className="space-y-3 rounded-xl border border-border bg-surface/65 p-4">
+              <div className="flex items-baseline justify-between border-b border-border pb-3">
+                <span className="text-xs text-muted-foreground">预计应付总额</span>
+                <span className="font-mono text-2xl font-semibold tabular-nums text-foreground">
+                  ${preview.totalUsd.toFixed(2)}
+                </span>
               </div>
-              <ul className="space-y-1 text-xs">
+              <ul className="space-y-1.5 text-xs">
                 {preview.lineItems.map((item, index) => (
                   <li
                     key={`${item.kind}-${index}`}
                     className="flex items-center justify-between gap-2"
                   >
                     <span className="truncate text-muted-foreground">{item.description}</span>
-                    <span className="shrink-0 font-mono">
+                    <span className="shrink-0 font-mono tabular-nums text-foreground">
                       {item.amountUsd < 0
                         ? `-$${Math.abs(item.amountUsd).toFixed(2)}`
                         : `$${item.amountUsd.toFixed(2)}`}
@@ -391,13 +374,6 @@ function GenerateDialog({
                   </li>
                 ))}
               </ul>
-            </div>
-          )}
-
-          {error && (
-            <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-              <AlertCircle className="mt-0.5 size-3 shrink-0" />
-              <span>{error}</span>
             </div>
           )}
         </div>
@@ -412,8 +388,8 @@ function GenerateDialog({
             disabled={busy !== null}
             onClick={() => void handlePreview()}
           >
-            {busy === 'preview' && <Spinner className="mr-2 size-3" />}
-            预演
+            {busy === 'preview' ? <Spinner size="sm" /> : null}
+            预演金额
           </Button>
           <Button
             type="button"
@@ -422,7 +398,7 @@ function GenerateDialog({
             }
             onClick={() => void handleCommit()}
           >
-            {busy === 'commit' && <Spinner className="mr-2 size-3" />}
+            {busy === 'commit' ? <Spinner size="sm" /> : null}
             确认生成
           </Button>
         </DialogFooter>

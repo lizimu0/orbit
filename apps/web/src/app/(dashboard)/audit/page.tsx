@@ -1,18 +1,20 @@
 'use client';
 
 import {
+  Badge,
   Button,
   Card,
   CardContent,
   cn,
   EmptyState,
   Input,
+  Label,
+  Select,
   Skeleton,
   Spinner,
   useToast,
 } from '@orbit/ui';
 import {
-  AlertCircle,
   AlertTriangle,
   ChevronRight,
   Download,
@@ -22,6 +24,8 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { ErrorState } from '@/components/error-state';
+import { PageHeader } from '@/components/page-header';
 import { toErrorMessage } from '@/lib/api-client';
 import {
   AUDIT_ACTIONS_FOR_FILTER,
@@ -33,23 +37,6 @@ import {
   RESOURCE_TYPE_LABELS,
 } from '@/lib/audit-api';
 
-/**
- * 审计日志页面。
- *
- * ── 设计要点 ──
- *
- * 1. **高危操作视觉突出**
- *    合规人员打开这个页面的首要目的是「有没有异常」。把「吊销密钥」
- *    「修改角色」「移除成员」做成显眼的标记，比一视同仁的列表有用得多。
- *
- * 2. **详情折叠**
- *    列表要能一屏看到多条。before/after 这类细节放在展开里。
- *
- * 3. **导出是主要出口**
- *    审计的实际消费方是合规团队与 Excel，所以导出按钮放在显眼位置，
- *    并且**导出遵循当前筛选条件**（用户筛出「最近 7 天的失败登录」后
- *    点导出，期望的正是这个子集）。
- */
 export default function AuditPage() {
   const toast = useToast();
   const [entries, setEntries] = useState<AuditEntry[] | null>(null);
@@ -58,17 +45,17 @@ export default function AuditPage() {
   const [exporting, setExporting] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
 
-  // 筛选条件
   const [action, setAction] = useState('');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+
+  const activeFilterCount = [action, from, to].filter(Boolean).length;
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
       const result = await listAuditLogs({
         ...(action ? { action } : {}),
-        // 日期选择器给的是 YYYY-MM-DD，需要转成 ISO datetime
         ...(from ? { from: new Date(`${from}T00:00:00`).toISOString() } : {}),
         ...(to ? { to: new Date(`${to}T23:59:59`).toISOString() } : {}),
         limit: 100,
@@ -93,7 +80,7 @@ export default function AuditPage() {
         ...(from ? { from: new Date(`${from}T00:00:00`).toISOString() } : {}),
         ...(to ? { to: new Date(`${to}T23:59:59`).toISOString() } : {}),
       });
-      toast.toast({ title: '导出已开始下载' });
+      toast.toast({ variant: 'success', title: 'CSV 导出已开始下载' });
     } catch (cause) {
       toast.toast({
         title: '导出失败',
@@ -105,73 +92,70 @@ export default function AuditPage() {
     }
   };
 
-  if (error) {
-    return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            重试
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
-
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-lg font-semibold">审计日志</h1>
-          <p className="text-sm text-muted-foreground">
-            安全相关操作的完整记录。日志为追加写入，不可修改或删除。
-          </p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => setShowFilters((prev) => !prev)}>
-            <Filter className="mr-2 size-4" />
-            筛选
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            刷新
-          </Button>
-          <Button size="sm" disabled={exporting} onClick={() => void handleExport()}>
-            {exporting ? <Spinner className="mr-2 size-4" /> : <Download className="mr-2 size-4" />}
-            导出 CSV
-          </Button>
-        </div>
-      </div>
+    <div className="editorial-enter space-y-6">
+      <PageHeader
+        eyebrow="Audit Trail"
+        title="审计日志"
+        description="安全敏感与组织变更操作按追加模式永久记录，支持按操作与日期区间筛选及 CSV 导出。"
+        badge={
+          entries && !error ? (
+            <Badge variant="secondary" className="font-mono tabular-nums">
+              共 {total} 条
+            </Badge>
+          ) : null
+        }
+        actions={
+          <>
+            <Button
+              variant={showFilters || activeFilterCount > 0 ? 'secondary' : 'outline'}
+              size="sm"
+              onClick={() => setShowFilters((prev) => !prev)}
+            >
+              <Filter className="size-3.5" aria-hidden="true" />
+              筛选{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              刷新
+            </Button>
+            <Button size="sm" disabled={exporting} onClick={() => void handleExport()}>
+              {exporting ? (
+                <Spinner size="sm" />
+              ) : (
+                <Download className="size-3.5" aria-hidden="true" />
+              )}
+              导出 CSV
+            </Button>
+          </>
+        }
+      />
 
-      {/* 筛选面板 */}
-      {showFilters && (
-        <Card>
-          <CardContent className="grid gap-3 p-4 sm:grid-cols-3">
-            <div className="space-y-1">
-              <label htmlFor="audit-action" className="text-xs text-muted-foreground">
+      {showFilters ? (
+        <Card className="bg-surface/60">
+          <CardContent className="grid gap-4 p-5 sm:grid-cols-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="audit-action" className="text-xs">
                 操作类型
-              </label>
-              <select
+              </Label>
+              <Select
                 id="audit-action"
                 value={action}
                 onChange={(event) => setAction(event.target.value)}
-                className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
               >
-                <option value="">全部</option>
+                <option value="">全部操作</option>
                 {AUDIT_ACTIONS_FOR_FILTER.map((item) => (
                   <option key={item.value} value={item.value}>
                     {item.label}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
 
-            <div className="space-y-1">
-              <label htmlFor="audit-from" className="text-xs text-muted-foreground">
+            <div className="space-y-1.5">
+              <Label htmlFor="audit-from" className="text-xs">
                 起始日期
-              </label>
+              </Label>
               <Input
                 id="audit-from"
                 type="date"
@@ -180,10 +164,10 @@ export default function AuditPage() {
               />
             </div>
 
-            <div className="space-y-1">
-              <label htmlFor="audit-to" className="text-xs text-muted-foreground">
+            <div className="space-y-1.5">
+              <Label htmlFor="audit-to" className="text-xs">
                 结束日期
-              </label>
+              </Label>
               <Input
                 id="audit-to"
                 type="date"
@@ -192,58 +176,66 @@ export default function AuditPage() {
               />
             </div>
 
-            {(action || from || to) && (
-              <div className="sm:col-span-3">
+            {activeFilterCount > 0 ? (
+              <div className="sm:col-span-3 flex justify-end">
                 <Button
                   variant="ghost"
-                  size="sm"
+                  size="xs"
                   onClick={() => {
                     setAction('');
                     setFrom('');
                     setTo('');
                   }}
                 >
-                  清除筛选
+                  清除全部筛选
                 </Button>
               </div>
-            )}
+            ) : null}
           </CardContent>
         </Card>
-      )}
+      ) : null}
 
-      {/* 统计 */}
-      <p className="text-xs text-muted-foreground">
-        共 {total} 条记录
-        {entries !== null && entries.length < total && `，显示最近 ${entries.length} 条`}
-      </p>
-
-      {/* 列表 */}
-      {entries === null ? (
-        <div className="space-y-2">
-          <Skeleton className="h-16 w-full" />
-          <Skeleton className="h-16 w-full" />
-          <Skeleton className="h-16 w-full" />
+      {error ? (
+        <ErrorState
+          variant="card"
+          title="加载审计日志失败"
+          message={error}
+          onRetry={() => void load()}
+        />
+      ) : entries === null ? (
+        <div className="space-y-2.5">
+          <Skeleton className="h-16 w-full rounded-card" />
+          <Skeleton className="h-16 w-full rounded-card" />
+          <Skeleton className="h-16 w-full rounded-card" />
         </div>
       ) : entries.length === 0 ? (
-        <Card>
-          <CardContent className="p-8">
-            <EmptyState
-              icon={<ScrollText className="size-6" />}
-              title="没有匹配的审计记录"
-              description={
-                action || from || to
-                  ? '试试放宽筛选条件。'
-                  : '执行登录、创建密钥、修改成员等操作后，记录会出现在这里。'
-              }
-            />
-          </CardContent>
+        <Card className="border-dashed bg-surface/35 shadow-none">
+          <EmptyState
+            className="py-16"
+            icon={<ScrollText className="size-5" aria-hidden="true" />}
+            title="没有匹配的审计记录"
+            description={
+              activeFilterCount > 0
+                ? '试试放宽操作类型或日期范围条件。'
+                : '登录、密钥创建、角色变更与出账等事件发生后会出现在这里。'
+            }
+          />
         </Card>
       ) : (
-        <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-          {entries.map((entry) => (
-            <AuditRow key={entry.id} entry={entry} />
-          ))}
-        </ul>
+        <div className="space-y-2">
+          {entries.length < total ? (
+            <p className="text-xs text-muted-foreground">
+              当前展示最近 {entries.length} 条（共 {total} 条，如需全量记录请使用导出 CSV）。
+            </p>
+          ) : null}
+          <Card className="overflow-hidden">
+            <ul className="divide-y divide-border">
+              {entries.map((entry) => (
+                <AuditRow key={entry.id} entry={entry} />
+              ))}
+            </ul>
+          </Card>
+        </div>
       )}
     </div>
   );
@@ -260,54 +252,52 @@ function AuditRow({ entry }: { entry: AuditEntry }) {
         type="button"
         onClick={() => hasDetail && setExpanded((prev) => !prev)}
         className={cn(
-          'flex w-full items-start gap-3 px-4 py-3 text-left transition-colors',
-          hasDetail && 'hover:bg-muted/50',
-          !hasDetail && 'cursor-default',
+          'flex w-full items-start gap-3.5 px-4 py-3.5 text-left transition-colors sm:px-5',
+          hasDetail ? 'hover:bg-surface/60' : 'cursor-default',
         )}
       >
         <RiskIcon risk={risk} />
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">{actionLabel(entry.action)}</span>
-            {risk === 'high' && (
-              <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] text-destructive">
-                高危
-              </span>
-            )}
-            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+            <span className="text-sm font-medium text-foreground">{actionLabel(entry.action)}</span>
+            {risk === 'high' ? <Badge variant="destructive">高危操作</Badge> : null}
+            {risk === 'medium' ? <Badge variant="warning">敏感变更</Badge> : null}
+            <Badge variant="outline">
               {RESOURCE_TYPE_LABELS[entry.resourceType] ?? entry.resourceType}
-            </span>
+            </Badge>
           </div>
 
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            {entry.actorName ?? entry.actorEmail ?? entry.actorType}
-            {entry.actorEmail && entry.actorName && ` (${entry.actorEmail})`}
-            {' · '}
-            {formatDateTime(entry.createdAt)}
-            {entry.ip && ` · ${entry.ip}`}
+          <p className="mt-1 text-xs text-muted-foreground">
+            <span>{entry.actorName ?? entry.actorEmail ?? entry.actorType}</span>
+            {entry.actorEmail && entry.actorName ? ` (${entry.actorEmail})` : ''}
+            <span> · {formatDateTime(entry.createdAt)}</span>
+            {entry.ip ? <span className="font-mono"> · {entry.ip}</span> : null}
           </p>
 
-          {expanded && hasDetail && (
-            <div className="mt-2 space-y-1.5">
-              {entry.before !== null && <DetailBlock label="变更前" value={entry.before} />}
-              {entry.after !== null && <DetailBlock label="变更后" value={entry.after} />}
-              {entry.userAgent && (
-                <p className="break-all text-[10px] text-muted-foreground">UA: {entry.userAgent}</p>
-              )}
-              <p className="font-mono text-[10px] text-muted-foreground">ID: {entry.id}</p>
+          {expanded && hasDetail ? (
+            <div className="mt-3 space-y-2.5">
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {entry.before !== null ? <DetailBlock label="变更前" value={entry.before} /> : null}
+                {entry.after !== null ? <DetailBlock label="变更后" value={entry.after} /> : null}
+              </div>
+              <div className="space-y-0.5 text-[11px] text-muted-foreground">
+                <p className="font-mono">ID: {entry.id}</p>
+                {entry.userAgent ? <p className="break-all">UA: {entry.userAgent}</p> : null}
+              </div>
             </div>
-          )}
+          ) : null}
         </div>
 
-        {hasDetail && (
+        {hasDetail ? (
           <ChevronRight
             className={cn(
               'mt-1 size-4 shrink-0 text-muted-foreground transition-transform',
               expanded && 'rotate-90',
             )}
+            aria-hidden="true"
           />
-        )}
+        ) : null}
       </button>
     </li>
   );
@@ -315,9 +305,11 @@ function AuditRow({ entry }: { entry: AuditEntry }) {
 
 function DetailBlock({ label, value }: { label: string; value: unknown }) {
   return (
-    <div>
-      <p className="text-[10px] font-medium text-muted-foreground">{label}</p>
-      <pre className="mt-0.5 max-h-32 overflow-auto rounded bg-muted/50 p-2 text-[10px] leading-relaxed">
+    <div className="overflow-hidden rounded-xl border border-border bg-surface/65">
+      <div className="border-b border-border/80 bg-muted/50 px-3 py-1.5 text-[11px] font-medium text-muted-foreground">
+        {label}
+      </div>
+      <pre className="soft-scrollbar max-h-40 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-foreground">
         {safeStringify(value)}
       </pre>
     </div>
@@ -326,12 +318,24 @@ function DetailBlock({ label, value }: { label: string; value: unknown }) {
 
 function RiskIcon({ risk }: { risk: 'low' | 'medium' | 'high' }) {
   if (risk === 'high') {
-    return <ShieldAlert className="mt-0.5 size-4 shrink-0 text-destructive" />;
+    return (
+      <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-[#fdeeec] text-destructive">
+        <ShieldAlert className="size-4" aria-hidden="true" />
+      </span>
+    );
   }
   if (risk === 'medium') {
-    return <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600" />;
+    return (
+      <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-[#fdf5e6] text-[#9a5b13]">
+        <AlertTriangle className="size-4" aria-hidden="true" />
+      </span>
+    );
   }
-  return <ScrollText className="mt-0.5 size-4 shrink-0 text-muted-foreground" />;
+  return (
+    <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-surface text-muted-foreground">
+      <ScrollText className="size-4" aria-hidden="true" />
+    </span>
+  );
 }
 
 function formatDateTime(iso: string): string {
@@ -342,7 +346,6 @@ function formatDateTime(iso: string): string {
   }
 }
 
-/** 安全序列化：审计的 before/after 是 JSONB，可能是任意结构 */
 function safeStringify(value: unknown): string {
   try {
     const json = JSON.stringify(value, null, 2);

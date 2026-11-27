@@ -12,7 +12,7 @@ import {
   Spinner,
 } from '@orbit/ui';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import type { FormEvent } from 'react';
 import { useState } from 'react';
 import { ErrorState } from '@/components/error-state';
@@ -20,10 +20,18 @@ import { apiClient, setAccessToken, toErrorMessage } from '@/lib/api-client';
 import { normalizeAuthSession } from '@/lib/api-types';
 import { registerSchema, toFieldErrors } from '@/lib/validation';
 
+function sanitizeNextPath(raw: string | null): string {
+  if (!raw?.startsWith('/') || raw.startsWith('//')) return '/dashboard';
+  return raw;
+}
+
 export function RegisterForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const nextPath = sanitizeNextPath(searchParams.get('next'));
+  const prefillEmail = searchParams.get('email') ?? '';
 
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(prefillEmail);
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [tenantName, setTenantName] = useState('');
@@ -52,7 +60,7 @@ export function RegisterForm() {
       };
       const data = await apiClient.post<unknown>('/auth/register', payload);
       setAccessToken(normalizeAuthSession(data).accessToken);
-      router.push('/dashboard');
+      router.push(nextPath as Parameters<typeof router.push>[0]);
       router.refresh();
     } catch (error) {
       setErrorMessage(toErrorMessage(error, '注册失败，请稍后重试'));
@@ -61,13 +69,19 @@ export function RegisterForm() {
   }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-xl">创建账号</CardTitle>
-        <CardDescription>注册即创建一个属于你的团队空间</CardDescription>
+    <Card className="border-border bg-card shadow-[0_12px_36px_-18px_rgba(25,24,21,0.12)]">
+      <CardHeader className="pb-5">
+        <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-accent">
+          Create Workspace
+        </p>
+        <CardTitle className="mt-1 font-serif text-2xl font-medium tracking-[-0.02em]">
+          创建工作空间
+        </CardTitle>
+        <CardDescription>注册账号并初始化一个属于你的团队空间</CardDescription>
       </CardHeader>
+
       <CardContent>
-        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+        <form onSubmit={handleSubmit} className="space-y-3.5" noValidate>
           {errorMessage ? <ErrorState title="注册失败" message={errorMessage} /> : null}
 
           <div className="space-y-1.5">
@@ -82,7 +96,7 @@ export function RegisterForm() {
               disabled={pending}
             />
             {fieldErrors.tenantName ? (
-              <p className="text-xs text-red-600">{fieldErrors.tenantName}</p>
+              <p className="text-xs text-destructive">{fieldErrors.tenantName}</p>
             ) : null}
           </div>
 
@@ -97,7 +111,9 @@ export function RegisterForm() {
               onChange={(event) => setName(event.target.value)}
               disabled={pending}
             />
-            {fieldErrors.name ? <p className="text-xs text-red-600">{fieldErrors.name}</p> : null}
+            {fieldErrors.name ? (
+              <p className="text-xs text-destructive">{fieldErrors.name}</p>
+            ) : null}
           </div>
 
           <div className="space-y-1.5">
@@ -113,7 +129,9 @@ export function RegisterForm() {
               aria-invalid={Boolean(fieldErrors.email)}
               disabled={pending}
             />
-            {fieldErrors.email ? <p className="text-xs text-red-600">{fieldErrors.email}</p> : null}
+            {fieldErrors.email ? (
+              <p className="text-xs text-destructive">{fieldErrors.email}</p>
+            ) : null}
           </div>
 
           <div className="space-y-1.5">
@@ -130,20 +148,20 @@ export function RegisterForm() {
               disabled={pending}
             />
             {fieldErrors.password ? (
-              <p className="text-xs text-red-600">{fieldErrors.password}</p>
+              <p className="text-xs text-destructive">{fieldErrors.password}</p>
             ) : null}
           </div>
 
-          <Button type="submit" className="w-full" disabled={pending}>
+          <Button type="submit" size="lg" className="mt-2 w-full" disabled={pending}>
             {pending ? <Spinner size="sm" /> : null}
-            {pending ? '创建中…' : '创建账号'}
+            {pending ? '创建中…' : '创建账号并进入'}
           </Button>
         </form>
 
-        <p className="mt-4 text-center text-xs text-muted-foreground">
+        <p className="mt-6 text-center text-xs text-muted-foreground">
           已有账号？
-          <Link href="/login" className="ml-1 font-medium text-brand-600 hover:underline">
-            去登录
+          <Link href="/login" className="ml-1 font-medium text-accent hover:underline">
+            直接登录
           </Link>
         </p>
       </CardContent>

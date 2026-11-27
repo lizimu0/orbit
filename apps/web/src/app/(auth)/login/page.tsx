@@ -9,7 +9,7 @@ export const metadata: Metadata = {
 export default function LoginPage() {
   // useSearchParams 需要 Suspense 边界，否则静态渲染阶段会报错
   return (
-    <Suspense fallback={<div className="h-80 animate-pulse rounded-card bg-muted" />}>
+    <Suspense fallback={<div className="h-96 animate-pulse rounded-panel bg-surface" />}>
       <LoginForm />
     </Suspense>
   );

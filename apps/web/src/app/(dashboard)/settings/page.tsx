@@ -1,10 +1,10 @@
 'use client';
 
 import {
+  Badge,
   Button,
   Card,
   CardContent,
-  cn,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -18,19 +18,10 @@ import {
   Spinner,
   useToast,
 } from '@orbit/ui';
-import {
-  AlertCircle,
-  Calendar,
-  CheckCircle2,
-  KeyRound,
-  Plus,
-  RefreshCw,
-  Trash2,
-  Users,
-  Webhook,
-  XCircle,
-} from 'lucide-react';
+import { Calendar, KeyRound, Plus, Trash2, Users, Webhook } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { ErrorState } from '@/components/error-state';
+import { PageHeader } from '@/components/page-header';
 import { SecretReveal } from '@/components/secret-reveal';
 import { MemberSection } from '@/components/settings/member-section';
 import { toErrorMessage } from '@/lib/api-client';
@@ -48,28 +39,20 @@ import {
   type WebhookEndpoint,
 } from '@/lib/credentials-api';
 
-/**
- * 设置页：API Key 与 Webhook 管理。
- *
- * 这两个功能共享同一个 UX 约束：密钥只显示一次。
- * 所以创建流程统一为「填表 → 展示密钥（强制确认）→ 回到列表」。
- */
 export default function SettingsPage() {
   const [tab, setTab] = useState<'members' | 'keys' | 'webhooks'>('members');
 
   return (
-    <div className="space-y-4">
-      <div>
-        <h1 className="text-lg font-semibold">设置</h1>
-        <p className="text-sm text-muted-foreground">
-          管理对外集成凭证。密钥只在创建时显示一次，请务必妥善保存。
-        </p>
-      </div>
+    <div className="editorial-enter space-y-6">
+      <PageHeader
+        eyebrow="Workspace Settings"
+        title="工作区设置"
+        description="管理团队成员权限、API 集成密钥与 Webhook 事件通知。密钥仅在创建时显示一次。"
+      />
 
-      {/* Tab 切换 */}
-      <div className="flex gap-1 border-b border-border">
+      <div className="inline-flex flex-wrap gap-1 rounded-xl border border-border bg-surface p-1">
         <TabButton active={tab === 'members'} onClick={() => setTab('members')} icon={Users}>
-          成员
+          成员与角色
         </TabButton>
         <TabButton active={tab === 'keys'} onClick={() => setTab('keys')} icon={KeyRound}>
           API Key
@@ -79,9 +62,9 @@ export default function SettingsPage() {
         </TabButton>
       </div>
 
-      {tab === 'members' && <MemberSection />}
-      {tab === 'keys' && <ApiKeySection />}
-      {tab === 'webhooks' && <WebhookSection />}
+      {tab === 'members' ? <MemberSection /> : null}
+      {tab === 'keys' ? <ApiKeySection /> : null}
+      {tab === 'webhooks' ? <WebhookSection /> : null}
     </div>
   );
 }
@@ -101,22 +84,17 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={cn(
-        'flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm transition-colors',
+      className={
         active
-          ? 'border-primary font-medium text-primary'
-          : 'border-transparent text-muted-foreground hover:text-foreground',
-      )}
+          ? 'inline-flex items-center gap-2 rounded-lg bg-card px-3.5 py-1.5 text-sm font-medium text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.06)]'
+          : 'inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground'
+      }
     >
-      <Icon className="size-4" />
+      <Icon className={active ? 'size-4 text-accent' : 'size-4'} aria-hidden="true" />
       {children}
     </button>
   );
 }
-
-// ---------------------------------------------------------------------------
-// API Key
-// ---------------------------------------------------------------------------
 
 function ApiKeySection() {
   const toast = useToast();
@@ -145,7 +123,7 @@ function ApiKeySection() {
     try {
       await revokeApiKey(key.id);
       await load();
-      toast.toast({ title: `密钥「${key.name}」已吊销` });
+      toast.toast({ variant: 'success', title: `密钥「${key.name}」已吊销` });
     } catch (cause) {
       toast.toast({
         title: '吊销失败',
@@ -157,11 +135,10 @@ function ApiKeySection() {
     }
   };
 
-  // 创建成功后展示密钥（替换整个列表视图）
   if (newSecret) {
     return (
       <Card>
-        <CardContent className="p-4">
+        <CardContent className="p-5 sm:p-6">
           <SecretReveal
             title="API Key 已创建"
             description={`名称：${newSecret.key.name}`}
@@ -183,92 +160,100 @@ function ApiKeySection() {
 
   if (error && keys?.length === 0) {
     return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            重试
-          </Button>
-        </CardContent>
-      </Card>
+      <ErrorState
+        variant="card"
+        title="加载 API Key 失败"
+        message={error}
+        onRetry={() => void load()}
+      />
     );
   }
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
-          用于外部系统调用接口。权限按需授予，遵循最小权限原则。
+          用于外部系统调用 Orbit API 与 SDK，建议按最小权限原则勾选作用域。
         </p>
         <Button size="sm" onClick={() => setCreating(true)}>
-          <Plus className="mr-2 size-4" />
+          <Plus className="size-4" aria-hidden="true" />
           新建密钥
         </Button>
       </div>
 
       {keys === null ? (
-        <div className="space-y-2">
-          <Skeleton className="h-16 w-full" />
-          <Skeleton className="h-16 w-full" />
+        <div className="space-y-2.5">
+          <Skeleton className="h-20 w-full rounded-card" />
+          <Skeleton className="h-20 w-full rounded-card" />
         </div>
       ) : keys.length === 0 ? (
-        <Card>
-          <CardContent className="p-8">
-            <EmptyState
-              icon={<KeyRound className="size-6" />}
-              title="还没有 API Key"
-              description="创建一个，让外部系统能调用你的 Agent 与知识库。"
-            />
-          </CardContent>
+        <Card className="border-dashed bg-surface/35 shadow-none">
+          <EmptyState
+            className="py-14"
+            icon={<KeyRound className="size-5" aria-hidden="true" />}
+            title="还没有 API Key"
+            description="创建一个集成密钥，供业务后端安全调用你的知识库与 Agent。"
+          />
         </Card>
       ) : (
-        <ul className="space-y-2">
+        <ul className="space-y-2.5">
           {keys.map((key) => (
             <li key={key.id}>
               <Card>
-                <CardContent className="flex flex-wrap items-center gap-3 p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium">{key.name}</span>
-                      <KeyStatusBadge status={key.status} />
+                <CardContent className="flex flex-wrap items-center gap-4 p-4 sm:p-5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-sm font-semibold text-foreground">
+                        {key.name}
+                      </span>
+                      <Badge variant={key.status === 'REVOKED' ? 'secondary' : 'success'}>
+                        {key.status === 'REVOKED' ? '已吊销' : '生效中'}
+                      </Badge>
+                      <code className="rounded-md border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                        {key.prefix}…
+                      </code>
                     </div>
-                    <p className="mt-0.5 font-mono text-xs text-muted-foreground">
-                      {key.prefix}…
-                      {key.scopes.length > 0 && (
-                        <span className="ml-2">权限：{key.scopes.join(', ')}</span>
-                      )}
-                    </p>
-                    <p className="mt-0.5 flex items-center gap-3 text-xs text-muted-foreground">
+
+                    {key.scopes.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {key.scopes.map((scope) => (
+                          <Badge key={scope} variant="outline" className="font-mono text-[10px]">
+                            {scope}
+                          </Badge>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    <p className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                       <span>创建于 {formatDate(key.createdAt)}</span>
                       <span>
                         {key.lastUsedAt ? `最近使用 ${formatDate(key.lastUsedAt)}` : '尚未使用'}
                       </span>
-                      {key.expiresAt && (
-                        <span className="flex items-center gap-0.5">
-                          <Calendar className="size-3" />
+                      {key.expiresAt ? (
+                        <span className="inline-flex items-center gap-1">
+                          <Calendar className="size-3" aria-hidden="true" />
                           {formatDate(key.expiresAt)} 过期
                         </span>
-                      )}
+                      ) : null}
                     </p>
                   </div>
 
-                  {key.status === 'ACTIVE' && (
+                  {key.status === 'ACTIVE' ? (
                     <Button
                       size="sm"
                       variant="outline"
                       disabled={revoking === key.id}
                       onClick={() => void handleRevoke(key)}
+                      className="text-destructive hover:border-[#f5cfcb] hover:bg-[#fef5f4]"
                     >
                       {revoking === key.id ? (
-                        <Spinner className="mr-1 size-3" />
+                        <Spinner size="sm" />
                       ) : (
-                        <Trash2 className="mr-1 size-3" />
+                        <Trash2 className="size-3.5" aria-hidden="true" />
                       )}
                       吊销
                     </Button>
-                  )}
+                  ) : null}
                 </CardContent>
               </Card>
             </li>
@@ -285,23 +270,6 @@ function ApiKeySection() {
         }}
       />
     </div>
-  );
-}
-
-function KeyStatusBadge({ status }: { status: ApiKeySummary['status'] }) {
-  if (status === 'REVOKED') {
-    return (
-      <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-        <XCircle className="size-3" />
-        已吊销
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600">
-      <CheckCircle2 className="size-3" />
-      生效中
-    </span>
   );
 }
 
@@ -353,52 +321,51 @@ function CreateKeyDialog({
           <DialogHeader>
             <DialogTitle>新建 API Key</DialogTitle>
             <DialogDescription>
-              权限留空表示授予全部默认权限。建议只勾选实际需要的。
+              权限留空表示授予全部默认权限；生产环境建议仅勾选必需的作用域。
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label htmlFor="key-name">名称</Label>
+          <div className="space-y-4">
+            {error ? <ErrorState title="创建失败" message={error} /> : null}
+
+            <div className="space-y-1.5">
+              <Label htmlFor="key-name">密钥名称</Label>
               <Input
                 id="key-name"
                 value={name}
                 onChange={(event) => setName(event.target.value)}
-                placeholder="如：生产环境后端"
+                placeholder="例如：生产环境后端服务"
                 autoFocus
               />
             </div>
 
             <fieldset className="space-y-2">
-              <legend className="text-sm font-medium">权限</legend>
-              <div className="space-y-1.5">
+              <legend className="text-sm font-medium text-foreground">访问权限</legend>
+              <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1 soft-scrollbar">
                 {API_KEY_SCOPES.map((scope) => (
                   <label
                     key={scope.value}
-                    className="flex cursor-pointer items-start gap-2 rounded px-1 py-0.5 hover:bg-muted/50"
+                    className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border bg-surface/40 p-2.5 transition-colors hover:bg-surface"
                   >
                     <input
                       type="checkbox"
                       checked={scopes.includes(scope.value)}
                       onChange={() => toggleScope(scope.value)}
-                      className="mt-0.5 size-3.5 shrink-0"
+                      className="mt-0.5 size-3.5 shrink-0 accent-accent"
                     />
                     <span className="text-xs">
-                      <span className="font-medium">{scope.label}</span>
-                      <span className="ml-1 font-mono text-muted-foreground">{scope.value}</span>
-                      <span className="block text-muted-foreground">{scope.description}</span>
+                      <span className="font-medium text-foreground">{scope.label}</span>
+                      <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                        {scope.value}
+                      </span>
+                      <span className="mt-0.5 block text-muted-foreground">
+                        {scope.description}
+                      </span>
                     </span>
                   </label>
                 ))}
               </div>
             </fieldset>
-
-            {error && (
-              <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 size-3 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
           </div>
 
           <DialogFooter>
@@ -406,8 +373,8 @@ function CreateKeyDialog({
               取消
             </Button>
             <Button type="submit" disabled={!name.trim() || submitting}>
-              {submitting && <Spinner className="mr-2 size-4" />}
-              创建
+              {submitting ? <Spinner size="sm" /> : null}
+              创建密钥
             </Button>
           </DialogFooter>
         </form>
@@ -415,10 +382,6 @@ function CreateKeyDialog({
     </Dialog>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Webhook
-// ---------------------------------------------------------------------------
 
 function WebhookSection() {
   const toast = useToast();
@@ -460,7 +423,7 @@ function WebhookSection() {
     try {
       await deleteWebhook(endpoint.id);
       await load();
-      toast.toast({ title: '已删除' });
+      toast.toast({ variant: 'success', title: 'Webhook 已删除' });
     } catch (cause) {
       toast.toast({
         title: '删除失败',
@@ -473,7 +436,7 @@ function WebhookSection() {
   if (newSecret) {
     return (
       <Card>
-        <CardContent className="p-4">
+        <CardContent className="p-5 sm:p-6">
           <SecretReveal
             title="Webhook 已创建"
             description={`接收地址：${newSecret.endpoint.url}`}
@@ -482,9 +445,8 @@ function WebhookSection() {
               '验签方式：\n' +
               '1. 从请求头 X-Orbit-Signature 取出 t 与 v1\n' +
               '2. 检查 |now - t| < 300 秒（防重放）\n' +
-              '3. 用本密钥对 `${t}.${rawBody}` 计算 HMAC-SHA256\n' +
-              '4. 与 v1 做常量时间比较\n\n' +
-              '注意：必须用**原始请求体字节**验签，不要先 JSON.parse 再 stringify（键序会变）。'
+              '3. 用本密钥对 `<t>.<rawBody>` 计算 HMAC-SHA256\n' +
+              '4. 与 v1 做常量时间比较（务必基于原始请求体字节验签）'
             }
             onAcknowledge={() => {
               setNewSecret(null);
@@ -498,80 +460,84 @@ function WebhookSection() {
 
   if (error && endpoints?.length === 0) {
     return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            重试
-          </Button>
-        </CardContent>
-      </Card>
+      <ErrorState
+        variant="card"
+        title="加载 Webhook 失败"
+        message={error}
+        onRetry={() => void load()}
+      />
     );
   }
 
   return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
-          异步任务完成时主动通知你的服务。失败会自动重试（指数退避）。
+          异步任务完成或到达配额阈值时主动推送签名通知，投递失败自动指数退避重试。
         </p>
         <Button size="sm" onClick={() => setCreating(true)}>
-          <Plus className="mr-2 size-4" />
+          <Plus className="size-4" aria-hidden="true" />
           新建 Webhook
         </Button>
       </div>
 
       {endpoints === null ? (
-        <div className="space-y-2">
-          <Skeleton className="h-16 w-full" />
-          <Skeleton className="h-16 w-full" />
+        <div className="space-y-2.5">
+          <Skeleton className="h-20 w-full rounded-card" />
+          <Skeleton className="h-20 w-full rounded-card" />
         </div>
       ) : endpoints.length === 0 ? (
-        <Card>
-          <CardContent className="p-8">
-            <EmptyState
-              icon={<Webhook className="size-6" />}
-              title="还没有 Webhook"
-              description="配置一个，Agent 运行结束后自动通知你的服务。"
-            />
-          </CardContent>
+        <Card className="border-dashed bg-surface/35 shadow-none">
+          <EmptyState
+            className="py-14"
+            icon={<Webhook className="size-5" aria-hidden="true" />}
+            title="还没有 Webhook 端点"
+            description="配置接收地址后，Agent 运行完成或文档完成索引时会自动触发通知。"
+          />
         </Card>
       ) : (
-        <ul className="space-y-2">
+        <ul className="space-y-2.5">
           {endpoints.map((endpoint) => (
             <li key={endpoint.id}>
               <Card>
-                <CardContent className="flex flex-wrap items-center gap-3 p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate font-mono text-xs">{endpoint.url}</span>
-                      {endpoint.isActive ? (
-                        <span className="shrink-0 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600">
-                          启用中
-                        </span>
-                      ) : (
-                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                          已停用
-                        </span>
-                      )}
+                <CardContent className="flex flex-wrap items-center gap-4 p-4 sm:p-5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate font-mono text-xs font-medium text-foreground">
+                        {endpoint.url}
+                      </span>
+                      <Badge variant={endpoint.isActive ? 'success' : 'secondary'}>
+                        {endpoint.isActive ? '启用中' : '已停用'}
+                      </Badge>
                     </div>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {endpoint.events.length > 0
-                        ? `订阅：${endpoint.events.join(', ')}`
-                        : '订阅全部事件'}
-                      {' · '}
-                      创建于 {formatDate(endpoint.createdAt)}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {endpoint.events.length > 0 ? (
+                        endpoint.events.map((ev) => (
+                          <Badge key={ev} variant="outline" className="font-mono text-[10px]">
+                            {ev}
+                          </Badge>
+                        ))
+                      ) : (
+                        <span className="text-xs text-muted-foreground">订阅全部事件</span>
+                      )}
+                      <span className="text-xs text-muted-foreground">
+                        · 创建于 {formatDate(endpoint.createdAt)}
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="flex gap-1">
-                    <Button size="sm" variant="ghost" onClick={() => void handleToggle(endpoint)}>
+                  <div className="flex items-center gap-1.5">
+                    <Button size="sm" variant="outline" onClick={() => void handleToggle(endpoint)}>
                       {endpoint.isActive ? '停用' : '启用'}
                     </Button>
-                    <Button size="sm" variant="outline" onClick={() => void handleDelete(endpoint)}>
-                      <Trash2 className="size-3" />
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label="删除 Webhook"
+                      onClick={() => void handleDelete(endpoint)}
+                      className="text-muted-foreground hover:text-destructive"
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
                     </Button>
                   </div>
                 </CardContent>
@@ -635,12 +601,14 @@ function CreateWebhookDialog({
           <DialogHeader>
             <DialogTitle>新建 Webhook</DialogTitle>
             <DialogDescription>
-              必须使用 https（localhost 除外）。事件留空表示订阅全部。
+              接收端必须使用 HTTPS（localhost 开发环境除外）。未勾选事件时默认订阅全部。
             </DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
+          <div className="space-y-4">
+            {error ? <ErrorState title="创建失败" message={error} /> : null}
+
+            <div className="space-y-1.5">
               <Label htmlFor="webhook-url">接收地址</Label>
               <Input
                 id="webhook-url"
@@ -652,10 +620,13 @@ function CreateWebhookDialog({
             </div>
 
             <fieldset className="space-y-2">
-              <legend className="text-sm font-medium">订阅事件</legend>
-              <div className="space-y-1">
+              <legend className="text-sm font-medium text-foreground">订阅事件</legend>
+              <div className="space-y-1.5">
                 {WEBHOOK_EVENTS.map((event) => (
-                  <label key={event.value} className="flex cursor-pointer items-center gap-2 px-1">
+                  <label
+                    key={event.value}
+                    className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-border bg-surface/40 px-3 py-2 text-xs transition-colors hover:bg-surface"
+                  >
                     <input
                       type="checkbox"
                       checked={events.includes(event.value)}
@@ -666,26 +637,19 @@ function CreateWebhookDialog({
                             : [...prev, event.value],
                         )
                       }
-                      className="size-3.5 shrink-0"
+                      className="size-3.5 shrink-0 accent-accent"
                     />
-                    <span className="text-xs">
-                      {event.label}
-                      <span className="ml-1 font-mono text-muted-foreground">{event.value}</span>
+                    <span className="font-medium text-foreground">{event.label}</span>
+                    <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                      {event.value}
                     </span>
                   </label>
                 ))}
               </div>
-              {events.length === 0 && (
-                <p className="text-xs text-muted-foreground">未勾选 = 订阅全部事件</p>
-              )}
+              {events.length === 0 ? (
+                <p className="text-xs text-muted-foreground">未勾选任何事件 = 订阅全部事件</p>
+              ) : null}
             </fieldset>
-
-            {error && (
-              <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 size-3 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
           </div>
 
           <DialogFooter>
@@ -693,8 +657,8 @@ function CreateWebhookDialog({
               取消
             </Button>
             <Button type="submit" disabled={!url.trim() || submitting}>
-              {submitting && <Spinner className="mr-2 size-4" />}
-              创建
+              {submitting ? <Spinner size="sm" /> : null}
+              创建端点
             </Button>
           </DialogFooter>
         </form>

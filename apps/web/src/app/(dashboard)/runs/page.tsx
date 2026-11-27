@@ -1,66 +1,85 @@
 'use client';
 
-import { Button, Card, CardContent, cn, EmptyState, Skeleton, Spinner, useToast } from '@orbit/ui';
 import {
-  AlertCircle,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  cn,
+  EmptyState,
+  Input,
+  Skeleton,
+  Spinner,
+  useToast,
+} from '@orbit/ui';
+import {
+  ArrowLeft,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   ListChecks,
   PauseCircle,
   RefreshCw,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ErrorState } from '@/components/error-state';
+import { PageHeader } from '@/components/page-header';
 import { approveRun, getRun, listRuns, type RunDetail, type RunSummary } from '@/lib/agent-api';
 import { toErrorMessage } from '@/lib/api-client';
 
-/**
- * 运行记录页。
- *
- * 两种视图：
- *   1. 列表（无 ?runId）—— 最近的运行，含状态、耗时、成本
- *   2. 详情（?runId=xxx）—— 每步的输入输出、token、成本
- *
- * 为什么用 query 参数而不是路由段：
- *   列表与详情共享「从列表点进详情再返回」的语境，
- *   query 参数让浏览器后退按钮自然工作，也不需要两个页面文件。
- *
- * 轮询策略：只在存在非终态运行时轮询，到终态自动停（避免空转打接口）。
- */
+type StatusFilter = 'ALL' | RunDetail['status'];
+
+const STATUS_FILTERS: ReadonlyArray<{ value: StatusFilter; label: string }> = [
+  { value: 'ALL', label: '全部' },
+  { value: 'RUNNING', label: '执行中' },
+  { value: 'AWAITING_APPROVAL', label: '待审批' },
+  { value: 'SUCCEEDED', label: '已完成' },
+  { value: 'FAILED', label: '失败' },
+];
+
 export default function RunsPage() {
   const [runId, setRunId] = useState<string | null>(null);
 
-  // 从 URL 读取 runId（不用 useSearchParams：它在静态导出时要求 Suspense 边界）
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    setRunId(params.get('runId'));
+    const syncFromUrl = () => {
+      const params = new URLSearchParams(window.location.search);
+      setRunId(params.get('runId'));
+    };
+    syncFromUrl();
+    window.addEventListener('popstate', syncFromUrl);
+    return () => window.removeEventListener('popstate', syncFromUrl);
   }, []);
 
+  const openRun = (id: string) => {
+    window.history.pushState({}, '', `/runs?runId=${encodeURIComponent(id)}`);
+    setRunId(id);
+  };
+
+  const backToList = () => {
+    window.history.pushState({}, '', '/runs');
+    setRunId(null);
+  };
+
   return runId ? (
-    <RunDetailView
-      runId={runId}
-      onBack={() => {
-        window.history.pushState({}, '', '/runs');
-        setRunId(null);
-      }}
-    />
+    <RunDetailView runId={runId} onBack={backToList} />
   ) : (
-    <RunListView onOpen={(id) => setRunId(id)} />
+    <RunListView onOpen={openRun} />
   );
 }
-
-// ---------------------------------------------------------------------------
-// 列表
-// ---------------------------------------------------------------------------
 
 function RunListView({ onOpen }: { onOpen: (runId: string) => void }) {
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<StatusFilter>('ALL');
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      const result = await listRuns({ limit: 30 });
+      const result = await listRuns({ limit: 40 });
       setRuns(result.items);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载运行记录失败'));
@@ -72,7 +91,6 @@ function RunListView({ onOpen }: { onOpen: (runId: string) => void }) {
     void load();
   }, [load]);
 
-  // 有非终态运行时轮询
   useEffect(() => {
     const pending = runs?.some((run) => run.status === 'QUEUED' || run.status === 'RUNNING');
     if (!pending) return;
@@ -83,104 +101,132 @@ function RunListView({ onOpen }: { onOpen: (runId: string) => void }) {
     return () => clearInterval(timer);
   }, [runs, load]);
 
-  if (error && runs?.length === 0) {
-    return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={() => void load()}>
-            <RefreshCw className="mr-2 size-4" />
-            重试
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
+  const filteredRuns = useMemo(() => {
+    if (!runs) return [];
+    if (filter === 'ALL') return runs;
+    return runs.filter((run) => run.status === filter);
+  }, [runs, filter]);
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold">运行记录</h1>
-          <p className="text-sm text-muted-foreground">
-            每次执行的步骤耗时、token 消耗与成本。点击查看详情。
-          </p>
-        </div>
-        <Button variant="outline" size="sm" onClick={() => void load()}>
-          <RefreshCw className="mr-2 size-4" />
-          刷新
-        </Button>
-      </div>
+    <div className="editorial-enter space-y-6">
+      <PageHeader
+        eyebrow="Execution Runs"
+        title="运行记录"
+        description="追踪每次 Agent 执行的节点轨迹、输入输出、耗时与 Token 成本。"
+        badge={
+          runs && !error ? (
+            <Badge variant="secondary" className="font-mono tabular-nums">
+              {runs.length} 条记录
+            </Badge>
+          ) : null
+        }
+        actions={
+          <Button variant="outline" size="sm" onClick={() => void load()}>
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            刷新
+          </Button>
+        }
+      />
 
-      {runs === null ? (
-        <div className="space-y-2">
-          <Skeleton className="h-14 w-full" />
-          <Skeleton className="h-14 w-full" />
-          <Skeleton className="h-14 w-full" />
-        </div>
-      ) : runs.length === 0 ? (
-        <Card>
-          <CardContent className="p-8">
-            <EmptyState
-              icon={<ListChecks className="size-6" />}
-              title="还没有运行记录"
-              description="在「Agent」页面运行一次，记录就会出现在这里。"
-            />
-          </CardContent>
-        </Card>
+      {error && runs?.length === 0 ? (
+        <ErrorState
+          variant="card"
+          title="加载运行记录失败"
+          message={error}
+          onRetry={() => void load()}
+        />
       ) : (
-        <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-          {runs.map((run) => (
-            <li key={run.id}>
-              <button
-                type="button"
-                onClick={() => onOpen(run.id)}
-                className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/50"
-              >
-                <StatusIcon status={run.status} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-sm font-medium">
-                      {run.agentName ?? '（无 Agent）'}
-                    </span>
-                    {run.status === 'AWAITING_APPROVAL' && (
-                      <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-600">
-                        待审批
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    {formatTime(run.createdAt)}
-                    {run.latencyMs !== null && ` · ${formatDuration(run.latencyMs)}`}
-                    {` · ${run.inputTokens + run.outputTokens} tokens`}
-                    {run.costUsd > 0 && ` · $${run.costUsd.toFixed(6)}`}
-                  </p>
-                  {run.errorMessage && (
-                    <p className="mt-0.5 truncate text-xs text-destructive">{run.errorMessage}</p>
+        <>
+          {runs && runs.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {STATUS_FILTERS.map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  onClick={() => setFilter(item.value)}
+                  className={cn(
+                    'rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+                    filter === item.value
+                      ? 'border-ink bg-ink text-[#faf9f5]'
+                      : 'border-border bg-card text-muted-foreground hover:border-border-strong hover:text-foreground',
                   )}
-                </div>
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {run.id.slice(0, 8)}…
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {runs === null ? (
+            <div className="space-y-2.5">
+              <Skeleton className="h-16 w-full rounded-card" />
+              <Skeleton className="h-16 w-full rounded-card" />
+              <Skeleton className="h-16 w-full rounded-card" />
+            </div>
+          ) : filteredRuns.length === 0 ? (
+            <Card className="border-dashed bg-surface/35 shadow-none">
+              <EmptyState
+                className="py-16"
+                icon={<ListChecks className="size-5" aria-hidden="true" />}
+                title={runs.length === 0 ? '还没有运行记录' : '没有符合当前状态的运行'}
+                description={
+                  runs.length === 0
+                    ? '在「Agent」页面触发一次执行，详细轨迹会实时同步到这里。'
+                    : '切换到其他状态或刷新重试。'
+                }
+              />
+            </Card>
+          ) : (
+            <Card className="overflow-hidden">
+              <ul className="divide-y divide-border">
+                {filteredRuns.map((run) => (
+                  <li key={run.id}>
+                    <button
+                      type="button"
+                      onClick={() => onOpen(run.id)}
+                      className="flex w-full items-center gap-3.5 px-4 py-3.5 text-left transition-colors hover:bg-surface/65 sm:px-5"
+                    >
+                      <StatusIcon status={run.status} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {run.agentName ?? '未命名 Agent'}
+                          </span>
+                          <RunStatusBadge status={run.status} />
+                        </div>
+                        <p className="mt-1 truncate font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {formatTime(run.createdAt)}
+                          {run.latencyMs !== null ? ` · ${formatDuration(run.latencyMs)}` : ''}
+                          {` · ${run.inputTokens + run.outputTokens} tokens`}
+                          {run.costUsd > 0 ? ` · $${run.costUsd.toFixed(6)}` : ''}
+                        </p>
+                        {run.errorMessage ? (
+                          <p className="mt-1 truncate text-xs text-destructive">
+                            {run.errorMessage}
+                          </p>
+                        ) : null}
+                      </div>
+                      <span className="hidden shrink-0 rounded-md border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline">
+                        {run.id.slice(0, 10)}…
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+        </>
       )}
     </div>
   );
 }
-
-// ---------------------------------------------------------------------------
-// 详情
-// ---------------------------------------------------------------------------
 
 function RunDetailView({ runId, onBack }: { runId: string; onBack: () => void }) {
   const toast = useToast();
   const [run, setRun] = useState<RunDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deciding, setDeciding] = useState(false);
+  const [comment, setComment] = useState('');
 
   const load = useCallback(async (): Promise<RunDetail | null> => {
     setError(null);
@@ -198,7 +244,6 @@ function RunDetailView({ runId, onBack }: { runId: string; onBack: () => void })
     void load();
   }, [load]);
 
-  // 非终态时轮询
   useEffect(() => {
     const pending = run !== null && (run.status === 'QUEUED' || run.status === 'RUNNING');
     if (!pending) return;
@@ -212,10 +257,16 @@ function RunDetailView({ runId, onBack }: { runId: string; onBack: () => void })
   const handleDecision = async (decision: 'approve' | 'reject'): Promise<void> => {
     setDeciding(true);
     try {
-      await approveRun({ runId, decision });
-      toast.toast({
-        title: decision === 'approve' ? '已通过，运行将继续' : '已拒绝，运行已终止',
+      await approveRun({
+        runId,
+        decision,
+        ...(comment.trim() ? { comment: comment.trim() } : {}),
       });
+      toast.toast({
+        variant: 'success',
+        title: decision === 'approve' ? '已批准，运行将继续执行' : '已拒绝，运行已终止',
+      });
+      setComment('');
       await load();
     } catch (cause) {
       toast.toast({
@@ -230,23 +281,31 @@ function RunDetailView({ runId, onBack }: { runId: string; onBack: () => void })
 
   if (error) {
     return (
-      <Card>
-        <CardContent className="flex flex-col items-center gap-3 p-8 text-center">
-          <AlertCircle className="size-8 text-destructive" />
-          <p className="text-sm text-muted-foreground">{error}</p>
-          <Button variant="outline" size="sm" onClick={onBack}>
-            返回列表
-          </Button>
-        </CardContent>
-      </Card>
+      <div className="editorial-enter space-y-4">
+        <Button variant="ghost" size="sm" onClick={onBack}>
+          <ArrowLeft className="size-4" aria-hidden="true" />
+          返回运行列表
+        </Button>
+        <ErrorState
+          variant="card"
+          title="加载运行详情失败"
+          message={error}
+          onRetry={() => void load()}
+        />
+      </div>
     );
   }
 
   if (!run) {
     return (
-      <div className="space-y-3">
-        <Skeleton className="h-24 w-full" />
-        <Skeleton className="h-40 w-full" />
+      <div className="space-y-4">
+        <Skeleton className="h-8 w-36" />
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {[0, 1, 2, 3].map((i) => (
+            <Skeleton key={i} className="h-20 w-full rounded-card" />
+          ))}
+        </div>
+        <Skeleton className="h-64 w-full rounded-card" />
       </div>
     );
   }
@@ -254,159 +313,254 @@ function RunDetailView({ runId, onBack }: { runId: string; onBack: () => void })
   const isPending = run.status === 'QUEUED' || run.status === 'RUNNING';
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-3">
-          <Button variant="ghost" size="sm" onClick={onBack}>
-            ← 返回
-          </Button>
-          <div>
-            <div className="flex items-center gap-2">
+    <div className="editorial-enter space-y-6">
+      <div className="space-y-3 border-b border-border/80 pb-5">
+        <Button variant="ghost" size="xs" onClick={onBack} className="-ml-2 text-muted-foreground">
+          <ArrowLeft className="size-3.5" aria-hidden="true" />
+          返回运行列表
+        </Button>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2.5">
               <StatusIcon status={run.status} />
-              <h1 className="text-lg font-semibold">{statusLabel(run.status)}</h1>
-              {isPending && <Spinner className="size-3" />}
+              <h1 className="text-2xl font-semibold tracking-[-0.02em] text-foreground">
+                {statusLabel(run.status)}
+              </h1>
+              <RunStatusBadge status={run.status} />
+              {isPending ? <Spinner size="sm" /> : null}
             </div>
-            <p className="text-xs text-muted-foreground">
-              {run.id} · 开始于 {formatTime(run.createdAt)}
+            <p className="font-mono text-xs text-muted-foreground">
+              {run.id} · 创建于 {formatTime(run.createdAt)}
             </p>
           </div>
         </div>
-
-        {run.status === 'AWAITING_APPROVAL' && (
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={deciding}
-              onClick={() => void handleDecision('reject')}
-            >
-              拒绝
-            </Button>
-            <Button size="sm" disabled={deciding} onClick={() => void handleDecision('approve')}>
-              {deciding && <Spinner className="mr-2 size-3" />}
-              通过并继续
-            </Button>
-          </div>
-        )}
       </div>
 
-      {/* 概览指标 */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <MetricCard label="输入 tokens" value={String(run.inputTokens)} />
-        <MetricCard label="输出 tokens" value={String(run.outputTokens)} />
-        <MetricCard label="成本" value={`$${run.costUsd.toFixed(6)}`} />
+      {/* 待审批操作横幅 */}
+      {run.status === 'AWAITING_APPROVAL' ? (
+        <Card className="border-[#f3dfb5] bg-[#fdf5e6]/80 shadow-none">
+          <CardContent className="space-y-3 p-5">
+            <div className="flex items-start gap-2.5 text-[#8a5010]">
+              <PauseCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <div>
+                <p className="text-sm font-semibold">工作流正在等待人工审批</p>
+                <p className="mt-0.5 text-xs leading-relaxed opacity-90">
+                  该运行命中了审批节点，请核对已执行步骤与输出后决定放行或终止。
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <Input
+                value={comment}
+                onChange={(event) => setComment(event.target.value)}
+                placeholder="审批备注（选填）"
+                disabled={deciding}
+                className="h-9 bg-card text-xs sm:flex-1"
+              />
+              <div className="flex shrink-0 gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={deciding}
+                  onClick={() => void handleDecision('reject')}
+                >
+                  拒绝并终止
+                </Button>
+                <Button
+                  size="sm"
+                  variant="accent"
+                  disabled={deciding}
+                  onClick={() => void handleDecision('approve')}
+                >
+                  {deciding ? <Spinner size="sm" /> : null}
+                  通过并继续
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {/* 四格指标 */}
+      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4">
+        <MetricCard label="输入 Tokens" value={String(run.inputTokens)} />
+        <MetricCard label="输出 Tokens" value={String(run.outputTokens)} />
+        <MetricCard label="本次成本" value={`$${run.costUsd.toFixed(6)}`} />
         <MetricCard
-          label="耗时"
+          label="执行耗时"
           value={run.latencyMs !== null ? formatDuration(run.latencyMs) : '—'}
         />
       </div>
 
-      {run.errorMessage && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          <AlertCircle className="mt-0.5 size-4 shrink-0" />
-          <div>
-            {run.errorCode && <p className="font-mono text-xs">{run.errorCode}</p>}
-            <p>{run.errorMessage}</p>
-          </div>
-        </div>
-      )}
+      {run.errorMessage ? (
+        <ErrorState
+          title={run.errorCode ? `执行异常 (${run.errorCode})` : '执行异常'}
+          message={run.errorMessage}
+        />
+      ) : null}
 
       {/* 步骤时间线 */}
       <Card>
-        <CardContent className="p-4">
-          <h2 className="mb-3 text-sm font-medium">执行步骤（{run.steps?.length ?? 0}）</h2>
-
+        <CardHeader className="pb-3">
+          <CardTitle>执行步骤时间线（{run.steps?.length ?? 0}）</CardTitle>
+        </CardHeader>
+        <CardContent>
           {run.steps && run.steps.length > 0 ? (
-            <ol className="space-y-3">
+            <ol className="space-y-4">
               {run.steps.map((step, index) => (
                 <li key={`${step.nodeId}-${index}`} className="relative pl-6">
-                  {/* 时间线竖线与节点 */}
-                  <span className="absolute left-0 top-1.5 size-3 rounded-full border-2 border-border bg-background" />
-                  {index < (run.steps?.length ?? 0) - 1 && (
-                    <span className="absolute left-[5px] top-5 h-full w-0.5 bg-border" />
-                  )}
+                  <span className="absolute left-0 top-1.5 size-3 rounded-full border-2 border-accent bg-card" />
+                  {index < (run.steps?.length ?? 0) - 1 ? (
+                    <span className="absolute left-[5px] top-5 h-[calc(100%+0.5rem)] w-px bg-border" />
+                  ) : null}
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-sm">{step.nodeId}</span>
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                      {step.kind}
-                    </span>
-                    <StepStatus status={step.status} />
-                    {step.latencyMs !== null && (
-                      <span className="text-xs text-muted-foreground">
-                        {formatDuration(step.latencyMs)}
+                  <div className="rounded-xl border border-border bg-surface/45 p-3.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-sm font-medium text-foreground">
+                        {step.nodeId}
                       </span>
-                    )}
-                    {(step.inputTokens > 0 || step.outputTokens > 0) && (
-                      <span className="text-xs text-muted-foreground">
-                        {step.inputTokens + step.outputTokens} tokens
+                      <Badge variant="outline" className="font-mono">
+                        {step.kind}
+                      </Badge>
+                      <StepStatus status={step.status} />
+                      <span className="ml-auto flex flex-wrap gap-3 font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {step.latencyMs !== null ? (
+                          <span>{formatDuration(step.latencyMs)}</span>
+                        ) : null}
+                        {step.inputTokens > 0 || step.outputTokens > 0 ? (
+                          <span>{step.inputTokens + step.outputTokens} tokens</span>
+                        ) : null}
+                        {step.costUsd > 0 ? <span>${step.costUsd.toFixed(6)}</span> : null}
                       </span>
-                    )}
-                    {step.costUsd > 0 && (
-                      <span className="text-xs text-muted-foreground">
-                        ${step.costUsd.toFixed(6)}
-                      </span>
-                    )}
+                    </div>
+
+                    {step.errorMessage ? (
+                      <p className="mt-2 text-xs text-destructive">{step.errorMessage}</p>
+                    ) : null}
+
+                    {step.output !== null && step.output !== undefined ? (
+                      <details className="mt-2.5">
+                        <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                          查看节点输出
+                        </summary>
+                        <JsonBlock value={step.output} />
+                      </details>
+                    ) : null}
                   </div>
-
-                  {step.errorMessage && (
-                    <p className="mt-1 text-xs text-destructive">{step.errorMessage}</p>
-                  )}
-
-                  {step.output !== null && step.output !== undefined && (
-                    <details className="mt-1">
-                      <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-                        查看输出
-                      </summary>
-                      <pre className="mt-1 max-h-48 overflow-auto rounded bg-muted/50 p-2 text-[11px] leading-relaxed">
-                        {safeStringify(step.output)}
-                      </pre>
-                    </details>
-                  )}
                 </li>
               ))}
             </ol>
           ) : (
-            <p className="text-sm text-muted-foreground">暂无步骤记录。</p>
+            <p className="py-4 text-sm text-muted-foreground">暂无步骤记录。</p>
           )}
         </CardContent>
       </Card>
 
-      {run.output !== null && run.output !== undefined && (
+      {run.output !== null && run.output !== undefined ? (
         <Card>
-          <CardContent className="p-4">
-            <h2 className="mb-2 text-sm font-medium">最终输出</h2>
-            <pre className="max-h-72 overflow-auto rounded bg-muted/50 p-2 text-[11px] leading-relaxed">
-              {safeStringify(run.output)}
-            </pre>
+          <CardHeader className="pb-3">
+            <CardTitle>最终输出</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <JsonBlock value={run.output} maxHeightClass="max-h-80" />
           </CardContent>
         </Card>
-      )}
+      ) : null}
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// 辅助
-// ---------------------------------------------------------------------------
+function JsonBlock({
+  value,
+  maxHeightClass = 'max-h-52',
+}: {
+  value: unknown;
+  maxHeightClass?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const formatted = safeStringify(value);
+
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(formatted);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // 忽略剪贴板权限受限
+    }
+  };
+
+  return (
+    <div className="relative mt-2 overflow-hidden rounded-xl border border-border bg-card">
+      <button
+        type="button"
+        onClick={() => void copy()}
+        className="absolute right-2.5 top-2 inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+      >
+        {copied ? (
+          <>
+            <Check className="size-3 text-[#1e6b45]" aria-hidden="true" />
+            已复制
+          </>
+        ) : (
+          <>
+            <Copy className="size-3" aria-hidden="true" />
+            复制
+          </>
+        )}
+      </button>
+      <pre
+        className={cn(
+          'soft-scrollbar overflow-auto p-3.5 pr-20 font-mono text-[11px] leading-relaxed text-foreground',
+          maxHeightClass,
+        )}
+      >
+        {formatted}
+      </pre>
+    </div>
+  );
+}
 
 function MetricCard({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg border border-border bg-card p-3">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-1 font-mono text-sm">{value}</p>
-    </div>
+    <Card>
+      <CardContent className="p-4">
+        <p className="text-xs text-muted-foreground">{label}</p>
+        <p className="mt-1.5 font-mono text-lg font-semibold tabular-nums text-foreground">
+          {value}
+        </p>
+      </CardContent>
+    </Card>
   );
+}
+
+function RunStatusBadge({ status }: { status: RunDetail['status'] }) {
+  switch (status) {
+    case 'SUCCEEDED':
+      return <Badge variant="success">已完成</Badge>;
+    case 'RUNNING':
+      return <Badge variant="info">执行中</Badge>;
+    case 'AWAITING_APPROVAL':
+      return <Badge variant="warning">待审批</Badge>;
+    case 'FAILED':
+      return <Badge variant="destructive">失败</Badge>;
+    case 'CANCELLED':
+      return <Badge variant="secondary">已取消</Badge>;
+    default:
+      return <Badge variant="secondary">排队中</Badge>;
+  }
 }
 
 function StatusIcon({ status }: { status: string }) {
   const config = {
     QUEUED: { icon: Clock, className: 'text-muted-foreground' },
-    RUNNING: { icon: Spinner, className: 'text-primary' },
-    SUCCEEDED: { icon: CheckCircle2, className: 'text-emerald-600' },
+    RUNNING: { icon: Spinner, className: 'text-slate-accent' },
+    SUCCEEDED: { icon: CheckCircle2, className: 'text-[#1e6b45]' },
     FAILED: { icon: XCircle, className: 'text-destructive' },
     CANCELLED: { icon: XCircle, className: 'text-muted-foreground' },
-    AWAITING_APPROVAL: { icon: PauseCircle, className: 'text-amber-600' },
+    AWAITING_APPROVAL: { icon: PauseCircle, className: 'text-[#9a5b13]' },
   }[status] ?? { icon: Clock, className: 'text-muted-foreground' };
 
   const Icon = config.icon;
@@ -414,18 +568,9 @@ function StatusIcon({ status }: { status: string }) {
 }
 
 function StepStatus({ status }: { status: string }) {
-  const className =
-    status === 'SUCCEEDED'
-      ? 'bg-emerald-500/10 text-emerald-600'
-      : status === 'FAILED'
-        ? 'bg-destructive/10 text-destructive'
-        : 'bg-muted text-muted-foreground';
-
-  return (
-    <span className={cn('rounded px-1.5 py-0.5 text-[10px]', className)}>
-      {status === 'SUCCEEDED' ? '成功' : status === 'FAILED' ? '失败' : status}
-    </span>
-  );
+  if (status === 'SUCCEEDED') return <Badge variant="success">成功</Badge>;
+  if (status === 'FAILED') return <Badge variant="destructive">失败</Badge>;
+  return <Badge variant="secondary">{status}</Badge>;
 }
 
 function statusLabel(status: RunDetail['status']): string {
@@ -435,13 +580,13 @@ function statusLabel(status: RunDetail['status']): string {
     case 'RUNNING':
       return '执行中';
     case 'SUCCEEDED':
-      return '已完成';
+      return '运行已完成';
     case 'FAILED':
-      return '失败';
+      return '运行失败';
     case 'CANCELLED':
       return '已取消';
     case 'AWAITING_APPROVAL':
-      return '等待审批';
+      return '等待人工审批';
     default:
       return status;
   }
@@ -461,7 +606,6 @@ function formatDuration(ms: number): string {
   return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`;
 }
 
-/** 安全序列化：循环引用/超大对象不该让页面崩溃 */
 function safeStringify(value: unknown): string {
   try {
     const json = JSON.stringify(value, null, 2);

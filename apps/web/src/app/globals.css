@@ -1,59 +1,60 @@
 @import "tailwindcss";
 
-/* @orbit/ui 通过 workspace 软链在 node_modules 里，Tailwind v4 的自动扫描会跳过 node_modules，
-   必须显式声明源码目录，否则组件内用到的工具类会被摇掉。 */
 @source "../../../../packages/ui/src";
 
-/* =============================================================================
-   设计 token（Tailwind v4 CSS-first）
-   - 品牌色：靛蓝系，用于主按钮 / 链接 / 强调
-   - 语义色：background / foreground / surface / muted / border / ring
-   - 圆角与字体：与 @orbit/ui 组件里的 rounded-card、rounded-panel、font-sans 对应
-   ============================================================================= */
 @theme {
-  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans:
+    "Inter", "SF Pro Text", "Segoe UI Variable Text", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif:
+    "Newsreader", "Georgia", "Charter", "Noto Serif SC", "Source Han Serif SC", "Songti SC",
+    "STSong", serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", ui-monospace, Consolas, monospace;
 
-  --color-brand-50: #eef2ff;
-  --color-brand-100: #e0e7ff;
-  --color-brand-200: #c7d2fe;
-  --color-brand-300: #a5b4fc;
-  --color-brand-400: #818cf8;
-  --color-brand-500: #6366f1;
-  --color-brand-600: #4f46e5;
-  --color-brand-700: #4338ca;
-  --color-brand-800: #3730a3;
-  --color-brand-900: #312e81;
+  --color-brand-50: #fdf5f1;
+  --color-brand-100: #f9e7de;
+  --color-brand-200: #f2cbb9;
+  --color-brand-300: #e5a689;
+  --color-brand-400: #d8815d;
+  --color-brand-500: #c96442;
+  --color-brand-600: #ae4f30;
+  --color-brand-700: #8e3e25;
+  --color-brand-800: #743421;
+  --color-brand-900: #5f2c1e;
 
-  --color-background: #ffffff;
-  --color-foreground: #0f172a;
-  --color-surface: #f8fafc;
-  --color-muted: #f1f5f9;
-  --color-muted-foreground: #64748b;
-  --color-border: #e2e8f0;
-  --color-ring: #6366f1;
-
-  /* 语义色：页面层（apps/web）大量使用，必须与 @orbit/ui 的设计语言对齐。
-     缺这些 token 时 Tailwind 会静默丢掉对应工具类，
-     表现是「按钮没有主色、危险提示与普通文字同色」——很难发现有错。
-     TODO: 应把这些下沉到 @orbit/ui 的共享样式，避免每个 app 各定义一份。 */
-  --color-primary: #4f46e5;
-  --color-primary-foreground: #ffffff;
-  --color-secondary: #f1f5f9;
-  --color-secondary-foreground: #0f172a;
-  --color-accent: #eef2ff;
-  --color-accent-foreground: #312e81;
-  --color-destructive: #dc2626;
-  --color-destructive-foreground: #ffffff;
+  --color-background: #faf9f5;
+  --color-foreground: #191815;
+  --color-surface: #f4f1ea;
   --color-card: #ffffff;
-  --color-card-foreground: #0f172a;
+  --color-card-foreground: #191815;
   --color-popover: #ffffff;
-  --color-popover-foreground: #0f172a;
-  --color-input: #e2e8f0;
+  --color-popover-foreground: #191815;
+  --color-muted: #efece4;
+  --color-muted-foreground: #6e6a61;
+  --color-border: #e6e2d8;
+  --color-border-strong: #d5cfc2;
+  --color-input: #ddd7ca;
+  --color-ring: #c96442;
+
+  --color-primary: #1c1a17;
+  --color-primary-foreground: #faf9f5;
+  --color-secondary: #efece4;
+  --color-secondary-foreground: #191815;
+  --color-accent: #c96442;
+  --color-accent-foreground: #ffffff;
+  --color-accent-soft: #f9ede7;
+  --color-accent-soft-foreground: #9a4326;
+  --color-slate-accent: #2f5d8c;
+  --color-slate-soft: #eef3f8;
+
+  --color-ink: #1c1a17;
+  --color-paper: #f4f1ea;
+  --color-destructive: #c43e32;
+  --color-destructive-foreground: #ffffff;
 
   --radius-card: 0.875rem;
-  --radius-panel: 1rem;
-  --radius-md: 0.5rem;
+  --radius-panel: 1.125rem;
+  --radius-md: 0.625rem;
   --radius-sm: 0.375rem;
 }
 
@@ -67,21 +68,101 @@
     background-color: var(--color-background);
     color: var(--color-foreground);
     text-rendering: optimizeLegibility;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   ::selection {
     background-color: var(--color-brand-100);
+    color: var(--color-brand-900);
   }
 
-  /* 默认边框色统一到 token，避免各处重复写 border-* */
   *,
   ::after,
   ::before {
     border-color: var(--color-border);
   }
+
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--color-accent) 45%, transparent);
+    outline-offset: 2px;
+  }
 }
 
-/* Radix 浮层入场动画：只动 opacity，避免覆盖内容区自身的居中位移 */
+.soft-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(110, 106, 97, 0.28) transparent;
+}
+
+.soft-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.soft-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.soft-scrollbar::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background-color: rgba(110, 106, 97, 0.24);
+}
+
+.soft-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(110, 106, 97, 0.4);
+}
+
+.editorial-enter {
+  animation: editorial-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.mobile-nav-panel {
+  animation: mobile-nav-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+[data-orbit-menu][data-state="open"] {
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin);
+  animation: menu-enter 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-orbit-overlay][data-state="open"],
+[data-orbit-content][data-state="open"] {
+  animation: orbit-fade-in 160ms ease-out;
+}
+
+@keyframes editorial-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes menu-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes orbit-fade-in {
   from {
     opacity: 0;
@@ -91,7 +172,25 @@
   }
 }
 
-[data-orbit-overlay][data-state="open"],
-[data-orbit-content][data-state="open"] {
-  animation: orbit-fade-in 160ms ease-out;
+@keyframes mobile-nav-enter {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    scroll-behavior: auto;
+    transition-duration: 0.01ms;
+  }
 }

@@ -35,9 +35,9 @@ export function useToast(): ToastContextValue {
 }
 
 const VARIANT_CLASSES: Record<ToastVariant, string> = {
-  default: 'border-border bg-background text-foreground',
-  success: 'border-emerald-200 bg-emerald-50 text-emerald-900',
-  error: 'border-red-200 bg-red-50 text-red-900',
+  default: 'border-border bg-card text-foreground',
+  success: 'border-[#cbe6d6] bg-[#f4fbf7] text-[#185437]',
+  error: 'border-[#f5cfcb] bg-[#fef5f4] text-[#9c2f24]',
 };
 
 /** 最多同时保留的 toast 数量，超出时挤掉最旧的 */
@@ -112,8 +112,8 @@ export function ToastProvider({ children }: ToastProviderProps) {
               key={item.id}
               role="status"
               className={cn(
-                'pointer-events-auto flex w-full max-w-sm items-start gap-3 rounded-lg border p-3',
-                'shadow-lg',
+                'pointer-events-auto flex w-full max-w-sm items-start gap-3 rounded-xl border p-3.5',
+                'shadow-[0_12px_32px_rgba(25,24,21,0.1)]',
                 VARIANT_CLASSES[variant],
               )}
             >
@@ -126,14 +126,14 @@ export function ToastProvider({ children }: ToastProviderProps) {
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium">{item.title}</p>
                 {item.description ? (
-                  <p className="mt-0.5 text-xs opacity-80">{item.description}</p>
+                  <p className="mt-0.5 text-xs opacity-85">{item.description}</p>
                 ) : null}
               </div>
               <button
                 type="button"
                 onClick={() => dismiss(item.id)}
                 aria-label="关闭提示"
-                className="rounded p-0.5 opacity-60 transition-opacity hover:opacity-100"
+                className="rounded-md p-0.5 opacity-60 transition-opacity hover:opacity-100"
               >
                 <X className="size-3.5" aria-hidden="true" />
               </button>

@@ -20,12 +20,18 @@ import { apiClient, setAccessToken, toErrorMessage } from '@/lib/api-client';
 import { normalizeAuthSession } from '@/lib/api-types';
 import { loginSchema, toFieldErrors } from '@/lib/validation';
 
+function sanitizeNextPath(raw: string | null): string {
+  if (!raw?.startsWith('/') || raw.startsWith('//')) return '/dashboard';
+  return raw;
+}
+
 export function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextPath = searchParams.get('next') ?? '/dashboard';
+  const nextPath = sanitizeNextPath(searchParams.get('next'));
+  const prefillEmail = searchParams.get('email') ?? '';
 
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(prefillEmail);
   const [password, setPassword] = useState('');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -45,10 +51,8 @@ export function LoginForm() {
 
     try {
       const data = await apiClient.post<unknown>('/auth/login', parsed.data);
-      // cookie 由后端 set，这里只把 accessToken 放进内存供显式头使用
       setAccessToken(normalizeAuthSession(data).accessToken);
-      router.push(nextPath);
-      // 让 RSC 重新取一次身份（cookie 已更新）
+      router.push(nextPath as Parameters<typeof router.push>[0]);
       router.refresh();
     } catch (error) {
       setErrorMessage(toErrorMessage(error, '登录失败，请检查邮箱与密码'));
@@ -57,11 +61,15 @@ export function LoginForm() {
   }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-xl">登录 Orbit</CardTitle>
-        <CardDescription>使用邮箱和密码进入控制台</CardDescription>
+    <Card className="border-border bg-card shadow-[0_12px_36px_-18px_rgba(25,24,21,0.12)]">
+      <CardHeader className="pb-5">
+        <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-accent">Sign In</p>
+        <CardTitle className="mt-1 font-serif text-2xl font-medium tracking-[-0.02em]">
+          欢迎回到 Orbit
+        </CardTitle>
+        <CardDescription>登录工作空间，继续构建你的知识库与智能体</CardDescription>
       </CardHeader>
+
       <CardContent>
         <form onSubmit={handleSubmit} className="space-y-4" noValidate>
           {errorMessage ? <ErrorState title="登录失败" message={errorMessage} /> : null}
@@ -79,7 +87,9 @@ export function LoginForm() {
               aria-invalid={Boolean(fieldErrors.email)}
               disabled={pending}
             />
-            {fieldErrors.email ? <p className="text-xs text-red-600">{fieldErrors.email}</p> : null}
+            {fieldErrors.email ? (
+              <p className="text-xs text-destructive">{fieldErrors.email}</p>
+            ) : null}
           </div>
 
           <div className="space-y-1.5">
@@ -96,20 +106,20 @@ export function LoginForm() {
               disabled={pending}
             />
             {fieldErrors.password ? (
-              <p className="text-xs text-red-600">{fieldErrors.password}</p>
+              <p className="text-xs text-destructive">{fieldErrors.password}</p>
             ) : null}
           </div>
 
-          <Button type="submit" className="w-full" disabled={pending}>
+          <Button type="submit" size="lg" className="mt-1 w-full" disabled={pending}>
             {pending ? <Spinner size="sm" /> : null}
             {pending ? '登录中…' : '登录'}
           </Button>
         </form>
 
-        <p className="mt-4 text-center text-xs text-muted-foreground">
+        <p className="mt-6 text-center text-xs text-muted-foreground">
           还没有账号？
-          <Link href="/register" className="ml-1 font-medium text-brand-600 hover:underline">
-            免费注册
+          <Link href="/register" className="ml-1 font-medium text-accent hover:underline">
+            免费创建工作空间
           </Link>
         </p>
       </CardContent>
