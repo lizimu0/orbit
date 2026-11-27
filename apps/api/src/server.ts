@@ -10,6 +10,7 @@ import {
 import type { Logger } from 'pino';
 import { env } from './lib/env.js';
 import { logger } from './lib/logger.js';
+import { adminRoutes } from './modules/admin/routes.js';
 import { approvalRoutes } from './modules/agents/approval-routes.js';
 import { agentRoutes } from './modules/agents/routes.js';
 import { apiKeyRoutes } from './modules/api-keys/routes.js';
@@ -105,6 +106,7 @@ export async function buildServer(): Promise<OrbitServer> {
       await scope.register(approvalRoutes);
       await scope.register(billingRoutes);
       await scope.register(auditRoutes);
+      await scope.register(adminRoutes);
       await scope.register(memberRoutes);
       await scope.register(invitationRoutes);
       await scope.register(knowledgeBaseRoutes);

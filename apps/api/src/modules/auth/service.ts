@@ -417,6 +417,8 @@ export interface MeResult {
     name: string | null;
     avatarUrl: string | null;
     locale: string;
+    /** 平台管理员标记；前端据此显示管理端入口（后端仍有独立鉴权） */
+    isPlatformAdmin: boolean;
   };
   tenants: Array<{
     id: string;
@@ -432,7 +434,15 @@ export async function me(userId: string, activeTenantId?: string): Promise<MeRes
   const [user, tenants] = await Promise.all([
     prisma.user.findUnique({
       where: { id: userId },
-      select: { id: true, email: true, name: true, avatarUrl: true, locale: true },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        avatarUrl: true,
+        locale: true,
+        // 管理端入口依赖此字段：前端据此决定是否显示 /admin 链接
+        isPlatformAdmin: true,
+      },
     }),
     listUserTenants(userId),
   ]);

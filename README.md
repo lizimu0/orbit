@@ -72,7 +72,7 @@ pnpm smoke --api https://api.example.com
 apps/
   api/       Fastify 服务：REST + SSE，38 个路由
   worker/    BullMQ 消费者：文档处理 / Agent / Webhook / 汇总 / 出账
-  web/       Next.js 前端：14 个页面
+  web/       Next.js 前端：20 个页面
 
 packages/
   config/    环境变量校验（fail-fast）+ 常量

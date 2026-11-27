@@ -95,6 +95,14 @@ export const meResponseSchema = z.object({
     name: z.string().nullable(),
     avatarUrl: z.string().nullable(),
     locale: z.string(),
+    /**
+     * 平台管理员标记。
+     *
+     * 前端用它决定是否显示「管理端」入口。
+     * 注意这只是 UX —— 真正的权限校验在后端每个 /v1/admin/* 路由上，
+     * 前端隐藏入口不等于安全边界。
+     */
+    isPlatformAdmin: z.boolean(),
   }),
   tenants: z.array(tenantSummarySchema),
   activeTenantId: z.string().nullable(),
