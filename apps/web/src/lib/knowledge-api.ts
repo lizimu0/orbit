@@ -1,7 +1,7 @@
 'use client';
 
 import type { KnowledgeBase } from '@orbit/contracts';
-import { request } from './api-client';
+import { request, tenantHeaders } from './api-client';
 import { API_BASE_URL } from './env';
 
 /**
@@ -91,6 +91,7 @@ export async function uploadDocument(params: {
       method: 'POST',
       body: form,
       credentials: 'include',
+      headers: tenantHeaders(),
       // 不设 content-type：浏览器会带上 multipart boundary
     },
   );

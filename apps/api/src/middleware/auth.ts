@@ -1,5 +1,6 @@
+import { API_KEY_SCOPES, type ApiKeyScope } from '@orbit/contracts';
 import { hashToken } from '@orbit/crypto';
-import { prisma } from '@orbit/db';
+import { withBypass, withTenant } from '@orbit/db';
 import type { FastifyRequest, preHandlerHookHandler } from 'fastify';
 import { setContextIdentity } from '../lib/context.js';
 import { readAccessToken } from '../lib/cookies.js';
@@ -49,8 +50,6 @@ export function looksLikeApiKey(token: string): boolean {
  */
 // 单一来源在 @orbit/contracts：与 API 入参校验、前端下拉同源。
 // 这里 re-export 保持既有调用方不变，同时本地 import 供本文件类型使用。
-import { API_KEY_SCOPES, type ApiKeyScope } from '@orbit/contracts';
-
 export { API_KEY_SCOPES, type ApiKeyScope };
 
 /** 空 scopes 视为「拥有全部默认权限」——创建时若未指定就用这个语义 */
@@ -97,42 +96,30 @@ interface ApiKeyAuthResult {
   projectId: string | null;
   scopes: string[];
   keyId: string;
-  keyName: string;
 }
 
 /**
  * 校验 API Key。
  *
- * 注意这里用 `prisma` 而非 `withTenant`：
- *   此刻还不知道 tenantId（要从这一行读出来），所以没有租户上下文可用。
- *   但 api_keys 表**启用了 RLS**，裸查询会返回空——
- *   所以必须用 `withBypass`，且查询条件限定在「按 keyHash 精确匹配」，
- *   不提供任何按租户列举的入口。
- *
- * 这是全仓库第 3 处合法 bypass，理由与 identity.ts 相同：
- * 「用凭据反查身份」发生在拿到租户上下文之前。
+ * 按凭据哈希反查身份发生在建立租户上下文之前。这次 RLS 绕过只查询匹配的密钥及其租户状态。
  */
 async function verifyApiKey(token: string): Promise<ApiKeyAuthResult | null> {
   const keyHash = hashToken(token);
 
-  let row: Array<{
-    id: string;
-    tenant_id: string;
-    project_id: string | null;
-    name: string;
-    scopes: string[];
-    status: string;
-    expires_at: Date | null;
-  }>;
-
-  try {
-    row = await prisma.$queryRaw<typeof row>`
-      SELECT id, tenant_id, project_id, name, scopes, status::text AS status, expires_at
-      FROM api_keys
-      WHERE key_hash = ${keyHash}
-      LIMIT 1
-    `;
-  } catch (error) {
+  const key = await withBypass((tx) =>
+    tx.apiKey.findUnique({
+      where: { keyHash },
+      select: {
+        id: true,
+        tenantId: true,
+        projectId: true,
+        scopes: true,
+        status: true,
+        expiresAt: true,
+        tenant: { select: { status: true } },
+      },
+    }),
+  ).catch((error: unknown) => {
     // 数据库不可用 ≠ 密钥无效。
     // 若统一按 401 处理，集成方会以为是自己密钥错了，反复排查方向；
     // 按 503 处理能让它正确判断「服务端故障，稍后重试」。
@@ -146,41 +133,51 @@ async function verifyApiKey(token: string): Promise<ApiKeyAuthResult | null> {
     throw new ServiceUnavailableError('认证服务暂时不可用，请稍后重试', {
       reason: 'auth_backend_unavailable',
     });
-  }
+  });
 
-  const key = row[0];
   if (!key) return null;
 
   if (key.status !== 'ACTIVE') {
     throw new UnauthorizedError('API Key 已吊销', { reason: 'api_key_revoked' });
   }
-  if (key.expires_at && key.expires_at.getTime() <= Date.now()) {
+  if (key.expiresAt && key.expiresAt.getTime() <= Date.now()) {
     throw new UnauthorizedError('API Key 已过期', { reason: 'api_key_expired' });
   }
 
   // 租户可能被停用：密钥有效但租户不能用了
-  const tenant = await prisma.tenant.findUnique({
-    where: { id: key.tenant_id },
-    select: { status: true },
-  });
-  if (tenant?.status !== 'ACTIVE') {
+  if (key.tenant.status !== 'ACTIVE') {
     throw new ForbiddenError('该 API Key 所属租户已停用', { reason: 'tenant_suspended' });
   }
 
   if (shouldTouchLastUsed(key.id)) {
     // 尽力而为：失败不影响请求
-    void prisma.apiKey
-      .update({ where: { id: key.id }, data: { lastUsedAt: new Date() } })
-      .catch(() => undefined);
+    const { id, tenantId } = key;
+    void withTenant(tenantId, (tx) =>
+      tx.apiKey.updateMany({
+        where: { id, tenantId, status: 'ACTIVE' },
+        data: { lastUsedAt: new Date() },
+      }),
+    ).catch(() => undefined);
   }
 
   return {
-    tenantId: key.tenant_id,
-    projectId: key.project_id,
-    scopes: key.scopes ?? [],
+    tenantId: key.tenantId,
+    projectId: key.projectId,
+    scopes: key.scopes,
     keyId: key.id,
-    keyName: key.name,
   };
+}
+
+function setApiKeyIdentity(request: FastifyRequest, apiKey: ApiKeyAuthResult): void {
+  request.auth = {
+    userId: `apikey:${apiKey.keyId}`,
+    tenantId: apiKey.tenantId,
+    apiKeyId: apiKey.keyId,
+  };
+  request.tenantId = apiKey.tenantId;
+  request.apiKeyScopes = apiKey.scopes;
+  if (apiKey.projectId !== null) request.apiKeyProjectId = apiKey.projectId;
+  setContextIdentity({ userId: request.auth.userId, tenantId: apiKey.tenantId });
 }
 
 // ---------------------------------------------------------------------------
@@ -208,19 +205,7 @@ export const authenticate: preHandlerHookHandler = async (request: FastifyReques
       throw new UnauthorizedError('API Key 无效', { reason: 'api_key_invalid' });
     }
 
-    // API Key 自带租户，不需要 resolveTenant
-    request.auth = {
-      userId: `apikey:${apiKey.keyId}`,
-      tenantId: apiKey.tenantId,
-      // 外部系统拥有写权限（scopes 里会进一步约束）
-      role: 'MEMBER',
-      apiKeyId: apiKey.keyId,
-    };
-    request.tenantId = apiKey.tenantId;
-    request.tenantRole = 'MEMBER';
-    request.apiKeyScopes = apiKey.scopes;
-
-    setContextIdentity({ userId: `apikey:${apiKey.keyId}`, tenantId: apiKey.tenantId });
+    setApiKeyIdentity(request, apiKey);
     return;
   }
 
@@ -256,14 +241,7 @@ export const optionalAuth: preHandlerHookHandler = async (request: FastifyReques
     if (looksLikeApiKey(token)) {
       const apiKey = await verifyApiKey(token);
       if (!apiKey) return;
-      request.auth = {
-        userId: `apikey:${apiKey.keyId}`,
-        tenantId: apiKey.tenantId,
-        role: 'MEMBER',
-      };
-      request.tenantId = apiKey.tenantId;
-      request.tenantRole = 'MEMBER';
-      request.apiKeyScopes = apiKey.scopes;
+      setApiKeyIdentity(request, apiKey);
       return;
     }
 
@@ -290,7 +268,19 @@ export const optionalAuth: preHandlerHookHandler = async (request: FastifyReques
  * 也需要在审计日志里区分「人」和「系统」。
  */
 export function isApiKeyRequest(request: FastifyRequest): boolean {
-  return request.apiKeyId !== undefined;
+  return request.auth?.apiKeyId !== undefined;
+}
+
+/** 项目级密钥自动使用绑定项目。请求显式指定项目时也必须与绑定一致。 */
+export function resolveApiKeyProject(
+  request: FastifyRequest,
+  projectId?: string,
+): string | undefined {
+  const boundProjectId = request.apiKeyProjectId;
+  if (boundProjectId && projectId && boundProjectId !== projectId) {
+    throw new ForbiddenError('API Key 无权访问指定项目', { reason: 'api_key_project_mismatch' });
+  }
+  return boundProjectId ?? projectId;
 }
 
 /**
@@ -301,10 +291,9 @@ export function isApiKeyRequest(request: FastifyRequest): boolean {
  */
 export function requireScope(scope: ApiKeyScope): preHandlerHookHandler {
   return async (request: FastifyRequest) => {
+    if (!isApiKeyRequest(request)) return;
     const scopes = request.apiKeyScopes;
-    if (scopes === undefined) return; // JWT 请求：不受 scope 限制
-
-    if (!hasScope(scopes, scope)) {
+    if (scopes === undefined || !hasScope(scopes, scope)) {
       throw new ForbiddenError(`API Key 缺少权限：${scope}`, {
         requiredScope: scope,
         grantedScopes: scopes,
@@ -315,6 +304,9 @@ export function requireScope(scope: ApiKeyScope): preHandlerHookHandler {
 
 /** handler 里取当前用户 id（前置条件：已挂 authenticate） */
 export function requireUserId(request: FastifyRequest): string {
+  if (isApiKeyRequest(request)) {
+    throw new ForbiddenError('此操作需要用户会话', { reason: 'user_session_required' });
+  }
   const userId = request.auth?.userId;
   if (!userId) {
     throw new UnauthorizedError('未认证');

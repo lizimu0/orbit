@@ -8,8 +8,8 @@
  *   而不是靠类型检查或单元测试。
  *
  * 它验证什么：
- *   1. Prisma schema 能否在真实 PG 上建表（31 张表）
- *   2. 5 个原生 SQL 文件能否全部执行（RLS / 索引 / 套餐 / NULL-safe 修复）
+ *   1. 已提交的 Prisma 迁移能否从空库建表
+ *   2. 原生 SQL 能否全部执行（RLS / 索引 / 套餐 / NULL-safe 修复）
  *   3. RLS 是否真的隔离租户（SELECT / INSERT / UPDATE / DELETE 四个方向）
  *   4. append-only 触发器是否真的拦住改写
  *   5. NULL-safe 唯一索引是否真的让 UPSERT 生效（并反证旧写法失效）
@@ -25,17 +25,17 @@
  *
  * 依赖（仅开发）：@electric-sql/pglite、@electric-sql/pglite-pgvector
  */
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const prismaDir = join(here, '..', 'prisma');
 const sqlDir = join(prismaDir, 'sql');
+const migrationsDir = join(prismaDir, 'migrations');
 
 type PGliteLike = {
+  close(): Promise<void>;
   exec(sql: string): Promise<unknown>;
   query<T = Record<string, unknown>>(sql: string): Promise<{ rows: T[]; affectedRows?: number }>;
 };
@@ -73,31 +73,6 @@ function sanitize(sql: string): string {
     .replace(/CREATE INDEX[^;]*content_trgm_idx[^;]*;/gi, '-- skipped (pg_trgm)');
 }
 
-/** 用离线 diff 生成建表 SQL，不需要连库 */
-function generateInitSql(workDir: string): string {
-  const out = join(workDir, 'init.sql');
-  const sql = execFileSync(
-    'npx',
-    [
-      'prisma',
-      'migrate',
-      'diff',
-      '--from-empty',
-      '--to-schema-datamodel',
-      join(prismaDir, 'schema.prisma'),
-      '--script',
-    ],
-    {
-      encoding: 'utf8',
-      cwd: join(here, '..'),
-      env: { ...process.env, DATABASE_URL: 'postgresql://unused:unused@127.0.0.1:1/unused' },
-      shell: true,
-    },
-  );
-  writeFileSync(out, sql, 'utf8');
-  return sql;
-}
-
 async function main(): Promise<void> {
   // 动态 import：这两个包是 devDependencies，生产构建不该被打进去
   const { PGlite } = (await import('@electric-sql/pglite')) as unknown as { PGlite: PGliteCtor };
@@ -105,7 +80,6 @@ async function main(): Promise<void> {
     vector: Record<string, unknown>;
   };
 
-  const workDir = mkdtempSync(join(tmpdir(), 'orbit-dbverify-'));
   const db = await new PGlite({ extensions: { vector } });
   const q = async <T = Record<string, unknown>>(sql: string): Promise<T[]> => {
     const res = await db.query<T>(sql);
@@ -118,7 +92,15 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------------
     console.log('\n— Prisma schema —');
     try {
-      await db.exec(sanitize(generateInitSql(workDir)));
+      const migrations = readdirSync(migrationsDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+      for (const migration of migrations) {
+        await db.exec(
+          sanitize(readFileSync(join(migrationsDir, migration, 'migration.sql'), 'utf8')),
+        );
+      }
       const tables = await q<{ n: number }>(
         `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname='public'`,
       );
@@ -367,6 +349,20 @@ async function main(): Promise<void> {
 
     await asSuper();
 
+    for (const file of ['05_usage_daily_null_fix.sql', '07_credential_source_billing.sql']) {
+      await db.exec(readFileSync(join(sqlDir, file), 'utf8'));
+    }
+    const replayed = await q<{ credential_source: string; cost: string }>(
+      `SELECT credential_source::text, cost_usd::text AS cost
+       FROM usage_daily WHERE tenant_id='tA' AND day='2026-02-01' ORDER BY credential_source`,
+    );
+    const costs = new Map(replayed.map((row) => [row.credential_source, Number(row.cost)]));
+    record(
+      '重放 SQL 保留 BYO 与平台成本',
+      costs.get('PLATFORM') === 1 && costs.get('BYO') === 2,
+      JSON.stringify(replayed),
+    );
+
     record('FORCE RLS 覆盖表数', (rlsTables[0]?.c ?? 0) >= 20, `${rlsTables[0]?.c} 张表`);
 
     // -----------------------------------------------------------------------
@@ -443,7 +439,7 @@ async function main(): Promise<void> {
       assertWorks ? '3072 触发异常' : '未拦截',
     );
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    await db.close();
   }
 
   // -------------------------------------------------------------------------

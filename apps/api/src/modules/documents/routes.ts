@@ -3,10 +3,15 @@ import { withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { AppError, NotFoundError } from '../../lib/errors.js';
+import { AppError } from '../../lib/errors.js';
 import { MAX_UPLOAD_BYTES } from '../../lib/storage.js';
-import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
-import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+import {
+  authenticate,
+  requireScope,
+  resolveApiKeyProject,
+  skipIfApiKey,
+} from '../../middleware/auth.js';
+import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 import { deleteDocument, uploadDocument } from './service.js';
 
 const kbParamSchema = z.object({ knowledgeBaseId: z.string().min(1) });
@@ -28,7 +33,12 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/knowledge-bases/:knowledgeBaseId/documents',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('documents:write')],
+      preHandler: [
+        authenticate,
+        skipIfApiKey(resolveTenant),
+        skipIfApiKey(requireTenantWrite),
+        requireScope('documents:write'),
+      ],
       schema: {
         tags: ['documents'],
         summary: '上传文档到知识库',
@@ -44,8 +54,7 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request, reply) => {
       const tenantId = requireTenantId(request);
-      const userId = request.auth?.userId;
-      if (!userId) throw new NotFoundError('未认证');
+      const projectId = resolveApiKeyProject(request);
 
       let part: Awaited<ReturnType<typeof request.file>>;
       try {
@@ -78,7 +87,7 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
 
       const result = await uploadDocument({
         tenantId,
-        userId,
+        ...(projectId ? { projectId } : {}),
         knowledgeBaseId: request.params.knowledgeBaseId,
         fileName: part.filename ?? 'unnamed',
         mimeType: part.mimetype ?? 'application/octet-stream',
@@ -120,11 +129,13 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
       const tenantId = requireTenantId(request);
       const { knowledgeBaseId } = request.params;
       const { cursor, limit, status } = request.query;
+      const projectId = resolveApiKeyProject(request);
 
       return withTenant(tenantId, async (tx) => {
         const where = {
           tenantId,
           knowledgeBaseId,
+          ...(projectId ? { projectId } : {}),
           ...(status ? { status } : {}),
         };
 
@@ -177,7 +188,12 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
   router.delete(
     '/documents/:documentId',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('documents:write')],
+      preHandler: [
+        authenticate,
+        skipIfApiKey(resolveTenant),
+        skipIfApiKey(requireTenantWrite),
+        requireScope('documents:write'),
+      ],
       schema: {
         tags: ['documents'],
         summary: '删除文档',
@@ -189,7 +205,12 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request, reply) => {
       const tenantId = requireTenantId(request);
-      await deleteDocument({ tenantId, documentId: request.params.documentId });
+      const projectId = resolveApiKeyProject(request);
+      await deleteDocument({
+        tenantId,
+        documentId: request.params.documentId,
+        ...(projectId ? { projectId } : {}),
+      });
       return reply.status(204).send(null);
     },
   );

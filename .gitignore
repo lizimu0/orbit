@@ -16,6 +16,7 @@ out/
 .env
 .env.*
 !.env.example
+!.env.production.example
 
 # test / coverage
 coverage/

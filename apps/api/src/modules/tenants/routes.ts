@@ -1,12 +1,12 @@
 import { createTenantInputSchema, tenantSummarySchema } from '@orbit/contracts';
-import { prisma, withBypass } from '@orbit/db';
+import { withBypass } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { env } from '../../lib/env.js';
 import { ConflictError } from '../../lib/errors.js';
 import { slugify, withRandomSuffix } from '../../lib/slug.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, requireUserId } from '../../middleware/auth.js';
 import {
   loadTenantMembership,
   requireTenantId,
@@ -58,8 +58,7 @@ export const tenantRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     async (request) => {
-      const userId = request.auth?.userId;
-      if (!userId) throw new TenantRequiredError('未认证');
+      const userId = requireUserId(request);
 
       // 直接复用 authService 的查询，保证「切换器列表」与「/auth/me」口径一致
       const { me } = await import('../auth/service.js');
@@ -92,8 +91,7 @@ export const tenantRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     async (request, reply) => {
-      const userId = request.auth?.userId;
-      if (!userId) throw new TenantRequiredError('未认证');
+      const userId = requireUserId(request);
 
       const base = request.body.slug ?? slugify(request.body.name, 'workspace');
       let slug = base;
@@ -101,7 +99,9 @@ export const tenantRoutes: FastifyPluginAsync = async (app) => {
       // tenant.slug 是全局唯一：先探测，冲突就换随机后缀。
       // 仍可能与并发请求撞车，所以外面还要 catch P2002。
       for (let attempt = 0; attempt < 5; attempt += 1) {
-        const taken = await prisma.tenant.findUnique({ where: { slug }, select: { id: true } });
+        const taken = await withBypass((tx) =>
+          tx.tenant.findUnique({ where: { slug }, select: { id: true } }),
+        );
         if (!taken) break;
         slug = withRandomSuffix(base);
       }

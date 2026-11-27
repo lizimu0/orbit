@@ -5,9 +5,10 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AUDIT_ACTIONS } from '../../lib/audit.js';
+import { isProduction } from '../../lib/env.js';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { authenticate, isApiKeyRequest } from '../../middleware/auth.js';
-import { requireRole } from '../../middleware/tenant.js';
+import { requireRole, resolveTenant } from '../../middleware/tenant.js';
 
 /**
  * Webhook 端点管理。
@@ -47,18 +48,7 @@ const idParamSchema = z.object({ endpointId: z.string().min(1) });
 /**
  * URL 安全校验。
  *
- * 允许：
- *   - https（任何主机）
- *   - http 但仅限 localhost / 127.0.0.1 / ::1（开发）
- *
- * 拒绝：
- *   - 内网 IP 段（193.168、10、172.16-31、169.254 元数据服务）
- *   - 其他协议（file://、gopher://）
- *
- * ⚠️ 这里只做**字面**校验，挡不住「域名解析到内网」（DNS rebinding）。
- *    完整的 SSRF 防护需要在投递时解析 IP 再校验（见 docs/06）。
- *    当前阶段的取向：允许用户配外部 URL（这是产品必需），
- *    但在投递层做实际防护（TODO M3）。
+ * 保存前校验 URL 格式。Worker 在投递时校验实际连接地址。
  */
 function assertSafeUrl(raw: string): void {
   let url: URL;
@@ -71,12 +61,18 @@ function assertSafeUrl(raw: string): void {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
     throw new AppError('VALIDATION_FAILED', `不支持的协议：${url.protocol}，请用 https`, 422);
   }
+  if (url.username || url.password) {
+    throw new AppError('VALIDATION_FAILED', 'Webhook URL 不能包含用户名或密码', 422);
+  }
 
   const host = url.hostname.toLowerCase();
   const isLocal =
     host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  if (isProduction && isLocal) {
+    throw new AppError('VALIDATION_FAILED', '生产 Webhook 必须使用公开 HTTPS 地址', 422);
+  }
 
-  if (url.protocol === 'http:' && !isLocal) {
+  if (url.protocol === 'http:' && (isProduction || !isLocal)) {
     throw new AppError(
       'VALIDATION_FAILED',
       'Webhook 必须使用 https（http 仅允许 localhost 用于开发）',
@@ -107,7 +103,7 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/webhooks',
     {
-      preHandler: [authenticate, denyApiKeyManager, requireRole('OWNER', 'ADMIN')],
+      preHandler: [authenticate, denyApiKeyManager, resolveTenant, requireRole('OWNER', 'ADMIN')],
       schema: {
         tags: ['webhooks'],
         summary: 'Webhook 端点列表',
@@ -145,7 +141,7 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/webhooks',
     {
-      preHandler: [authenticate, denyApiKeyManager, requireRole('OWNER', 'ADMIN')],
+      preHandler: [authenticate, denyApiKeyManager, resolveTenant, requireRole('OWNER', 'ADMIN')],
       schema: {
         tags: ['webhooks'],
         summary: '创建 Webhook',
@@ -224,7 +220,7 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
   router.patch(
     '/webhooks/:endpointId',
     {
-      preHandler: [authenticate, denyApiKeyManager, requireRole('OWNER', 'ADMIN')],
+      preHandler: [authenticate, denyApiKeyManager, resolveTenant, requireRole('OWNER', 'ADMIN')],
       schema: {
         tags: ['webhooks'],
         summary: '启用/停用 Webhook',
@@ -284,7 +280,7 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
   router.delete(
     '/webhooks/:endpointId',
     {
-      preHandler: [authenticate, denyApiKeyManager, requireRole('OWNER', 'ADMIN')],
+      preHandler: [authenticate, denyApiKeyManager, resolveTenant, requireRole('OWNER', 'ADMIN')],
       schema: {
         tags: ['webhooks'],
         summary: '删除 Webhook',

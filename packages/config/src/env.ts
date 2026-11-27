@@ -11,6 +11,10 @@
 import { z } from 'zod';
 
 const nodeEnvSchema = z.enum(['development', 'test', 'production']);
+const optionalUrl = z.preprocess(
+  (value) => (value === '' ? undefined : value),
+  z.string().url().optional(),
+);
 
 const booleanish = z
   .union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
@@ -48,13 +52,13 @@ export const envSchema = z.object({
     }),
 
   OPENAI_API_KEY: z.string().optional(),
-  OPENAI_BASE_URL: z.string().url().optional(),
+  OPENAI_BASE_URL: optionalUrl,
   ANTHROPIC_API_KEY: z.string().optional(),
   GOOGLE_AI_API_KEY: z.string().optional(),
   DEEPSEEK_API_KEY: z.string().optional(),
   DASHSCOPE_API_KEY: z.string().optional(),
   MOONSHOT_API_KEY: z.string().optional(),
-  LOCAL_OPENAI_COMPAT_BASE_URL: z.string().url().optional(),
+  LOCAL_OPENAI_COMPAT_BASE_URL: optionalUrl,
 
   SMTP_HOST: z.string().default('localhost'),
   SMTP_PORT: z.coerce.number().int().positive().default(1025),
@@ -66,7 +70,7 @@ export const envSchema = z.object({
   STRIPE_WEBHOOK_SECRET: z.string().optional(),
   BILLING_MODE: z.enum(['mock', 'stripe']).default('mock'),
 
-  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().url().optional(),
+  OTEL_EXPORTER_OTLP_ENDPOINT: optionalUrl,
   OTEL_SERVICE_NAME: z.string().default('orbit'),
   SENTRY_DSN: z.string().optional(),
 

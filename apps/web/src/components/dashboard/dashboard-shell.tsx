@@ -9,6 +9,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  Spinner,
   useToast,
 } from '@orbit/ui';
 import {
@@ -25,18 +26,19 @@ import {
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import type { ReactNode } from 'react';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Logo } from '@/components/logo';
-import type { ApiUser } from '@/lib/api-types';
+import { bindTenantScope } from '@/lib/api-client';
+import type { ApiUser, DashboardSession } from '@/lib/api-types';
 import { SITE } from '@/lib/env';
 import { useLogout } from '@/lib/hooks/use-auth';
-import { useTenants } from '@/lib/hooks/use-tenants';
 import { NAV_ITEMS } from '@/lib/nav';
 import { useUiStore } from '@/lib/stores/ui-store';
+import { saveWorkspace } from '@/lib/workspace';
 import { SidebarNav } from './sidebar-nav';
 
 export interface DashboardShellProps {
-  user: ApiUser | null;
+  session: DashboardSession | null;
   children: ReactNode;
 }
 
@@ -48,18 +50,26 @@ function useCurrentNav(): { label: string; href: string } {
   return { label: match?.label ?? '控制台', href: match?.href ?? '/dashboard' };
 }
 
-function TenantSwitcher() {
-  const { data, isError, isLoading } = useTenants();
-  const activeTenantId = useUiStore((state) => state.activeTenantId);
-  const setActiveTenantId = useUiStore((state) => state.setActiveTenantId);
-  const tenants = data ?? [];
-  const current = tenants.find((tenant) => tenant.id === activeTenantId) ?? tenants[0];
+function TenantSwitcher({ session }: { session: DashboardSession | null }) {
+  const tenants = session?.tenants ?? [];
+  const current = tenants.find((tenant) => tenant.id === session?.activeTenantId);
+
+  function selectTenant(tenantId: string) {
+    if (!session || tenantId === session.activeTenantId) return;
+    saveWorkspace(session.user.id, tenantId);
+    // 重新加载文档以隔离旧工作区的缓存、表单和仍在运行的请求。
+    if (window.location.search || window.location.hash) {
+      window.history.replaceState(window.history.state, '', window.location.pathname);
+    }
+    window.location.reload();
+  }
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <button
           type="button"
+          aria-label="切换工作区"
           className="flex w-full items-center justify-between gap-2 rounded-xl border border-border bg-card px-2.5 py-2 text-left shadow-[0_1px_2px_rgba(25,24,21,0.03)] transition-colors hover:border-border-strong hover:bg-card/90"
         >
           <span className="flex min-w-0 items-center gap-2.5">
@@ -68,7 +78,7 @@ function TenantSwitcher() {
             </span>
             <span className="min-w-0">
               <span className="block truncate text-xs font-medium text-foreground">
-                {current?.name ?? (isLoading ? '加载工作区…' : '默认工作区')}
+                {current?.name ?? '选择工作区'}
               </span>
               {current?.planTier ? (
                 <span className="block font-mono text-[10px] uppercase tracking-[0.06em] text-muted-foreground">
@@ -84,7 +94,7 @@ function TenantSwitcher() {
         <DropdownMenuLabel>切换工作区</DropdownMenuLabel>
         {tenants.length > 0 ? (
           tenants.map((tenant) => (
-            <DropdownMenuItem key={tenant.id} onSelect={() => setActiveTenantId(tenant.id)}>
+            <DropdownMenuItem key={tenant.id} onSelect={() => selectTenant(tenant.id)}>
               <span className="flex min-w-0 flex-1 items-center gap-2">
                 <span className="truncate">{tenant.name}</span>
                 {tenant.id === current?.id ? (
@@ -97,7 +107,7 @@ function TenantSwitcher() {
           ))
         ) : (
           <div className="px-2.5 py-2 text-xs text-muted-foreground">
-            {isError ? '未连接到后端，暂无法读取团队' : '暂无团队'}
+            {session ? '暂无工作区' : '暂无法读取工作区'}
           </div>
         )}
       </DropdownMenuContent>
@@ -183,12 +193,21 @@ function SidebarUserMenu({ user, compact = false }: { user: ApiUser | null; comp
   );
 }
 
-export function DashboardShell({ user, children }: DashboardShellProps) {
+export function DashboardShell({ session, children }: DashboardShellProps) {
   const pathname = usePathname();
+  const [scopeReady, setScopeReady] = useState(false);
   const sidebarOpen = useUiStore((state) => state.sidebarOpen);
   const setSidebarOpen = useUiStore((state) => state.setSidebarOpen);
   const toggleSidebar = useUiStore((state) => state.toggleSidebar);
   const current = useCurrentNav();
+  const user = session?.user ?? null;
+  const activeTenantId = session?.activeTenantId ?? null;
+
+  useEffect(() => {
+    const releaseScope = bindTenantScope(activeTenantId);
+    setScopeReady(true);
+    return releaseScope;
+  }, [activeTenantId]);
 
   useEffect(() => {
     setSidebarOpen(false);
@@ -205,7 +224,7 @@ export function DashboardShell({ user, children }: DashboardShellProps) {
         </div>
 
         <div className="px-3 pb-4">
-          <TenantSwitcher />
+          <TenantSwitcher session={session} />
         </div>
 
         <div className="soft-scrollbar flex-1 overflow-y-auto pb-4">
@@ -251,7 +270,7 @@ export function DashboardShell({ user, children }: DashboardShellProps) {
               </Button>
             </div>
             <div className="px-3 pb-3">
-              <TenantSwitcher />
+              <TenantSwitcher session={session} />
             </div>
             <div className="soft-scrollbar flex-1 overflow-y-auto pb-4">
               <SidebarNav onNavigate={() => setSidebarOpen(false)} />
@@ -298,7 +317,9 @@ export function DashboardShell({ user, children }: DashboardShellProps) {
         </header>
 
         <main className="flex-1 px-4 py-6 sm:px-8 sm:py-8 lg:px-10">
-          <div className="mx-auto w-full max-w-[1220px]">{children}</div>
+          <div className="mx-auto w-full max-w-[1220px]">
+            {scopeReady ? children : <Spinner label="加载工作区" />}
+          </div>
         </main>
       </div>
     </div>

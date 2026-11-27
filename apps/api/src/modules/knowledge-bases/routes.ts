@@ -8,8 +8,13 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError, ConflictError, NotFoundError } from '../../lib/errors.js';
-import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
-import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+import {
+  authenticate,
+  requireScope,
+  resolveApiKeyProject,
+  skipIfApiKey,
+} from '../../middleware/auth.js';
+import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 
 /**
  * 知识库 CRUD。
@@ -80,7 +85,8 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request) => {
       const tenantId = requireTenantId(request);
-      const { cursor, limit, projectId } = request.query;
+      const { cursor, limit } = request.query;
+      const projectId = resolveApiKeyProject(request, request.query.projectId);
 
       return withTenant(tenantId, async (tx) => {
         const where = { tenantId, ...(projectId ? { projectId } : {}) };
@@ -133,7 +139,7 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/knowledge-bases',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, resolveTenant, requireTenantWrite],
       schema: {
         tags: ['knowledge-bases'],
         summary: '创建知识库',
@@ -228,10 +234,15 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request) => {
       const tenantId = requireTenantId(request);
+      const projectId = resolveApiKeyProject(request);
 
       return withTenant(tenantId, async (tx) => {
         const row = await tx.knowledgeBase.findFirst({
-          where: { id: request.params.knowledgeBaseId, tenantId },
+          where: {
+            id: request.params.knowledgeBaseId,
+            tenantId,
+            ...(projectId ? { projectId } : {}),
+          },
           select: {
             id: true,
             name: true,
@@ -268,7 +279,7 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
   router.delete(
     '/knowledge-bases/:knowledgeBaseId',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, resolveTenant, requireTenantWrite],
       schema: {
         tags: ['knowledge-bases'],
         summary: '删除知识库',

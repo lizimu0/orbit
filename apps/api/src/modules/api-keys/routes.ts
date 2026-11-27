@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { AUDIT_ACTIONS } from '../../lib/audit.js';
 import { AppError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
 import { authenticate, isApiKeyRequest } from '../../middleware/auth.js';
-import { requireRole } from '../../middleware/tenant.js';
+import { requireRole, resolveTenant } from '../../middleware/tenant.js';
 
 /**
  * API Key 管理。
@@ -82,7 +82,7 @@ export const apiKeyRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/api-keys',
     {
-      preHandler: [authenticate, denyApiKeyManager, requireRole('OWNER', 'ADMIN')],
+      preHandler: [authenticate, denyApiKeyManager, resolveTenant, requireRole('OWNER', 'ADMIN')],
       schema: {
         tags: ['api-keys'],
         summary: 'API Key 列表',
@@ -135,7 +135,7 @@ export const apiKeyRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/api-keys',
     {
-      preHandler: [authenticate, denyApiKeyManager, requireRole('OWNER', 'ADMIN')],
+      preHandler: [authenticate, denyApiKeyManager, resolveTenant, requireRole('OWNER', 'ADMIN')],
       schema: {
         tags: ['api-keys'],
         summary: '创建 API Key',
@@ -237,7 +237,7 @@ export const apiKeyRoutes: FastifyPluginAsync = async (app) => {
   router.delete(
     '/api-keys/:keyId',
     {
-      preHandler: [authenticate, denyApiKeyManager, requireRole('OWNER', 'ADMIN')],
+      preHandler: [authenticate, denyApiKeyManager, resolveTenant, requireRole('OWNER', 'ADMIN')],
       schema: {
         tags: ['api-keys'],
         summary: '吊销 API Key',

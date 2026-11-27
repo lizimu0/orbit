@@ -236,17 +236,23 @@ async function prepareContext(params: {
  * 注意：这里用 withTenant，因为 conversations/messages 都有 RLS。
  * 用**第一条用户消息**做标题（截断），这是最常见的做法且无额外成本。
  */
-async function resolveConversation(params: {
-  tenantId: string;
-  projectId: string;
-  userId: string;
-  conversationId?: string;
-  firstUserMessage: string;
-}): Promise<string> {
+async function resolveConversation(
+  params: ChatContext & {
+    conversationId?: string;
+    firstUserMessage: string;
+  },
+): Promise<string> {
+  const userId = params.userId ?? null;
   return getTenantRunner()(params.tenantId, async (tx) => {
     if (params.conversationId) {
       const existing = await tx.conversation.findFirst({
-        where: { id: params.conversationId, tenantId: params.tenantId },
+        where: {
+          id: params.conversationId,
+          tenantId: params.tenantId,
+          projectId: params.projectId,
+          userId,
+          ...(params.apiKeyId ? { metadata: { path: ['apiKeyId'], equals: params.apiKeyId } } : {}),
+        },
         select: { id: true },
       });
       // 传了 id 但不属于当前租户/不存在：当作新会话处理，不报错（避免泄露存在性）
@@ -258,7 +264,8 @@ async function resolveConversation(params: {
       data: {
         tenantId: params.tenantId,
         projectId: params.projectId,
-        userId: params.userId,
+        userId,
+        ...(params.apiKeyId ? { metadata: { apiKeyId: params.apiKeyId } } : {}),
         title,
       },
       select: { id: true },
@@ -271,7 +278,7 @@ async function resolveConversation(params: {
 async function persistUserMessage(params: {
   tenantId: string;
   conversationId: string;
-  userId: string;
+  userId: string | null;
   content: string;
 }): Promise<void> {
   await getTenantRunner()(params.tenantId, async (tx) => {
@@ -395,11 +402,10 @@ async function persistAssistantTurn(params: {
 // 主流程
 // ---------------------------------------------------------------------------
 
-export interface ChatContext {
+export type ChatContext = {
   tenantId: string;
   projectId: string;
-  userId: string;
-}
+} & ({ userId: string; apiKeyId?: never } | { apiKeyId: string; userId?: never });
 
 /**
  * 执行一次问答，返回 SSE 事件流。
@@ -421,9 +427,7 @@ export async function* runChat(
   }
 
   const conversationId = await resolveConversation({
-    tenantId: ctx.tenantId,
-    projectId: ctx.projectId,
-    userId: ctx.userId,
+    ...ctx,
     ...(input.conversationId ? { conversationId: input.conversationId } : {}),
     firstUserMessage: lastUserMessage.content,
   });
@@ -431,7 +435,7 @@ export async function* runChat(
   await persistUserMessage({
     tenantId: ctx.tenantId,
     conversationId,
-    userId: ctx.userId,
+    userId: ctx.userId ?? null,
     content: lastUserMessage.content,
   });
 

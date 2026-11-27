@@ -1,3 +1,4 @@
+import { tenantHeaders } from './api-client';
 import { API_BASE_URL } from './env';
 
 /**
@@ -46,7 +47,11 @@ export async function streamSse(request: SseRequest, handlers: SseHandlers): Pro
   try {
     response = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        ...tenantHeaders(),
+      },
       body: JSON.stringify(request.body),
       credentials: 'include',
       ...(request.signal ? { signal: request.signal } : {}),

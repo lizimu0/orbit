@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
 
 # 同一分支上的新推送取消旧任务，节省 CI 资源
 concurrency:
@@ -136,35 +136,35 @@ jobs:
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
 
   docker-build:
-    name: 生产镜像构建
+    name: 生产镜像与空库部署
     runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: orbit_ci_admin
+      MIGRATION_DATABASE_URL: postgresql://orbit_admin:orbit_ci_admin@postgres:5432/orbit
+      DATABASE_URL: postgresql://orbit_app:orbit_ci_app@postgres:5432/orbit
+      APP_URL: http://localhost:3000
+      API_URL: http://localhost:4000
     steps:
       - uses: actions/checkout@v4
 
-      # 只验证「能否构建」，不推送镜像。
-      # 镜像构建失败往往在本地测不出来（pnpm workspace 解析、Prisma 引擎等），
-      # 必须在 CI 里跑一次。
-      - name: 构建镜像
-        run: docker build -t orbit:ci .
+      - name: 构建镜像并部署至空库
+        run: docker compose -f docker-compose.prod.yml up --build -d
 
-      - name: 验证镜像可启动（healthz）
+      - name: 验证 API 与 Worker 就绪
         run: |
-          docker run -d --name orbit-smoke \
-            -e DATABASE_URL="${{ env.DATABASE_URL }}" \
-            -e JWT_ACCESS_SECRET="${{ env.JWT_ACCESS_SECRET }}" \
-            -e JWT_REFRESH_SECRET="${{ env.JWT_REFRESH_SECRET }}" \
-            -e REDIS_URL="redis://127.0.0.1:6379" \
-            -p 4000:4000 orbit:ci
-          # 容器会在 DB 不可达时仍监听（readyz 失败但 healthz 通过），
-          # 这正是 liveness/readiness 分离的设计意图。
           for i in $(seq 1 20); do
-            if curl -sf http://127.0.0.1:4000/healthz > /dev/null; then
-              echo "healthz OK"; exit 0
+            if curl -fsS http://127.0.0.1:4000/readyz \
+              && docker compose -f docker-compose.prod.yml logs --no-color worker | grep -F 'orbit worker 已启动'; then
+              exit 0
             fi
             sleep 2
           done
-          echo "healthz 未通过"; docker logs orbit-smoke; exit 1
+          exit 1
+
+      - name: 输出部署日志
+        if: failure()
+        run: docker compose -f docker-compose.prod.yml logs --no-color
 
       - name: 清理
         if: always()
-        run: docker rm -f orbit-smoke || true
+        run: docker compose -f docker-compose.prod.yml down --volumes

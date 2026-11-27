@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { authenticate } from '../../middleware/auth.js';
-import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 import {
   createProjectInputSchema,
   listProjectsQuerySchema,
@@ -44,7 +44,7 @@ export const projectRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/projects',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, resolveTenant, requireTenantWrite],
       schema: {
         tags: ['projects'],
         summary: '创建项目',
@@ -81,7 +81,7 @@ export const projectRoutes: FastifyPluginAsync = async (app) => {
   router.patch(
     '/projects/:id',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, resolveTenant, requireTenantWrite],
       schema: {
         tags: ['projects'],
         summary: '更新项目',
@@ -100,7 +100,7 @@ export const projectRoutes: FastifyPluginAsync = async (app) => {
   router.delete(
     '/projects/:id',
     {
-      preHandler: [authenticate, resolveTenant],
+      preHandler: [authenticate, resolveTenant, requireTenantWrite],
       schema: {
         tags: ['projects'],
         summary: '归档项目',

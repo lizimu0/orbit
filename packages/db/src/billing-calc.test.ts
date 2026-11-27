@@ -290,15 +290,17 @@ describe('账单编号', () => {
     const number = buildInvoiceNumber({
       periodStart: new Date(Date.UTC(2026, 0, 1)),
       tenantSlug: 'acme-corp',
+      tenantId: 'tenant1',
       sequence: 1,
     });
-    expect(number).toBe('INV-202601-ACMECO-0001');
+    expect(number).toBe('INV-202601-ACMECO-tenant1-0001');
   });
 
   it('序号补零到 4 位', () => {
     const number = buildInvoiceNumber({
       periodStart: new Date(Date.UTC(2026, 11, 1)),
       tenantSlug: 'x',
+      tenantId: 'tenant1',
       sequence: 42,
     });
     expect(number).toContain('0042');
@@ -309,18 +311,27 @@ describe('账单编号', () => {
     const number = buildInvoiceNumber({
       periodStart: new Date(Date.UTC(2026, 0, 1)),
       tenantSlug: 'a-b_c!@#$%',
+      tenantId: 'tenant1',
       sequence: 1,
     });
-    expect(number).toMatch(/^INV-202601-[A-Z0-9]{1,6}-\d{4}$/);
+    expect(number).toMatch(/^INV-202601-[A-Z0-9]{1,6}-tenant1-\d{4}$/);
   });
 
   it('空 slug 回落到 TENANT（不产生非法编号）', () => {
     const number = buildInvoiceNumber({
       periodStart: new Date(Date.UTC(2026, 0, 1)),
       tenantSlug: '中文名称',
+      tenantId: 'tenant1',
       sequence: 1,
     });
     expect(number).toContain('TENANT');
+  });
+
+  it('租户简称和序号相同也会生成不同的编号', () => {
+    const common = { periodStart: new Date(Date.UTC(2026, 0, 1)), sequence: 1 };
+    expect(
+      buildInvoiceNumber({ ...common, tenantSlug: 'acmeco-east', tenantId: 'tenant1' }),
+    ).not.toBe(buildInvoiceNumber({ ...common, tenantSlug: 'acmeco-west', tenantId: 'tenant2' }));
   });
 });
 

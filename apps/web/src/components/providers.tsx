@@ -1,15 +1,13 @@
 'use client';
 
-import { ToastProvider } from '@orbit/ui';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { useState } from 'react';
 
 /**
- * 全局 Provider：TanStack Query + Toast。
- * QueryClient 用 useState 懒初始化，避免 SSR 时在模块间共享实例导致请求串号。
+ * 每个控制台会话使用自己的 QueryClient，工作区变更时重新创建缓存。
  */
-export function Providers({ children }: { children: ReactNode }) {
+export function WorkspaceQueryProvider({ children }: { children: ReactNode }) {
   const [queryClient] = useState(
     () =>
       new QueryClient({
@@ -24,9 +22,5 @@ export function Providers({ children }: { children: ReactNode }) {
       }),
   );
 
-  return (
-    <QueryClientProvider client={queryClient}>
-      <ToastProvider>{children}</ToastProvider>
-    </QueryClientProvider>
-  );
+  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
 }

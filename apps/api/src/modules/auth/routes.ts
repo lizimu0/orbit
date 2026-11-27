@@ -9,7 +9,7 @@ import {
   setTenantCookie,
 } from '../../lib/cookies.js';
 import { UnauthorizedError } from '../../lib/errors.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, requireUserId } from '../../middleware/auth.js';
 import { loadTenantMembership } from '../../middleware/tenant.js';
 import {
   loginInputSchema,
@@ -203,8 +203,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     async (request, reply) => {
-      const userId = request.auth?.userId;
-      if (!userId) throw new UnauthorizedError('未认证');
+      const userId = requireUserId(request);
 
       const refreshToken = readRefreshToken(request, request.body.refreshToken) ?? undefined;
 
@@ -237,8 +236,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     async (request) => {
-      const userId = request.auth?.userId;
-      if (!userId) throw new UnauthorizedError('未认证');
+      const userId = requireUserId(request);
 
       const result = await authService.me(userId, request.auth?.tenantId);
       return result;

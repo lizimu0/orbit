@@ -5,7 +5,7 @@
   "description": "Orbit — AI 原生 SaaS 平台（多租户 / 模型网关 / RAG / Agent 运行时 / 用量计费）",
   "packageManager": "pnpm@11.7.0",
   "engines": {
-    "node": ">=22.12.0",
+    "node": ">=22.13.0",
     "pnpm": ">=10"
   },
   "scripts": {
@@ -14,7 +14,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "turbo run typecheck",
-    "test": "turbo run test",
+    "test": "vitest run",
     "test:e2e": "turbo run test:e2e",
     "verify:browser": "node e2e/browser-check.cjs",
     "smoke": "node scripts/smoke-test.mjs",

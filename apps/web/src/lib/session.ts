@@ -1,7 +1,8 @@
 import { cookies } from 'next/headers';
-import type { ApiUser } from './api-types';
+import type { DashboardSession } from './api-types';
 import { normalizeMeResponse } from './api-types';
 import { API_BASE_URL } from './env';
+import { resolveWorkspace, WORKSPACE_COOKIE } from './workspace';
 
 /**
  * 服务端读取当前登录用户（RSC / layout 用）。
@@ -10,10 +11,11 @@ import { API_BASE_URL } from './env';
  * - 任何失败（未登录 / 后端未启动 / 响应异常）都返回 null，由 UI 降级展示，
  *   不让一个后端故障把整页打成 500
  */
-export async function getMe(): Promise<ApiUser | null> {
+export async function getMe(): Promise<DashboardSession | null> {
   const cookieStore = await cookies();
   const cookieHeader = cookieStore
     .getAll()
+    .filter((cookie) => cookie.name !== WORKSPACE_COOKIE)
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join('; ');
 
@@ -27,7 +29,10 @@ export async function getMe(): Promise<ApiUser | null> {
     if (!response.ok) return null;
 
     const payload: unknown = await response.json();
-    return normalizeMeResponse(payload);
+    const session = normalizeMeResponse(payload);
+    if (!session) return null;
+    const activeTenantId = resolveWorkspace(session, cookieStore.get(WORKSPACE_COOKIE)?.value);
+    return { ...session, activeTenantId };
   } catch {
     // 后端不可达：返回 null，页面继续渲染骨架/占位
     return null;

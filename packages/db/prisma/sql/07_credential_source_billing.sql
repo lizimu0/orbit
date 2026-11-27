@@ -12,9 +12,6 @@
 --     2. usage_daily 的唯一约束必须包含该维度，否则两种来源会被合并成一行
 --     3. NULL-safe 唯一索引同步更新（project_id 可空，见 05 号文件）
 --
--- ⚠️ 这个修复必须与 05_usage_daily_null_fix.sql 一起看：
---    05 解决「NULL 不参与唯一约束」，本文件解决「来源被合并」。
---    两个问题都表现为「汇总重复累加 / 少算」，但根因完全不同。
 -- =============================================================================
 
 -- ---------------------------------------------------------------------------
@@ -54,10 +51,35 @@ COMMENT ON COLUMN usage_events.provider_credential_id IS
 --    为什么必须改：如果不同来源合并成一行，PLATFORM 与 BYO 的成本会被加在一起，
 --    账单就会按「全部平台承担」收费 —— BYO 部分被重复收钱。
 -- ---------------------------------------------------------------------------
-DROP INDEX IF EXISTS usage_daily_null_safe_uidx;
+DO $$
+BEGIN
+  IF COALESCE(pg_get_indexdef(to_regclass('usage_daily_null_safe_uidx')), '') NOT LIKE '%credential_source%' THEN
+    PERFORM set_config('app.bypass_rls', 'on', true);
+    LOCK TABLE usage_daily IN SHARE ROW EXCLUSIVE MODE;
+    WITH ranked AS MATERIALIZED (
+      SELECT id,
+             ROW_NUMBER() OVER (bucket ORDER BY updated_at DESC, id DESC) AS row_number,
+             COUNT(*) OVER bucket AS bucket_count,
+             SUM(quantity) OVER bucket AS total_quantity,
+             SUM(cost_usd) OVER bucket AS total_cost
+      FROM usage_daily
+      WINDOW bucket AS (PARTITION BY tenant_id, COALESCE(project_id, ''), kind, credential_source, day)
+    ), updated AS (
+      UPDATE usage_daily d
+      SET quantity = r.total_quantity, cost_usd = r.total_cost, updated_at = now()
+      FROM ranked r
+      WHERE d.id = r.id AND r.row_number = 1 AND r.bucket_count > 1
+    )
+    DELETE FROM usage_daily d
+    USING ranked r
+    WHERE d.id = r.id AND r.row_number > 1;
 
-CREATE UNIQUE INDEX IF NOT EXISTS usage_daily_null_safe_uidx
-  ON usage_daily (tenant_id, COALESCE(project_id, ''), kind, credential_source, day);
+    DROP INDEX IF EXISTS usage_daily_null_safe_uidx;
+    CREATE UNIQUE INDEX IF NOT EXISTS usage_daily_null_safe_uidx
+      ON usage_daily (tenant_id, COALESCE(project_id, ''), kind, credential_source, day);
+  END IF;
+END
+$$;
 
 COMMENT ON INDEX usage_daily_null_safe_uidx IS
   'NULL-safe 唯一约束（project_id 可空）+ 按凭据来源区分，'

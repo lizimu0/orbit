@@ -1,12 +1,12 @@
 import { hashToken } from '@orbit/crypto';
-import { prisma, withTenant } from '@orbit/db';
+import { prisma, withBypass, withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AUDIT_ACTIONS } from '../../lib/audit.js';
 import { setTenantCookie } from '../../lib/cookies.js';
 import { AppError, NotFoundError } from '../../lib/errors.js';
-import { authenticate } from '../../middleware/auth.js';
+import { authenticate, requireUserId } from '../../middleware/auth.js';
 
 /**
  * 接受邀请。
@@ -74,18 +74,19 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
 
       // 邀请查询发生在「还不知道租户」的时刻，必须 bypass RLS。
       // 这是合理的：token 本身就是凭证。
-      const invitation = await prisma.invitation.findUnique({
-        where: { tokenHash },
-        select: {
-          id: true,
-          email: true,
-          role: true,
-          expiresAt: true,
-          acceptedAt: true,
-          tenant: { select: { name: true, slug: true } },
-          invitedBy: { select: { name: true, email: true } },
-        },
-      });
+      const invitation = await withBypass((tx) =>
+        tx.invitation.findUnique({
+          where: { tokenHash },
+          select: {
+            email: true,
+            role: true,
+            expiresAt: true,
+            acceptedAt: true,
+            tenant: { select: { name: true, slug: true } },
+            invitedBy: { select: { name: true, email: true } },
+          },
+        }),
+      );
 
       if (!invitation) {
         throw new NotFoundError('邀请链接无效或已被撤销');
@@ -131,8 +132,7 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     async (request, reply) => {
-      const userId = request.auth?.userId;
-      if (!userId) throw new AppError('UNAUTHORIZED', '请先登录', 401);
+      const userId = requireUserId(request);
 
       const tokenHash = hashToken(request.body.token);
 
@@ -142,18 +142,20 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
       });
       if (!user) throw new AppError('UNAUTHORIZED', '用户不存在', 401);
 
-      const invitation = await prisma.invitation.findUnique({
-        where: { tokenHash },
-        select: {
-          id: true,
-          tenantId: true,
-          email: true,
-          role: true,
-          expiresAt: true,
-          acceptedAt: true,
-          tenant: { select: { id: true, name: true, slug: true } },
-        },
-      });
+      const invitation = await withBypass((tx) =>
+        tx.invitation.findUnique({
+          where: { tokenHash },
+          select: {
+            id: true,
+            tenantId: true,
+            email: true,
+            role: true,
+            expiresAt: true,
+            acceptedAt: true,
+            tenant: { select: { id: true, name: true, slug: true } },
+          },
+        }),
+      );
 
       if (!invitation) {
         throw new NotFoundError('邀请链接无效或已被撤销');

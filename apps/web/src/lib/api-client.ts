@@ -94,6 +94,21 @@ export function getAccessToken(): string | null {
   return accessToken;
 }
 
+let tenantScope: { tenantId: string | null } | null = null;
+
+/** 控制台为当前文档固定请求的工作区，切换工作区时重新加载文档。 */
+export function bindTenantScope(tenantId: string | null): () => void {
+  const scope = { tenantId };
+  tenantScope = scope;
+  return () => {
+    if (tenantScope === scope) tenantScope = null;
+  };
+}
+
+export function tenantHeaders(): Record<string, string> {
+  return tenantScope?.tenantId ? { 'x-tenant-id': tenantScope.tenantId } : {};
+}
+
 // ---------------------------------------------------------------------------
 // 内部实现
 // ---------------------------------------------------------------------------
@@ -237,18 +252,22 @@ async function execute<T>(
 }
 
 export function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  return execute<T>(path, options, true);
+  const route = path.split('?')[0];
+  const accountRoute =
+    route === '/tenants' || path.startsWith('/auth/') || path.startsWith('/invitations/');
+  const headers = { ...(accountRoute ? {} : tenantHeaders()), ...options.headers };
+  return execute<T>(path, { ...options, headers }, true);
 }
 
 type RequestInitWithoutBody = Omit<RequestOptions, 'method' | 'body'>;
 
 export const apiClient = {
   get: <T>(path: string, options?: RequestInitWithoutBody): Promise<T> =>
-    execute<T>(path, { ...options, method: 'GET' }, true),
+    request<T>(path, { ...options, method: 'GET' }),
   post: <T>(path: string, body?: unknown, options?: RequestInitWithoutBody): Promise<T> =>
-    execute<T>(path, { ...options, method: 'POST', body }, true),
+    request<T>(path, { ...options, method: 'POST', body }),
   patch: <T>(path: string, body?: unknown, options?: RequestInitWithoutBody): Promise<T> =>
-    execute<T>(path, { ...options, method: 'PATCH', body }, true),
+    request<T>(path, { ...options, method: 'PATCH', body }),
   delete: <T>(path: string, options?: RequestInitWithoutBody): Promise<T> =>
-    execute<T>(path, { ...options, method: 'DELETE' }, true),
+    request<T>(path, { ...options, method: 'DELETE' }),
 };

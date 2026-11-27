@@ -47,6 +47,12 @@ export interface AuthSession {
   tenant: ApiTenant | null;
 }
 
+export interface DashboardSession {
+  user: ApiUser;
+  tenants: ApiTenant[];
+  activeTenantId: string | null;
+}
+
 export interface CreateProjectInput {
   name: string;
   description?: string;
@@ -192,13 +198,17 @@ export function normalizeTenantResponse(value: unknown): ApiTenant | null {
   return normalizeTenant(extractItem(value, ['tenant', 'data', 'item']));
 }
 
-/** GET /v1/auth/me 的响应：用户对象本身，或包在 { user } / { data } 里 */
-export function normalizeMeResponse(value: unknown): ApiUser | null {
+/** GET /v1/auth/me 的身份、可用工作区和当前工作区。 */
+export function normalizeMeResponse(value: unknown): DashboardSession | null {
   if (!isRecord(value)) return null;
-  if (isRecord(value.data)) {
-    return normalizeUser(value.data.user ?? value.data);
-  }
-  return normalizeUser(value.user ?? value);
+  const payload = isRecord(value.data) ? value.data : value;
+  const user = normalizeUser(payload.user ?? payload);
+  if (!user) return null;
+  return {
+    user,
+    tenants: normalizeTenantList(payload.tenants).filter((tenant) => tenant.status === 'ACTIVE'),
+    activeTenantId: readString(payload.activeTenantId),
+  };
 }
 
 export function normalizeAuthSession(value: unknown): AuthSession {

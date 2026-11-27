@@ -36,6 +36,7 @@ cp .env.example .env
 # 4. 生成 Prisma Client + 建表 + 种子
 pnpm db:generate
 pnpm db:migrate
+pnpm db:sql
 pnpm --filter @orbit/db run seed
 
 # 5. 起服务（api :4000 / web :3000 / worker）

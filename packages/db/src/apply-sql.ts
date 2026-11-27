@@ -8,13 +8,13 @@
  *   - 触发器
  * 这些都必须用原生 SQL 维护，且要在 `prisma migrate` 之后执行。
  *
- * 幂等：所有语句都写成 CREATE ... IF NOT EXISTS / DROP POLICY IF EXISTS / ON CONFLICT，
- * 可以重复执行。每次 CI 与本地起服务都会跑一遍。
+ * 每次部署按顺序重放。事务内设置 RLS 上下文，避免强制 RLS 过滤维护数据。
  */
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
+import { prepareRuntimeRole, verifyRuntimeRole } from './runtime-role.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sqlDir = join(here, '..', 'prisma', 'sql');
@@ -33,9 +33,14 @@ async function main(): Promise<void> {
   }
 
   const client = new Client({ connectionString: url });
+  const runtimeUrl = process.env.RUNTIME_DATABASE_URL;
   await client.connect();
 
   try {
+    await client.query('BEGIN');
+    await client.query(
+      "SELECT pg_advisory_xact_lock(1869767268, 1), set_config('app.bypass_rls', 'on', true)",
+    );
     for (const file of files) {
       const path = join(sqlDir, file);
       const sql = await readFile(path, 'utf8');
@@ -49,7 +54,17 @@ async function main(): Promise<void> {
         throw error;
       }
     }
+    if (runtimeUrl) {
+      await prepareRuntimeRole(client, runtimeUrl);
+    }
+    await client.query('COMMIT');
+    if (runtimeUrl) {
+      await verifyRuntimeRole(runtimeUrl);
+    }
     console.log('[db:sql] all SQL applied');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
   } finally {
     await client.end();
   }

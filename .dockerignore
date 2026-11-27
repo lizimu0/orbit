@@ -3,6 +3,7 @@
 
 node_modules
 **/node_modules
+.pnpm-store
 
 # 构建产物（镜像内会重新构建）
 dist

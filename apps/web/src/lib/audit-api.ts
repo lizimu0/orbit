@@ -1,4 +1,4 @@
-import { request } from './api-client';
+import { request, tenantHeaders } from './api-client';
 import { API_BASE_URL } from './env';
 
 /**
@@ -70,7 +70,7 @@ export async function exportAuditLogs(query?: Omit<AuditQuery, 'limit' | 'cursor
   // 初版误写成 `.../v1` 常量 + 再拼 `/audit-logs`，会导致路径重复。
   const url = `${API_BASE_URL}/v1/audit-logs/export${params.toString() ? `?${params.toString()}` : ''}`;
 
-  const response = await fetch(url, { credentials: 'include' });
+  const response = await fetch(url, { credentials: 'include', headers: tenantHeaders() });
   if (!response.ok) {
     // 尝试解析错误信息；解析失败也要给出可理解的提示
     let message = `导出失败（HTTP ${response.status}）`;

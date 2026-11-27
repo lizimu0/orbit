@@ -212,15 +212,13 @@ function formatNumber(value: number): string {
 /**
  * 生成账单编号。
  *
- * 格式：`INV-{YYYYMM}-{tenantSlug 前 6 位}-{4 位序号}`
- *   为什么带租户标识：客户对账时能一眼看出归属，
- *   而不必去系统里查「INV-202601-0001 是谁的」。
- *
- * 序号在租户内递增（由调用方从已有账单数推出），保证同月唯一。
+ * 格式：`INV-{YYYYMM}-{租户简称}-{tenantId}-{序号}`。
+ * 租户 ID 用于区分简称和序号相同的租户，历史编号直接从已出账记录读取。
  */
 export function buildInvoiceNumber(params: {
   periodStart: Date;
   tenantSlug: string;
+  tenantId: string;
   sequence: number;
 }): string {
   const yyyymm = `${params.periodStart.getUTCFullYear()}${String(params.periodStart.getUTCMonth() + 1).padStart(2, '0')}`;
@@ -230,7 +228,7 @@ export function buildInvoiceNumber(params: {
       .slice(0, 6)
       .toUpperCase() || 'TENANT';
   const seq = String(params.sequence).padStart(4, '0');
-  return `INV-${yyyymm}-${slug}-${seq}`;
+  return `INV-${yyyymm}-${slug}-${params.tenantId}-${seq}`;
 }
 
 /** 账单周期：自然月（UTC），与用量统计口径一致 */

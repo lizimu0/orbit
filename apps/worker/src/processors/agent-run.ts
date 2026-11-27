@@ -1,6 +1,14 @@
 import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES } from '@orbit/config';
-import { broadcastEvent, type TenantTx, withTenant } from '@orbit/db';
-import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
+import { broadcastEvent, lookupPrice, recordUsageEvent, withTenant } from '@orbit/db';
+import {
+  computeCompletionCost,
+  createGateway,
+  DEFAULT_PRICES,
+  estimateTokens,
+  type LlmGateway,
+  priceKey,
+  roundUsd,
+} from '@orbit/llm';
 import {
   buildContextBlock,
   createRetriever,
@@ -13,7 +21,6 @@ import { logger } from '../logger.js';
 import { getQueue } from '../queues.js';
 import { evaluateExpression } from './expression.js';
 import {
-  type EngineStep,
   evalCondition,
   executeGraph,
   type GraphDefinition,
@@ -230,6 +237,7 @@ async function executeLlm(
   const gw = getGateway();
 
   try {
+    const occurredAt = new Date();
     const result = await gw.complete(route, {
       messages: [
         { role: 'system', content: context.systemPrompt ?? '你是 Orbit 的 AI 助手。' },
@@ -241,6 +249,24 @@ async function executeLlm(
       maxTokens:
         typeof node.config?.maxTokens === 'number' ? node.config.maxTokens : DEFAULT_MAX_TOKENS,
     });
+    const pricing = await lookupPrice(result.provider, result.model, occurredAt).catch(
+      (error: unknown) => {
+        logger.warn(
+          { err: error, provider: result.provider, model: result.model },
+          '读取模型价格失败',
+        );
+        return null;
+      },
+    );
+    const effectivePricing = pricing ?? DEFAULT_PRICES[priceKey(result.provider, result.model)];
+    const costUsd = effectivePricing
+      ? computeCompletionCost(result.usage, effectivePricing)
+      : result.costUsd;
+    const inputCostUsd = effectivePricing
+      ? computeCompletionCost({ ...result.usage, outputTokens: 0 }, effectivePricing)
+      : result.usage.outputTokens === 0
+        ? costUsd
+        : 0;
 
     return {
       ok: true,
@@ -255,7 +281,11 @@ async function executeLlm(
         outputTokens: result.usage.outputTokens,
         provider: result.provider,
         model: result.model,
-        costUsd: result.costUsd,
+        costUsd,
+        inputCostUsd,
+        priced: Boolean(effectivePricing),
+        credentialSource: result.credentialLabel.startsWith('tenant:') ? 'BYO' : 'PLATFORM',
+        occurredAt,
       },
     };
   } catch (error) {
@@ -589,7 +619,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
     async (node, variables) => {
       const execution = await executor(node, variables);
       // 每个节点执行后立刻写一条 run_step：即使后面崩溃，已执行的步骤也在库里
-      await persistStep(tenantId, runId, node, execution);
+      await persistStep(tenantId, runId, run.projectId, node, execution);
       return execution;
     },
     {
@@ -607,27 +637,17 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
     },
   );
 
-  // 汇总成本与用量：把节点级 usage 累加到 run 上
-  const totals = sumUsage(result.steps);
-
-  if (totals.inputTokens > 0 || totals.outputTokens > 0) {
-    await withTenant(tenantId, async (tx) => {
-      await recordRunUsage(tx, {
-        tenantId,
-        projectId: run.projectId,
-        runId,
-        provider: totals.provider,
-        model: totals.model,
-        inputTokens: totals.inputTokens,
-        outputTokens: totals.outputTokens,
-      });
-    }).catch((error: unknown) => {
-      // 计费失败不应让已完成的运行变成失败
-      log.error({ err: error }, '记录 run 用量失败');
+  const { deliveryIds, totals } = await withTenant(tenantId, async (tx) => {
+    // 从已落库的步骤汇总，审批前后的调用都计入整次运行。
+    const { _sum } = await tx.runStep.aggregate({
+      where: { tenantId, runId },
+      _sum: { inputTokens: true, outputTokens: true, costUsd: true },
     });
-  }
-
-  const deliveryIds = await withTenant(tenantId, async (tx) => {
+    const totals = {
+      inputTokens: _sum.inputTokens ?? 0,
+      outputTokens: _sum.outputTokens ?? 0,
+      costUsd: Number(_sum.costUsd ?? 0),
+    };
     await tx.run.update({
       where: { id: runId },
       data: {
@@ -666,7 +686,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
     });
 
     // 终态才广播事件（awaiting_approval 不是终态，审批后还会继续）
-    if (result.status === 'awaiting_approval') return [] as string[];
+    if (result.status === 'awaiting_approval') return { deliveryIds: [], totals };
 
     const event = result.status === 'succeeded' ? 'run.succeeded' : 'run.failed';
     const broadcast = await broadcastEvent(tx, tenantId, {
@@ -684,7 +704,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
         ...(result.errorMessage ? { error: result.errorMessage } : {}),
       },
     });
-    return broadcast.deliveryIds;
+    return { deliveryIds: broadcast.deliveryIds, totals };
   });
 
   for (const deliveryId of deliveryIds) {
@@ -766,11 +786,13 @@ function readResumeSnapshot(output: unknown): ResumeSnapshot | null {
 async function persistStep(
   tenantId: string,
   runId: string,
+  projectId: string,
   node: GraphNode,
   execution: NodeExecution,
 ): Promise<void> {
   await withTenant(tenantId, async (tx) => {
-    await tx.runStep.create({
+    const { usage } = execution;
+    const step = await tx.runStep.create({
       data: {
         tenantId,
         runId,
@@ -780,109 +802,52 @@ async function persistStep(
         attempt: 1,
         input: { config: node.config ?? {} } as never,
         output: (execution.output ?? null) as never,
-        ...(execution.usage
+        ...(usage
           ? {
-              provider: execution.usage.provider,
-              model: execution.usage.model,
-              inputTokens: execution.usage.inputTokens,
-              outputTokens: execution.usage.outputTokens,
-              costUsd: execution.usage.costUsd,
+              provider: usage.provider,
+              model: usage.model,
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              costUsd: usage.costUsd,
             }
           : {}),
         ...(execution.error ? { errorMessage: execution.error.slice(0, 1000) } : {}),
         startedAt: new Date(),
         endedAt: new Date(),
       },
+      select: { id: true },
     });
-  }).catch((error: unknown) => {
-    logger.error({ err: error, runId, nodeId: node.id }, '写入 run_step 失败');
-  });
-}
+    if (!usage) return;
 
-interface UsageTotals {
-  inputTokens: number;
-  outputTokens: number;
-  costUsd: number;
-  provider: string;
-  model: string;
-}
-
-function sumUsage(steps: EngineStep[]): UsageTotals {
-  const totals: UsageTotals = {
-    inputTokens: 0,
-    outputTokens: 0,
-    costUsd: 0,
-    provider: 'openai',
-    model: 'unknown',
-  };
-
-  for (const step of steps) {
-    const usage = step.execution.usage;
-    if (!usage) continue;
-    totals.inputTokens += usage.inputTokens;
-    totals.outputTokens += usage.outputTokens;
-    totals.costUsd += usage.costUsd;
-    // 多节点可能用不同模型：取最后一个用于展示（精确的成本已累加）
-    totals.provider = usage.provider;
-    totals.model = usage.model;
-  }
-
-  return totals;
-}
-
-/**
- * 记录 run 的用量。
- *
- * 价格由网关在调用时算好并带在 usage.costUsd 里，
- * 所以这里直接写成本，不再重复查价格表（避免两处口径不一致）。
- */
-async function recordRunUsage(
-  tx: TenantTx,
-  params: {
-    tenantId: string;
-    projectId: string;
-    runId: string;
-    provider: string;
-    model: string;
-    inputTokens: number;
-    outputTokens: number;
-  },
-): Promise<void> {
-  // ⚠️ 当前限制：网关只返回「整次调用的总成本」，没有按输入/输出拆分。
-  // 所以这里记录用量事实（供配额与趋势使用），但单条成本写 0，
-  // 精确成本由 run.costUsd 承载（run_steps 里有节点级 costUsd）。
-  // TODO(M4): 让 LlmGateway 返回 inputCostUsd / outputCostUsd 后在此拆分。
-
-  await tx.usageEvent.createMany({
-    data: [
+    // 步骤与用量同事务写入。循环和审批续跑中的每次实际模型调用都有自己的步骤 ID。
+    const inputCostUsd = usage.inputCostUsd ?? (usage.outputTokens === 0 ? usage.costUsd : 0);
+    const quantities = [
+      { kind: 'LLM_INPUT_TOKENS', quantity: usage.inputTokens, costUsd: inputCostUsd },
       {
-        tenantId: params.tenantId,
-        projectId: params.projectId,
-        kind: 'LLM_INPUT_TOKENS',
-        quantity: params.inputTokens,
-        unitCostUsd: 0,
-        costUsd: 0,
-        provider: params.provider,
-        model: params.model,
-        runId: params.runId,
-        idempotencyKey: `run:${params.runId}:input`,
-        metadata: { costRecordedOnRun: true } as never,
-      },
-      {
-        tenantId: params.tenantId,
-        projectId: params.projectId,
         kind: 'LLM_OUTPUT_TOKENS',
-        quantity: params.outputTokens,
-        unitCostUsd: 0,
-        costUsd: 0,
-        provider: params.provider,
-        model: params.model,
-        runId: params.runId,
-        idempotencyKey: `run:${params.runId}:output`,
-        metadata: { costRecordedOnRun: true } as never,
+        quantity: usage.outputTokens,
+        costUsd: roundUsd(usage.costUsd - inputCostUsd),
       },
-    ],
-    skipDuplicates: true,
+    ] as const;
+    for (const { kind, quantity, costUsd } of quantities) {
+      if (quantity === 0) continue;
+      await recordUsageEvent(
+        tx,
+        {
+          tenantId,
+          projectId,
+          runId,
+          kind,
+          quantity,
+          provider: usage.provider,
+          model: usage.model,
+          credentialSource: usage.credentialSource ?? 'PLATFORM',
+          occurredAt: usage.occurredAt ?? new Date(),
+          idempotencyKey: `run-step:${step.id}:${kind}`,
+        },
+        { unitCostUsd: costUsd / quantity, costUsd, priced: usage.priced ?? false },
+      );
+    }
   });
 }
 

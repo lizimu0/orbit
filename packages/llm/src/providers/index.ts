@@ -45,7 +45,7 @@ export function envCredentialResolver(source: NodeJS.ProcessEnv = process.env): 
         if (!apiKey) return null;
         return {
           apiKey,
-          baseUrl: source.OPENAI_BASE_URL ?? DEFAULT_BASE_URLS.openai,
+          baseUrl: source.OPENAI_BASE_URL || DEFAULT_BASE_URLS.openai,
           label: 'platform:openai',
         };
       }

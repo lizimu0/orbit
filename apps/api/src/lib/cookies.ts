@@ -50,9 +50,8 @@ export function setAuthCookies(
 }
 
 export function clearAuthCookies(reply: FastifyReply): void {
-  // 清除时 path / domain 必须与写入时一致，否则浏览器会留下同名残留 cookie
-  reply.clearCookie(COOKIE_NAMES.ACCESS, { path: baseCookieOptions.path });
-  reply.clearCookie(COOKIE_NAMES.REFRESH, { path: refreshCookieOptions.path });
+  reply.clearCookie(COOKIE_NAMES.ACCESS, baseCookieOptions);
+  reply.clearCookie(COOKIE_NAMES.REFRESH, refreshCookieOptions);
 }
 
 /** 当前租户 cookie：前端可读，用于 UI 记住「上次在哪个租户」 */
@@ -68,7 +67,7 @@ export function setTenantCookie(reply: FastifyReply, tenantId: string): void {
 }
 
 export function clearTenantCookie(reply: FastifyReply): void {
-  reply.clearCookie(COOKIE_NAMES.TENANT, { path: '/' });
+  reply.clearCookie(COOKIE_NAMES.TENANT, { ...baseCookieOptions, httpOnly: false });
 }
 
 /** 读 access token：header 优先，其次 cookie */

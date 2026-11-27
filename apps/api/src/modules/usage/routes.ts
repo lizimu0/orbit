@@ -3,7 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { getUsageSnapshot } from '../../lib/quota.js';
-import { authenticate, skipIfApiKey } from '../../middleware/auth.js';
+import { authenticate } from '../../middleware/auth.js';
 import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 
 /**
@@ -61,7 +61,7 @@ export const usageRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/usage',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      preHandler: [authenticate, resolveTenant],
       schema: {
         tags: ['usage'],
         summary: '用量与配额',
@@ -176,7 +176,7 @@ export const usageRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/usage/events',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      preHandler: [authenticate, resolveTenant],
       schema: {
         tags: ['usage'],
         summary: '用量明细（对账用）',

@@ -28,19 +28,18 @@ export interface UploadResult {
 }
 
 interface KnowledgeBaseRow {
-  id: string;
-  name: string;
-  dimensions: number;
+  projectId: string;
 }
 
 async function loadKnowledgeBase(
   tx: TenantTx,
   tenantId: string,
   knowledgeBaseId: string,
+  projectId?: string,
 ): Promise<KnowledgeBaseRow> {
   const kb = await tx.knowledgeBase.findFirst({
-    where: { id: knowledgeBaseId, tenantId },
-    select: { id: true, name: true, dimensions: true },
+    where: { id: knowledgeBaseId, tenantId, ...(projectId ? { projectId } : {}) },
+    select: { projectId: true },
   });
   if (!kb) {
     // 统一 404：不区分「不存在」与「不属于你」，避免枚举
@@ -88,7 +87,7 @@ function formatBytes(bytes: number): string {
 
 export async function uploadDocument(params: {
   tenantId: string;
-  userId: string;
+  projectId?: string;
   knowledgeBaseId: string;
   fileName: string;
   mimeType: string;
@@ -112,26 +111,19 @@ export async function uploadDocument(params: {
 
   // 查重与建记录必须同一事务：避免并发上传同一文件时产生两条记录
   const prepared = await withTenant(tenantId, async (tx) => {
-    const kb = await loadKnowledgeBase(tx, tenantId, knowledgeBaseId);
+    const kb = await loadKnowledgeBase(tx, tenantId, knowledgeBaseId, params.projectId);
 
     const existing = await tx.document.findFirst({
-      where: { tenantId, knowledgeBaseId, checksum },
+      where: { tenantId, knowledgeBaseId, projectId: kb.projectId, checksum },
       select: { id: true, status: true, name: true },
     });
     if (existing) {
-      return { kind: 'duplicate' as const, document: existing, kb };
+      return { kind: 'duplicate' as const, document: existing };
     }
 
     await assertQuota(tx, tenantId, knowledgeBaseId, body.byteLength);
 
-    // project_id 从知识库带过来：文档必须归属同一个项目，否则 RLS 与列表查询会不一致
-    const kbWithProject = await tx.knowledgeBase.findFirst({
-      where: { id: knowledgeBaseId, tenantId },
-      select: { projectId: true },
-    });
-    if (!kbWithProject) throw new NotFoundError('知识库不存在');
-
-    return { kind: 'new' as const, kb, projectId: kbWithProject.projectId };
+    return { kind: 'new' as const, projectId: kb.projectId };
   });
 
   if (prepared.kind === 'duplicate') {
@@ -249,10 +241,15 @@ export async function uploadDocument(params: {
 export async function deleteDocument(params: {
   tenantId: string;
   documentId: string;
+  projectId?: string;
 }): Promise<void> {
   const doc = await withTenant(params.tenantId, async (tx) => {
     const found = await tx.document.findFirst({
-      where: { id: params.documentId, tenantId: params.tenantId },
+      where: {
+        id: params.documentId,
+        tenantId: params.tenantId,
+        ...(params.projectId ? { projectId: params.projectId } : {}),
+      },
       select: { id: true, storageKey: true },
     });
     if (!found) throw new NotFoundError('文档不存在');

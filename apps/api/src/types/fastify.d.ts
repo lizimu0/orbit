@@ -21,9 +21,9 @@ declare module 'fastify' {
     tenantId?: string;
     /** tenant 中间器校验后的 membership 角色（以 DB 为准） */
     tenantRole?: MembershipRoleName;
-    /** 通过 API Key 认证时的密钥 id（用于审计区分「人」与「系统」） */
-    apiKeyId?: string;
     /** 通过 API Key 认证时的权限范围；JWT 请求为 undefined（不受 scope 限制） */
     apiKeyScopes?: string[];
+    /** API Key 绑定的项目，租户级密钥或用户会话则没有绑定。 */
+    apiKeyProjectId?: string;
   }
 }

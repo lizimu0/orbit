@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import { DashboardShell } from '@/components/dashboard/dashboard-shell';
+import { WorkspaceQueryProvider } from '@/components/providers';
 import { getMe } from '@/lib/session';
 
 export const metadata: Metadata = {
@@ -10,9 +11,14 @@ export const metadata: Metadata = {
   },
 };
 
-/** 控制台布局：服务端取一次身份用于展示；取不到也不阻断渲染（middleware 已兜住未登录） */
+/** 服务端核对身份与可用工作区，查询缓存以用户和选中工作区为范围。 */
 export default async function DashboardLayout({ children }: { children: ReactNode }) {
-  const user = await getMe();
+  const session = await getMe();
+  const cacheKey = JSON.stringify([session?.user.id, session?.activeTenantId]);
 
-  return <DashboardShell user={user}>{children}</DashboardShell>;
+  return (
+    <WorkspaceQueryProvider key={cacheKey}>
+      <DashboardShell session={session}>{children}</DashboardShell>
+    </WorkspaceQueryProvider>
+  );
 }

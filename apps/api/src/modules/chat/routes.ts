@@ -6,8 +6,14 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { NotFoundError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
 import { assertQuota } from '../../lib/quota.js';
-import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
-import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+import {
+  authenticate,
+  requireScope,
+  requireUserId,
+  resolveApiKeyProject,
+  skipIfApiKey,
+} from '../../middleware/auth.js';
+import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 import { chatBodySchema } from './schemas.js';
 import { assertGatewayConfigured, runChat } from './service.js';
 
@@ -26,17 +32,37 @@ function toSseFrame(event: SseEvent): string {
   return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 }
 
-/** 把租户下第一个活跃项目作为默认（Playground 场景通常只有一个项目） */
-async function resolveDefaultProject(tenantId: string): Promise<string> {
+/** 指定项目须属于当前租户，未指定则使用第一个活跃项目。 */
+async function resolveChatProject(params: {
+  tenantId: string;
+  requestedProjectId: string | undefined;
+  projectScoped: boolean;
+  knowledgeBaseIds: string[];
+}): Promise<string> {
+  const { tenantId, requestedProjectId, projectScoped, knowledgeBaseIds } = params;
   return withTenant(tenantId, async (tx) => {
     const project = await tx.project.findFirst({
-      where: { tenantId, status: 'ACTIVE' },
+      where: {
+        tenantId,
+        ...(requestedProjectId ? { id: requestedProjectId } : { status: 'ACTIVE' as const }),
+      },
       orderBy: { createdAt: 'asc' },
       select: { id: true },
     });
     if (!project) {
-      throw new NotFoundError('当前租户还没有可用项目，请先创建一个项目');
+      throw new NotFoundError(
+        requestedProjectId ? '项目不存在' : '当前租户还没有可用项目，请先创建一个项目',
+      );
     }
+
+    if (projectScoped && knowledgeBaseIds.length > 0) {
+      const ids = [...new Set(knowledgeBaseIds)];
+      const count = await tx.knowledgeBase.count({
+        where: { id: { in: ids }, tenantId, projectId: project.id },
+      });
+      if (count !== ids.length) throw new NotFoundError('知识库不存在');
+    }
+
     return project.id;
   });
 }
@@ -47,7 +73,12 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/chat',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('chat:write')],
+      preHandler: [
+        authenticate,
+        skipIfApiKey(resolveTenant),
+        skipIfApiKey(requireTenantWrite),
+        requireScope('chat:write'),
+      ],
       schema: {
         tags: ['chat'],
         summary: '问答（默认流式 SSE）',
@@ -65,8 +96,7 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request, reply) => {
       const tenantId = requireTenantId(request);
-      const userId = request.auth?.userId;
-      if (!userId) throw new NotFoundError('未认证');
+      const apiKeyId = request.auth?.apiKeyId;
 
       // 先确认网关可用：缺 Key 时立刻 503，而不是流到一半才崩
       assertGatewayConfigured();
@@ -79,14 +109,21 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
         (request.body.maxTokens ?? 1024);
       await assertQuota(tenantId, estimatedTokens);
 
-      const projectId = request.body.projectId ?? (await resolveDefaultProject(tenantId));
+      const projectId = await resolveChatProject({
+        tenantId,
+        requestedProjectId: resolveApiKeyProject(request, request.body.projectId),
+        projectScoped: request.apiKeyProjectId !== undefined,
+        knowledgeBaseIds: request.body.knowledgeBaseIds,
+      });
+      const actor = apiKeyId ? { apiKeyId } : { userId: requireUserId(request) };
+      const context = { tenantId, projectId, ...actor };
 
       const wantsStream = request.body.stream !== false;
 
       if (!wantsStream) {
         // 非流式：聚合成完整响应，便于 SDK / 测试使用
         const events: SseEvent[] = [];
-        for await (const event of runChat(request.body, { tenantId, projectId, userId })) {
+        for await (const event of runChat(request.body, context)) {
           events.push(event);
         }
         const content = events
@@ -132,12 +169,16 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
       // --- 流式 ---
       // 用 AbortController 把「客户端断开」传给上游：否则生成会继续烧 token
       const controller = new AbortController();
-      request.raw.on('close', () => {
+      reply.raw.once('close', () => {
         if (!reply.raw.writableEnded) {
           controller.abort();
         }
       });
 
+      for (const [name, value] of Object.entries(reply.getHeaders())) {
+        if (value !== undefined) reply.raw.setHeader(name, value);
+      }
+      reply.hijack();
       reply.raw.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -149,12 +190,8 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
       let finished = false;
 
       try {
-        for await (const event of runChat(
-          request.body,
-          { tenantId, projectId, userId },
-          controller.signal,
-        )) {
-          if (reply.raw.destroyed) break;
+        for await (const event of runChat(request.body, context, controller.signal)) {
+          if (reply.raw.destroyed) continue;
           reply.raw.write(toSseFrame(event));
           if (event.type === 'done') finished = true;
         }

@@ -57,9 +57,12 @@ const BLOCKED_IPV4_CIDRS: Array<{ base: number; mask: number; label: string }> =
   { base: ipv4ToInt('127.0.0.0'), mask: 8, label: '127.0.0.0/8' }, // 回环
   { base: ipv4ToInt('169.254.0.0'), mask: 16, label: '169.254.0.0/16' }, // 链路本地（含云元数据）
   { base: ipv4ToInt('172.16.0.0'), mask: 12, label: '172.16.0.0/12' }, // 私网
+  { base: ipv4ToInt('192.0.0.0'), mask: 24, label: '192.0.0.0/24' },
   { base: ipv4ToInt('192.168.0.0'), mask: 16, label: '192.168.0.0/16' }, // 私网
   { base: ipv4ToInt('192.0.2.0'), mask: 24, label: '192.0.2.0/24' }, // 文档用
   { base: ipv4ToInt('198.18.0.0'), mask: 15, label: '198.18.0.0/15' }, // 基准测试
+  { base: ipv4ToInt('198.51.100.0'), mask: 24, label: '198.51.100.0/24' },
+  { base: ipv4ToInt('203.0.113.0'), mask: 24, label: '203.0.113.0/24' },
   { base: ipv4ToInt('224.0.0.0'), mask: 4, label: '224.0.0.0/4' }, // 组播
   { base: ipv4ToInt('240.0.0.0'), mask: 4, label: '240.0.0.0/4' }, // 保留
 ];
@@ -108,14 +111,18 @@ function isBlockedIpv4(ip: string): string | null {
  *   - ::ffff:a.b.c.d（IPv4 映射，必须拆出来按 IPv4 判）
  */
 function isBlockedIpv6(ip: string): string | null {
-  const normalized = ip.toLowerCase().split('%')[0] ?? '';
+  const address = ip.split('%')[0];
+  const normalized = new URL(`https://[${address}]/`).hostname.slice(1, -1);
 
   if (normalized === '::1' || normalized === '::') return 'IPv6 回环/未指定';
 
   // IPv4-mapped：::ffff:127.0.0.1
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
-  if (mapped?.[1]) {
-    const blocked = isBlockedIpv4(mapped[1]);
+  const mapped = /^::ffff:([a-f\d]+):([a-f\d]+)$/.exec(normalized);
+  if (mapped?.[1] && mapped[2]) {
+    const high = Number.parseInt(mapped[1], 16);
+    const low = Number.parseInt(mapped[2], 16);
+    const ipv4 = [high >>> 8, high & 255, low >>> 8, low & 255].join('.');
+    const blocked = isBlockedIpv4(ipv4);
     if (blocked) return `IPv4-mapped ${blocked}`;
     return null;
   }
@@ -124,6 +131,9 @@ function isBlockedIpv6(ip: string): string | null {
   if (/^f[cd][0-9a-f]{2}:/.test(normalized)) return 'IPv6 唯一本地地址 (fc00::/7)';
   // fe80::/10
   if (/^fe[89ab][0-9a-f]:/.test(normalized)) return 'IPv6 链路本地 (fe80::/10)';
+  if (!/^[23][a-f\d]{3}:/.test(normalized) || /^2002:|^2001:(?:db8:|:)/.test(normalized)) {
+    return 'IPv6 非公网地址';
+  }
 
   return null;
 }

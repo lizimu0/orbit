@@ -1,7 +1,11 @@
 import { timingSafeEqual } from 'node:crypto';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
 import { signPayload, withTenant } from '@orbit/db';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
+import { SsrfError, vetUrl } from './ssrf-guard.js';
 
 /**
  * Webhook 投递。
@@ -23,6 +27,7 @@ export interface WebhookDeliverJob {
 
 const DELIVERY_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_SNIPPET = 500;
+const MAX_DELIVERY_ATTEMPTS = 8;
 
 // 签名算法由 @orbit/db 提供（与接收方验证函数成对存在）。
 // 不在这里重复实现：两份实现会让「算法漂移」变成可能，
@@ -35,6 +40,70 @@ function safeEqualHex(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+export async function requestWebhook(
+  endpoint: string,
+  headers: Record<string, string>,
+  body: string,
+  production: boolean,
+): Promise<{ status: number; body: string }> {
+  let target: URL;
+  try {
+    target = new URL(endpoint);
+  } catch {
+    throw new SsrfError('Webhook URL 无效');
+  }
+  const loopback = !production && ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
+  if (target.username || target.password || (target.protocol !== 'https:' && !loopback)) {
+    throw new SsrfError('Webhook 目标必须是公开 HTTPS 地址');
+  }
+
+  const { url, resolvedIps } = await vetUrl(endpoint, { allowPrivateNetwork: loopback });
+  if (loopback && resolvedIps.some((ip) => ip !== '::1' && !ip.startsWith('127.'))) {
+    throw new SsrfError('Webhook 本地调试地址必须解析到回环接口');
+  }
+
+  // Keep the original hostname for TLS and Host, while dialing only vetted addresses.
+  const addresses = resolvedIps.map((address) => ({ address, family: isIP(address) }));
+  const lookup: LookupFunction = (_hostname, options, callback) => {
+    const selected = addresses.filter(({ family }) => !options.family || options.family === family);
+    if (options.all && selected.length) {
+      callback(null, selected);
+    } else if (selected[0]) {
+      callback(null, selected[0].address, selected[0].family);
+    } else {
+      callback(new Error('No vetted Webhook address matches the requested family'), '');
+    }
+  };
+
+  const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
+  const response = await new Promise<IncomingMessage>((resolve, reject) => {
+    const request = send(
+      url,
+      {
+        method: 'POST',
+        headers,
+        agent: false,
+        lookup,
+        signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
+      },
+      resolve,
+    );
+    request.once('error', reject);
+    request.end(body);
+  });
+
+  // Native HTTP does not follow redirects. Read only a bounded diagnostic snippet.
+  const chunks: Buffer[] = [];
+  let remaining = MAX_RESPONSE_SNIPPET;
+  for await (const value of response) {
+    const chunk = Buffer.from(value).subarray(0, remaining);
+    chunks.push(chunk);
+    remaining -= chunk.length;
+    if (remaining === 0) break;
+  }
+  return { status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') };
 }
 
 export async function webhookDeliverProcessor(job: Job<WebhookDeliverJob>): Promise<void> {
@@ -95,72 +164,46 @@ export async function webhookDeliverProcessor(job: Job<WebhookDeliverJob>): Prom
   const rawBody = JSON.stringify(delivery.payload);
   const signature = signPayload(secret, timestamp, rawBody);
   const attempts = delivery.attempts + 1;
+  const canRetry =
+    job.attemptsMade + 1 < (job.opts.attempts ?? 1) && attempts < MAX_DELIVERY_ATTEMPTS;
 
+  let response: Awaited<ReturnType<typeof requestWebhook>>;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DELIVERY_TIMEOUT_MS);
-
-    const response = await fetch(delivery.endpoint.url, {
-      method: 'POST',
-      headers: {
+    response = await requestWebhook(
+      delivery.endpoint.url,
+      {
         'content-type': 'application/json',
         'user-agent': 'Orbit-Webhooks/1.0',
         'x-orbit-event': delivery.event,
         'x-orbit-delivery': delivery.id,
         'x-orbit-signature': `t=${timestamp},v1=${signature}`,
       },
-      body: rawBody,
-      signal: controller.signal,
-    }).finally(() => clearTimeout(timer));
-
-    const responseBody = (await response.text().catch(() => '')).slice(0, MAX_RESPONSE_SNIPPET);
-
-    // 2xx 成功；410 Gone 表示端点主动废弃 → 直接死信，不再重试
-    if (response.ok) {
-      log.info({ status: response.status, attempts }, 'webhook 投递成功');
-      await markDelivery(tenantId, deliveryId, {
-        status: 'SUCCEEDED',
-        attempts,
-        responseCode: response.status,
-        responseBody,
-      });
-      return;
-    }
-
-    if (response.status === 410) {
-      log.warn('端点返回 410 Gone，标记为死信');
-      await markDelivery(tenantId, deliveryId, {
-        status: 'DEAD',
-        attempts,
-        responseCode: response.status,
-        responseBody,
-      });
-      return;
-    }
-
-    // 其它非 2xx：抛错让 BullMQ 走重试（退避由队列配置决定）
-    await markDelivery(tenantId, deliveryId, {
-      status: attempts >= 8 ? 'DEAD' : 'PENDING',
-      attempts,
-      responseCode: response.status,
-      responseBody,
-      ...(attempts < 8 ? { nextRetryAt: new Date(Date.now() + backoffMs(attempts)) } : {}),
-    });
-
-    throw new Error(`webhook 投递失败：HTTP ${response.status}`);
+      rawBody,
+      process.env.NODE_ENV === 'production',
+    );
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
-      log.warn({ attempts }, 'webhook 投递超时');
-      await markDelivery(tenantId, deliveryId, {
-        status: attempts >= 8 ? 'DEAD' : 'PENDING',
-        attempts,
-        responseBody: `请求超时（${DELIVERY_TIMEOUT_MS}ms）`,
-        ...(attempts < 8 ? { nextRetryAt: new Date(Date.now() + backoffMs(attempts)) } : {}),
-      });
-      throw error;
-    }
-    throw error;
+    const blocked = error instanceof SsrfError && error.code !== 'SSRF_DNS_FAILED';
+    const retry = !blocked && canRetry;
+    await markDelivery(tenantId, deliveryId, {
+      status: retry ? 'PENDING' : 'DEAD',
+      attempts,
+      responseBody: blocked ? 'Webhook 地址不符合出站策略' : '无法完成 HTTP 请求',
+      ...(retry ? { nextRetryAt: new Date(Date.now() + backoffMs(attempts)) } : {}),
+    });
+    if (retry) throw error;
+    return;
   }
+
+  const ok = response.status >= 200 && response.status < 300;
+  const retry = !ok && response.status !== 410 && canRetry;
+  await markDelivery(tenantId, deliveryId, {
+    status: ok ? 'SUCCEEDED' : retry ? 'PENDING' : 'DEAD',
+    attempts,
+    responseCode: response.status,
+    responseBody: response.body,
+    ...(retry ? { nextRetryAt: new Date(Date.now() + backoffMs(attempts)) } : {}),
+  });
+  if (retry) throw new Error(`webhook 投递失败：HTTP ${response.status}`);
 }
 
 /** 指数退避：10s, 20s, 40s, ... 上限 1 小时 */

@@ -189,6 +189,10 @@ export interface NodeExecution {
     provider: string;
     model: string;
     costUsd: number;
+    inputCostUsd?: number;
+    priced?: boolean;
+    credentialSource?: 'PLATFORM' | 'BYO';
+    occurredAt?: Date;
   };
 }
 

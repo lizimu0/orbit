@@ -3,7 +3,8 @@ import { withTenant } from '@orbit/db';
 import type { FastifyRequest, preHandlerHookHandler } from 'fastify';
 import { setContextTenant } from '../lib/context.js';
 import { AppError, ForbiddenError } from '../lib/errors.js';
-import { hasRole, type MembershipRoleName } from '../lib/roles.js';
+import { hasRole, type MembershipRoleName, WRITE_ROLES } from '../lib/roles.js';
+import { isApiKeyRequest } from './auth.js';
 
 /**
  * 租户解析与授权。
@@ -81,6 +82,10 @@ export async function loadTenantMembership(
  * 前置条件：先挂 `authenticate`（需要 request.auth.userId）。
  */
 export const resolveTenant: preHandlerHookHandler = async (request: FastifyRequest) => {
+  if (isApiKeyRequest(request)) {
+    throw new ForbiddenError('此操作需要用户会话', { reason: 'user_session_required' });
+  }
+
   const userId = request.auth?.userId;
   if (!userId) {
     throw new ForbiddenError('未认证，无法解析租户上下文');
@@ -120,6 +125,8 @@ export function requireRole(...roles: MembershipRoleName[]): preHandlerHookHandl
     }
   };
 }
+
+export const requireTenantWrite = requireRole(...WRITE_ROLES);
 
 /**
  * handler 里取租户 id 的断言版本。

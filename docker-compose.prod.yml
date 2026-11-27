@@ -2,7 +2,7 @@
 # Orbit — 生产部署编排
 #
 # 与 docker-compose.yml（本地开发）的区别：
-#   - 不含 MinIO / Mailpit 这类开发专用依赖（生产用真实 S3 与 SMTP）
+#   - 不含 MinIO / Mailpit，API 与 Worker 共用持久化文件卷
 #   - 应用服务有 restart 策略、资源限制、健康检查
 #   - **迁移作为独立的一次性服务**先跑，应用服务依赖它完成
 #   - 所有密钥从环境变量注入，不写死
@@ -15,27 +15,40 @@ name: orbit-prod
 
 x-app-env: &app-env
   NODE_ENV: production
-  DATABASE_URL: ${DATABASE_URL}
-  REDIS_URL: ${REDIS_URL}
-  API_URL: ${API_URL}
-  APP_URL: ${APP_URL}
-  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET}
-  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
-  MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY}
-  S3_ENDPOINT: ${S3_ENDPOINT}
-  S3_BUCKET: ${S3_BUCKET}
-  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
-  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
-  S3_REGION: ${S3_REGION:-us-east-1}
-  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
-  SMTP_HOST: ${SMTP_HOST}
+  DATABASE_URL: ${DATABASE_URL:?Set the runtime database URL}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  API_URL: ${API_URL:?Set the public API URL}
+  APP_URL: ${APP_URL:?Set the browser app URL}
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Set the JWT access secret}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set the JWT refresh secret}
+  JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-900}
+  JWT_REFRESH_TTL_SECONDS: ${JWT_REFRESH_TTL_SECONDS:-2592000}
+  COOKIE_DOMAIN: ${COOKIE_DOMAIN:-localhost}
+  CORS_ORIGINS: ${CORS_ORIGINS:-}
+  MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  GOOGLE_AI_API_KEY: ${GOOGLE_AI_API_KEY:-}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+  MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
+  LOCAL_OPENAI_COMPAT_BASE_URL: ${LOCAL_OPENAI_COMPAT_BASE_URL:-}
+  SMTP_HOST: ${SMTP_HOST:-localhost}
   SMTP_PORT: ${SMTP_PORT:-587}
-  SMTP_USER: ${SMTP_USER}
-  SMTP_PASSWORD: ${SMTP_PASSWORD}
-  SMTP_FROM: ${SMTP_FROM}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-no-reply@orbit.local}
   LOG_LEVEL: ${LOG_LEVEL:-info}
   BILLING_MODE: ${BILLING_MODE:-mock}
+  RATE_LIMIT_GLOBAL_PER_MIN: ${RATE_LIMIT_GLOBAL_PER_MIN:-600}
+  RATE_LIMIT_AUTH_PER_MIN: ${RATE_LIMIT_AUTH_PER_MIN:-20}
   STORAGE_DIR: /app/.data/storage
+
+x-runtime-build: &runtime-build
+  context: .
+  dockerfile: Dockerfile
+  target: runner
 
 services:
   # ---------------------------------------------------------------------------
@@ -50,12 +63,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    command: >
-      sh -c "
-      npx prisma migrate deploy --schema packages/db/prisma/schema.prisma &&
-      npx tsx packages/db/src/apply-sql.ts
-      "
-    environment: *app-env
+      target: migrator
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set the database migration URL}
+      RUNTIME_DATABASE_URL: ${DATABASE_URL:?Set the runtime database URL}
     depends_on:
       postgres:
         condition: service_healthy
@@ -65,8 +76,8 @@ services:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-orbit}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${POSTGRES_USER:-orbit_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set the Postgres bootstrap password}
       POSTGRES_DB: ${POSTGRES_DB:-orbit}
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -79,7 +90,7 @@ services:
       - -c
       - shared_buffers=256MB
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orbit} -d ${POSTGRES_DB:-orbit}"]
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 10s
       timeout: 5s
       retries: 10
@@ -104,13 +115,11 @@ services:
       retries: 5
 
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: *runtime-build
     restart: unless-stopped
     environment:
       <<: *app-env
-      PORT: 4000
+      API_PORT: 4000
     ports:
       - "${API_PORT:-4000}:4000"
     depends_on:
@@ -119,7 +128,6 @@ services:
       redis:
         condition: service_healthy
     volumes:
-      # 本地存储驱动时的数据目录（用 S3 时可去掉）
       - app-storage:/app/.data/storage
     deploy:
       resources:
@@ -129,11 +137,11 @@ services:
     stop_grace_period: 30s
 
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: *runtime-build
     # 同一镜像换 command：减少镜像数量与分发时间
     command: ["node", "apps/worker/dist/main.js"]
+    healthcheck:
+      disable: true
     restart: unless-stopped
     environment:
       <<: *app-env
@@ -162,6 +170,4 @@ volumes:
   # 生产环境的额外要求（不在本文件内实现，写在文档里）：
   #   - 反向代理（nginx/caddy）终止 TLS，并关闭 SSE 缓冲（x-accel-buffering: no）
   #   - 数据库与 Redis 应使用托管服务，且开启自动备份
-  #   - 应用实例数 >= 2 时，限流必须切到 Redis（当前是内存实现，见 docs/07 已知债）
-  #   - S3 使用真实对象存储，STORAGE_DIR 可省略
   # -----------------------------------------------------------------------------

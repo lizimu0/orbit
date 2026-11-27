@@ -5,8 +5,13 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { getQueue } from '../../lib/queue.js';
-import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
-import { requireRole, requireTenantId, resolveTenant } from '../../middleware/tenant.js';
+import {
+  authenticate,
+  requireScope,
+  resolveApiKeyProject,
+  skipIfApiKey,
+} from '../../middleware/auth.js';
+import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 
 /**
  * Agent 与运行管理。
@@ -163,7 +168,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/agents',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('runs:read')],
       schema: {
         tags: ['agents'],
         summary: 'Agent 列表',
@@ -179,7 +184,8 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request) => {
       const tenantId = requireTenantId(request);
-      const { projectId, limit } = request.query;
+      const { limit } = request.query;
+      const projectId = resolveApiKeyProject(request, request.query.projectId);
 
       return withTenant(tenantId, async (tx) => {
         const where = { tenantId, ...(projectId ? { projectId } : {}) };
@@ -234,7 +240,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/agents',
     {
-      preHandler: [authenticate, requireRole('OWNER', 'ADMIN', 'MEMBER')],
+      preHandler: [authenticate, resolveTenant, requireTenantWrite],
       schema: {
         tags: ['agents'],
         summary: '创建 Agent',
@@ -321,7 +327,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/agents/:agentId/versions',
     {
-      preHandler: [authenticate, requireRole('OWNER', 'ADMIN', 'MEMBER')],
+      preHandler: [authenticate, resolveTenant, requireTenantWrite],
       schema: {
         tags: ['agents'],
         summary: '发布新版本',
@@ -391,7 +397,12 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/runs',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('runs:write')],
+      preHandler: [
+        authenticate,
+        skipIfApiKey(resolveTenant),
+        skipIfApiKey(requireTenantWrite),
+        requireScope('runs:write'),
+      ],
       schema: {
         tags: ['runs'],
         summary: '启动 Agent 运行',
@@ -411,10 +422,11 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
     async (request, reply) => {
       const tenantId = requireTenantId(request);
       const input = request.body;
+      const projectId = resolveApiKeyProject(request);
 
       const result = await withTenant(tenantId, async (tx) => {
         const agent = await tx.agent.findFirst({
-          where: { id: input.agentId, tenantId },
+          where: { id: input.agentId, tenantId, ...(projectId ? { projectId } : {}) },
           select: {
             id: true,
             projectId: true,
@@ -442,7 +454,11 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
         // 幂等：同 key 直接返回已有 run
         if (input.idempotencyKey) {
           const existing = await tx.run.findFirst({
-            where: { tenantId, idempotencyKey: input.idempotencyKey },
+            where: {
+              tenantId,
+              idempotencyKey: input.idempotencyKey,
+              ...(projectId ? { projectId } : {}),
+            },
             select: { id: true, status: true },
           });
           if (existing) {
@@ -488,7 +504,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/runs',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('runs:read')],
       schema: {
         tags: ['runs'],
         summary: '运行列表',
@@ -527,10 +543,12 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
     async (request) => {
       const tenantId = requireTenantId(request);
       const { agentId, status, limit, cursor } = request.query;
+      const projectId = resolveApiKeyProject(request);
 
       return withTenant(tenantId, async (tx) => {
         const where = {
           tenantId,
+          ...(projectId ? { projectId } : {}),
           ...(agentId ? { agentId } : {}),
           ...(status ? { status } : {}),
         };
@@ -586,7 +604,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
   router.get(
     '/runs/:runId',
     {
-      preHandler: [authenticate, skipIfApiKey(resolveTenant)],
+      preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('runs:read')],
       schema: {
         tags: ['runs'],
         summary: '运行详情（含每步用量与成本）',
@@ -599,10 +617,11 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
     async (request) => {
       const tenantId = requireTenantId(request);
       const { runId } = request.params;
+      const projectId = resolveApiKeyProject(request);
 
       return withTenant(tenantId, async (tx) => {
         const run = await tx.run.findFirst({
-          where: { id: runId, tenantId },
+          where: { id: runId, tenantId, ...(projectId ? { projectId } : {}) },
           select: {
             id: true,
             status: true,

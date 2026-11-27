@@ -91,6 +91,25 @@ export async function listBillableTenants(): Promise<TenantBillingRow[]> {
 
 export type { TenantBillingRow };
 
+const invoiceSummary = { id: true, number: true, totalUsd: true, lineItems: true } as const;
+
+function findPeriodInvoice(tx: TenantTx, tenantId: string, periodStart: Date) {
+  return tx.invoice.findFirst({ where: { tenantId, periodStart }, select: invoiceSummary });
+}
+
+function existingInvoiceResult(
+  invoice: NonNullable<Awaited<ReturnType<typeof findPeriodInvoice>>>,
+): GenerateInvoiceResult {
+  return {
+    created: false,
+    reason: `该周期已出账（${invoice.number}）`,
+    invoiceId: invoice.id,
+    number: invoice.number,
+    totalUsd: Number(invoice.totalUsd),
+    lineItems: Array.isArray(invoice.lineItems) ? invoice.lineItems : [],
+  };
+}
+
 /**
  * 为单个租户生成账单。
  *
@@ -105,35 +124,20 @@ export async function generateInvoice(
 
   // --- 1) 幂等检查 ---
   const existing = await withTenant(tenantId, async (tx) =>
-    tx.invoice.findFirst({
-      where: { tenantId, periodStart: period.start },
-      select: { id: true, number: true, totalUsd: true, lineItems: true },
-    }),
+    findPeriodInvoice(tx, tenantId, period.start),
   );
 
-  if (existing) {
-    return {
-      created: false,
-      reason: `该周期已出账（${existing.number}）`,
-      invoiceId: existing.id,
-      number: existing.number,
-      totalUsd: Number(existing.totalUsd),
-      lineItems: Array.isArray(existing.lineItems) ? existing.lineItems : [],
-    };
-  }
+  if (existing) return existingInvoiceResult(existing);
 
   // --- 2) 读取租户计费信息 ---
   const tenant = await loadTenantBillingRow(tenantId);
   if (!tenant) return { created: false, reason: '租户不存在' };
 
-  // --- 3) 汇总用量（按凭据来源拆分） ---
-  //
-  // 为什么必须按来源拆分：BYO 客户自己买了 token，平台不能再收一遍模型费。
-  // 拆分后账单只对 PLATFORM 部分加价——这是本轮修复的核心。
+  // 账单从计费事实取数，避免月结先于看板用量汇总时少收。
   const usage = await withTenant(tenantId, async (tx) => {
-    const byKindAndSource = await tx.usageDaily.groupBy({
+    const byKindAndSource = await tx.usageEvent.groupBy({
       by: ['kind', 'credentialSource'],
-      where: { tenantId, day: { gte: period.start, lt: period.end } },
+      where: { tenantId, occurredAt: { gte: period.start, lt: period.end } },
       _sum: { quantity: true, costUsd: true },
     });
 
@@ -191,21 +195,26 @@ export async function generateInvoice(
     return { created: false, reason: '干跑模式，未写入', preview: calculation };
   }
 
-  // --- 5) 写入（事务内保证 number 唯一） ---
-  const invoice = await withTenant(
+  // 串行化同一租户的出账，避免手动出账和月结同时生成一张账单。
+  const { invoice, created } = await withTenant(
     tenantId,
     async (tx: TenantTx) => {
+      await tx.$queryRaw`SELECT id FROM tenants WHERE id = ${tenantId} FOR UPDATE`;
+      const existing = await findPeriodInvoice(tx, tenantId, period.start);
+      if (existing) return { invoice: existing, created: false };
+
       const sequence = (await tx.invoice.count({ where: { tenantId } })) + 1;
       const number = buildInvoiceNumber({
         periodStart: period.start,
         tenantSlug: tenant.slug,
+        tenantId,
         sequence,
       });
 
       // 到期日：周期结束后 15 天
       const dueAt = new Date(period.end.getTime() + 15 * 24 * 3600 * 1000);
 
-      return tx.invoice.create({
+      const createdInvoice = await tx.invoice.create({
         data: {
           tenantId,
           number,
@@ -218,11 +227,13 @@ export async function generateInvoice(
           lineItems: calculation.lineItems as never,
           dueAt,
         },
-        select: { id: true, number: true, totalUsd: true, lineItems: true },
+        select: invoiceSummary,
       });
+      return { invoice: createdInvoice, created: true };
     },
     { timeoutMs: 30_000 },
   );
+  if (!created) return existingInvoiceResult(invoice);
 
   // --- 6) 审计（append-only） ---
   // 失败不影响账单本身：账单已写入，重复出账比缺审计更糟
