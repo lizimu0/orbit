@@ -3,9 +3,11 @@ import fastifyCors from '@fastify/cors';
 import fastifyHelmet from '@fastify/helmet';
 import fastifyRateLimit from '@fastify/rate-limit';
 import { HEADERS } from '@orbit/config';
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import fp from 'fastify-plugin';
 import { allowedOrigins, env, isDevelopment } from '../lib/env.js';
+import { getRateLimitRedis } from '../lib/rate-limit-redis.js';
+import { RedisRateLimitStore } from '../lib/rate-limit-store.js';
 
 /**
  * 安全相关的横切插件：helmet + cors + rate-limit + cookie。
@@ -73,7 +75,12 @@ const securityPlugin: FastifyPluginAsync = async (fastify) => {
 
   // ---------------------------------------------------------------------------
   // 限流：全局按 IP，登录态按 userId（在 keyGenerator 里区分）
+  //
+  // **多实例部署的关键**：计数器必须共享，否则 N 个实例各算各的配额，
+  // 实际限流放宽 N 倍。生产用 Redis store；开发/测试用内存（无需依赖）。
   // ---------------------------------------------------------------------------
+  const rateLimitStore = createRateLimitStore(fastify);
+
   await fastify.register(fastifyRateLimit, {
     global: true,
     max: env.RATE_LIMIT_GLOBAL_PER_MIN,
@@ -87,15 +94,44 @@ const securityPlugin: FastifyPluginAsync = async (fastify) => {
     },
     // 健康检查不能被限流，否则探针会把实例打挂
     allowList: (request) => request.url === '/healthz' || request.url === '/readyz',
-    // TODO(M4): 多实例部署时换成 Redis store（@fastify/rate-limit 的 redis 选项），
-    //           否则每个实例各算各的配额。
+    ...(rateLimitStore ? { store: rateLimitStore } : {}),
   });
 
-  fastify.log.debug(
-    { origins, globalPerMin: env.RATE_LIMIT_GLOBAL_PER_MIN },
+  fastify.log.info(
+    {
+      origins,
+      globalPerMin: env.RATE_LIMIT_GLOBAL_PER_MIN,
+      store: rateLimitStore ? 'redis' : 'memory',
+    },
     'security 插件已注册',
   );
 };
+
+/**
+ * 创建限流存储。
+ *
+ * 生产必须用 Redis：内存 store 在多实例下会失效（各算各的）。
+ * 开发/测试用内存，避免为了跑一次本地服务还得起 Redis。
+ */
+function createRateLimitStore(fastify: FastifyInstance): typeof RedisRateLimitStore | null {
+  if (env.NODE_ENV !== 'production') return null;
+
+  // 生产必须用 Redis。这里配好依赖后返回**构造器**——
+  // @fastify/rate-limit 会用 `new Store(options)` 创建实例，传实例会类型不匹配。
+  RedisRateLimitStore.configure({
+    redis: getRateLimitRedis(),
+    prefix: 'orbit:rl:',
+    onDegrade: (message, error) => {
+      if (error) {
+        fastify.log.error({ err: error instanceof Error ? error.message : String(error) }, message);
+      } else {
+        fastify.log.info(message);
+      }
+    },
+  });
+
+  return RedisRateLimitStore;
+}
 
 export default fp(securityPlugin, {
   name: 'security',

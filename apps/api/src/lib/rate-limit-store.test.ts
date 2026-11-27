@@ -1,0 +1,212 @@
+import type { Redis } from 'ioredis';
+import { describe, expect, it } from 'vitest';
+import { MemoryRateLimitStore, RedisRateLimitStore } from './rate-limit-store.js';
+
+/**
+ * 限流存储测试。
+ *
+ * 重点不在「能计数」，而在两件最容易做错的事：
+ *
+ * 1. **窗口语义**：计数器必须在窗口结束时重置。
+ *    - 每次 INCR 都 PEXPIRE → 窗口不断延长，永远到不了上限（等于没限流）
+ *    - 完全不设 PEXPIRE → 计数器永不过期（用户被永久封禁）
+ *
+ * 2. **降级行为**：Redis 不可用必须放行（fail-open）。
+ *    「限流器挂了就拒绝一切」会把 Redis 抖动放大成全站故障。
+ */
+
+/** 把回调式接口包成 Promise，便于断言 */
+function incrAsync(
+  store: {
+    incr: (
+      key: string,
+      cb: (e: Error | null, r?: { current: number; ttl: number }) => void,
+    ) => void;
+  },
+  key: string,
+): Promise<{ current: number; ttl: number }> {
+  return new Promise((resolve, reject) => {
+    store.incr(key, (error, result) => {
+      if (error) reject(error);
+      else resolve(result ?? { current: 0, ttl: 0 });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 内存实现
+// ---------------------------------------------------------------------------
+
+describe('MemoryRateLimitStore：窗口语义', () => {
+  it('首次请求计数为 1', async () => {
+    const store = new MemoryRateLimitStore();
+    const result = await incrAsync(store, 'k1');
+    expect(result.current).toBe(1);
+  });
+
+  it('同一窗口内连续累加', async () => {
+    const store = new MemoryRateLimitStore();
+    await incrAsync(store, 'k1');
+    await incrAsync(store, 'k1');
+    const third = await incrAsync(store, 'k1');
+    expect(third.current).toBe(3);
+  });
+
+  it('不同 key 互不影响', async () => {
+    const store = new MemoryRateLimitStore();
+    await incrAsync(store, 'user:a');
+    await incrAsync(store, 'user:a');
+    const other = await incrAsync(store, 'user:b');
+    expect(other.current).toBe(1);
+  });
+
+  it('child() 返回自身（不分组时共享 key 空间）', () => {
+    const store = new MemoryRateLimitStore();
+    const child = store.child({ path: '/x', prefix: '' } as never);
+    expect(child).toBe(store);
+  });
+
+  it('回调错误参数为 null（成功路径）', async () => {
+    const store = new MemoryRateLimitStore();
+    const error = await new Promise<Error | null>((resolve) => {
+      store.incr('k', (err) => resolve(err));
+    });
+    expect(error).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Redis 实现（假 redis）
+// ---------------------------------------------------------------------------
+
+function makeFakeRedis(behavior: { evalResult?: [number, number]; evalThrows?: boolean }): {
+  redis: Redis;
+  evalCalls: Array<{ script: string; key: string; args: string[] }>;
+} {
+  const evalCalls: Array<{ script: string; key: string; args: string[] }> = [];
+
+  const fake = {
+    async eval(script: string, _numKeys: number, key: string, ...args: string[]) {
+      evalCalls.push({ script, key, args });
+      if (behavior.evalThrows) throw new Error('ECONNREFUSED');
+      return behavior.evalResult ?? [1, 60_000];
+    },
+  };
+
+  return { redis: fake as unknown as Redis, evalCalls };
+}
+
+function configureStore(
+  redis: Redis,
+  onDegrade: (m: string, e: unknown) => void = () => undefined,
+): RedisRateLimitStore {
+  RedisRateLimitStore.configure({ redis, prefix: 'orbit:rl:', onDegrade });
+  return new RedisRateLimitStore({});
+}
+
+describe('RedisRateLimitStore：原子计数', () => {
+  it('使用 Lua 保证 INCR + PEXPIRE 原子性', async () => {
+    const { redis, evalCalls } = makeFakeRedis({ evalResult: [3, 45_000] });
+    const store = configureStore(redis);
+
+    const result = await incrAsync(store, 'user:1');
+
+    expect(result.current).toBe(3);
+    expect(result.ttl).toBe(45_000);
+
+    const script = evalCalls[0]?.script ?? '';
+    expect(script).toContain('INCR');
+    expect(script).toContain('PEXPIRE');
+    // 只在首次创建时设过期，否则每次 INCR 都重置窗口 = 没限流
+    expect(script).toContain('tonumber(current) == 1');
+  });
+
+  it('key 带前缀（避免与业务 key 冲突）', async () => {
+    const { redis, evalCalls } = makeFakeRedis({});
+    const store = configureStore(redis);
+    await incrAsync(store, 'user:1');
+    expect(evalCalls[0]?.key).toBe('orbit:rl:user:1');
+  });
+
+  it('child() 返回自身（共享同一 Redis key 空间）', () => {
+    const { redis } = makeFakeRedis({});
+    const store = configureStore(redis);
+    expect(store.child({ path: '/x', prefix: '' } as never)).toBe(store);
+  });
+
+  it('PTTL 返回 -1（无过期）时归一化为 0', async () => {
+    const { redis } = makeFakeRedis({ evalResult: [5, -1] });
+    const store = configureStore(redis);
+
+    const result = await incrAsync(store, 'k');
+    // -1 是 Redis 的「永不过期」哨兵值，不能当负数传给插件
+    expect(result.ttl).toBe(0);
+  });
+});
+
+describe('RedisRateLimitStore：降级（fail-open）', () => {
+  it('Redis 抛错时放行，且错误参数为 null', async () => {
+    const { redis } = makeFakeRedis({ evalThrows: true });
+    const store = configureStore(redis);
+
+    // 关键：callback 的第一个参数必须是 null。
+    // 传 Error 会让 @fastify/rate-limit 返回 500，把 Redis 抖动放大成全站故障。
+    const error = await new Promise<Error | null>((resolve) => {
+      store.incr('k', (err) => resolve(err));
+    });
+    expect(error).toBeNull();
+  });
+
+  it('降级时返回计数 0（任何合理上限下都会放行）', async () => {
+    const { redis } = makeFakeRedis({ evalThrows: true });
+    const store = configureStore(redis);
+
+    const result = await incrAsync(store, 'k');
+    expect(result.current).toBe(0);
+    expect(result.ttl).toBe(0);
+  });
+
+  it('降级回调被调用（让故障可见）', async () => {
+    const { redis } = makeFakeRedis({ evalThrows: true });
+    const messages: string[] = [];
+    const store = configureStore(redis, (message) => messages.push(message));
+
+    await incrAsync(store, 'k');
+    expect(messages.length).toBeGreaterThan(0);
+    expect(messages[0]).toContain('降级');
+  });
+
+  it('连续失败只告警一次（避免日志刷屏）', async () => {
+    const { redis } = makeFakeRedis({ evalThrows: true });
+    const messages: string[] = [];
+    const store = configureStore(redis, (message) => messages.push(message));
+
+    for (let i = 0; i < 5; i += 1) {
+      await incrAsync(store, 'k');
+    }
+    // 只第一次告警；恢复时才再报一次
+    expect(messages).toHaveLength(1);
+  });
+
+  it('未配置 deps 时直接放行（开发环境无 Redis）', async () => {
+    // 不调用 configure，模拟未初始化
+    const store = new RedisRateLimitStore({});
+    const result = await incrAsync(store, 'k');
+    expect(result.current).toBe(0);
+  });
+});
+
+describe('实现一致性（换实现不应改变行为）', () => {
+  it('成功路径的计数与 ttl 形状一致', async () => {
+    const memory = new MemoryRateLimitStore();
+    const { redis } = makeFakeRedis({ evalResult: [1, 60_000] });
+    const redisStore = configureStore(redis);
+
+    const m = await incrAsync(memory, 'k');
+    const r = await incrAsync(redisStore, 'k');
+
+    expect(m.current).toBe(r.current);
+    expect(typeof m.ttl).toBe('number');
+    expect(typeof r.ttl).toBe('number');
+  });
+});
