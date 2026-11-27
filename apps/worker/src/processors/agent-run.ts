@@ -1,4 +1,4 @@
-import { QUEUE_NAMES } from '@orbit/config';
+import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES } from '@orbit/config';
 import { broadcastEvent, type TenantTx, withTenant } from '@orbit/db';
 import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
 import {
@@ -68,7 +68,10 @@ function getRetriever(): DbRetriever {
   const gw = getGateway();
   retriever = createRetriever({
     embedQuery: async (text) => {
-      const result = await gw.embed('embed', [text]);
+      // 查询向量必须与入库时同一维度，否则相似度计算无意义
+      const result = await gw.embed('embed', [text], {
+        dimensions: PLATFORM_EMBEDDING_DIMENSIONS,
+      });
       const vector = result.embeddings[0];
       if (!vector) throw new Error('嵌入服务未返回向量');
       return vector;

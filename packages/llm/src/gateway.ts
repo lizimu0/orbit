@@ -330,7 +330,21 @@ export class DefaultLlmGateway implements LlmGateway {
   async embed(
     alias: string,
     input: string[],
-    signal?: AbortSignal,
+    options?: {
+      signal?: AbortSignal;
+      /**
+       * 目标维度。
+       *
+       * 为什么需要：平台向量列固定 `vector(1536)`（ADR-013），
+       * 而不同供应商的 embedding 模型维度各异（1024 / 1536 / 3072 / 3584）。
+       * 支持降维的模型（OpenAI、部分兼容实现）可通过该参数对齐；
+       * 不支持降维的模型会返回原始维度，由调用方校验并报错。
+       *
+       * 此前这个参数在 gateway 层被丢弃（provider 支持但没往下传），
+       * 导致非 1536 维模型写入必然失败。
+       */
+      dimensions?: number;
+    },
   ): Promise<EmbeddingResult & { costUsd: number }> {
     const candidates = this.candidatesFor(alias);
     let lastError: unknown;
@@ -338,7 +352,14 @@ export class DefaultLlmGateway implements LlmGateway {
     for (const candidate of candidates) {
       const provider = await this.options.resolveProvider(candidate.provider);
       try {
-        const result = await provider.embed({ model: candidate.model, input }, signal);
+        const result = await provider.embed(
+          {
+            model: candidate.model,
+            input,
+            ...(options?.dimensions ? { dimensions: options.dimensions } : {}),
+          },
+          options?.signal,
+        );
         const pricing = await this.pricingFor(candidate.provider, result.model);
         const costUsd = computeEmbeddingCost(result.usage.inputTokens, pricing);
         this.emit({

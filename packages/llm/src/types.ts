@@ -280,7 +280,7 @@ export interface LlmGateway {
   embed(
     alias: string,
     input: string[],
-    signal?: AbortSignal,
+    options?: { signal?: AbortSignal; dimensions?: number },
   ): Promise<EmbeddingResult & { costUsd: number }>;
   /** 列出可用别名，给前端做模型选择器 */
   listAliases(): string[];

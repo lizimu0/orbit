@@ -306,16 +306,45 @@ describe('向量维度守卫（ADR-013）', () => {
     expect(found, '缺少 app.assert_embedding_dim()，应用层无法给出可读错误').toBe(true);
   });
 
-  it('worker 里的维度常量与 schema 一致', () => {
-    const workerSrc = readFileSync(
-      join(here, '..', '..', '..', 'apps', 'worker', 'src', 'processors', 'document-ingest.ts'),
+  it('共享维度常量与 schema 一致', () => {
+    // 常量已从 worker 提升到 @orbit/config（api 与 worker 共用）。
+    // 此前两边各有一份字面量，改一处漏一处会导致
+    // 「入库 1536、查询 1024」这种静默错误 —— 向量维度不匹配时
+    // 相似度计算完全无意义，但不会报错。
+    const configSrc = readFileSync(
+      join(here, '..', '..', '..', 'packages', 'config', 'src', 'constants.ts'),
       'utf8',
     );
-    const workerDim = /PLATFORM_EMBEDDING_DIMENSIONS\s*=\s*(\d+)/.exec(workerSrc)?.[1];
-    expect(workerDim, 'worker 里找不到 PLATFORM_EMBEDDING_DIMENSIONS').toBeDefined();
+    const configDim = /PLATFORM_EMBEDDING_DIMENSIONS\s*=\s*(\d+)/.exec(configSrc)?.[1];
+    expect(configDim, 'config 里找不到 PLATFORM_EMBEDDING_DIMENSIONS').toBeDefined();
 
     const schemaDim = /vector\((\d+)\)/.exec(readSchema())?.[1];
-    expect(workerDim, 'worker 与 schema 的维度定义已漂移').toBe(schemaDim);
+    expect(configDim, 'config 与 schema 的维度定义已漂移').toBe(schemaDim);
+  });
+
+  it('消费方从 config 引入，不再各自硬编码', () => {
+    // 确保没有人又写了一份 `const PLATFORM_EMBEDDING_DIMENSIONS = 1536`
+    const consumers = [
+      ['apps', 'worker', 'src', 'processors', 'document-ingest.ts'],
+      ['apps', 'api', 'src', 'modules', 'chat', 'service.ts'],
+      ['apps', 'worker', 'src', 'processors', 'agent-run.ts'],
+    ];
+
+    for (const parts of consumers) {
+      const src = readFileSync(join(here, '..', '..', '..', ...parts), 'utf8');
+      const path = parts.join('/');
+
+      // 必须从 @orbit/config 引入
+      expect(src, `${path} 应从 @orbit/config 引入维度常量`).toMatch(
+        /PLATFORM_EMBEDDING_DIMENSIONS[^;]*from '@orbit\/config'/,
+      );
+
+      // 且不能再有本地赋值
+      expect(
+        /PLATFORM_EMBEDDING_DIMENSIONS\s*=\s*\d+/.test(src),
+        `${path} 不应再硬编码维度（会与 config 漂移）`,
+      ).toBe(false);
+    }
   });
 });
 

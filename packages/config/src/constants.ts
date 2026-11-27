@@ -56,3 +56,20 @@ export const WEBHOOK_EVENTS = [
   'subscription.updated',
 ] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
+
+/**
+ * 平台统一的向量维度。
+ *
+ * 必须与以下三处保持一致（ADR-013）：
+ *   1. prisma schema 的 `vector(1536)`
+ *   2. SQL 里的 `app.embedding_dimensions()`
+ *   3. knowledge_bases 的 CHECK 约束
+ *
+ * 为什么固定：pgvector 的 HNSW 索引要求维度固定，无维度列无法建索引，
+ * 检索会退化为全表扫描。
+ *
+ * 为什么提到 config 共享：此前 worker 与 api 各有一份字面量，
+ * 改一处漏一处会导致「入库 1536、查询 1024」这种静默错误
+ * —— 向量维度不匹配时相似度计算完全无意义，但不会报错。
+ */
+export const PLATFORM_EMBEDDING_DIMENSIONS = 1536;

@@ -1,3 +1,4 @@
+import { PLATFORM_EMBEDDING_DIMENSIONS } from '@orbit/config';
 import type { ChatMessageInput, SseEvent } from '@orbit/contracts';
 import { lookupPrice, type ModelPricing, recordUsage, type TenantTx, withTenant } from '@orbit/db';
 import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
@@ -107,7 +108,10 @@ function getGateway(): LlmGateway {
 function getRetriever(gateway: LlmGateway): DbRetriever {
   cachedRetriever ??= createRetriever({
     embedQuery: async (text) => {
-      const result = await gateway.embed('embed', [text]);
+      // 查询向量必须与入库时同一维度，否则相似度计算无意义
+      const result = await gateway.embed('embed', [text], {
+        dimensions: PLATFORM_EMBEDDING_DIMENSIONS,
+      });
       const vector = result.embeddings[0];
       if (!vector) {
         throw new Error('嵌入服务未返回向量');

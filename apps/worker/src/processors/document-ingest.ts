@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { QUEUE_NAMES } from '@orbit/config';
+import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES } from '@orbit/config';
 import { broadcastEvent, prisma, recordUsage, withTenant } from '@orbit/db';
 import { createGateway, type LlmGateway } from '@orbit/llm';
 import { InMemoryStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
@@ -41,7 +41,6 @@ const MAX_PARSE_BYTES = 50 * 1024 * 1024;
  * 无维度列无法建索引，检索会退化为全表扫描。
  * 不同维度的模型通过 `dimensions` 参数降维到 1536 再入库。
  */
-const PLATFORM_EMBEDDING_DIMENSIONS = 1536;
 
 let gateway: LlmGateway | null = null;
 let storage: ObjectStorage | null = null;
@@ -150,6 +149,10 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
       const result = await getGateway().embed(
         'embed',
         batch.map((chunk) => chunk.content),
+        // 显式要求 1536 维：平台向量列固定 vector(1536)（ADR-013）。
+        // 支持降维的模型会按此返回；不支持的模型会忽略该参数，
+        // 由下方的两层校验拦住并给出清晰错误。
+        { dimensions: PLATFORM_EMBEDDING_DIMENSIONS },
       );
       embeddings.push(...result.embeddings);
       // 累积嵌入用量：必须按批次累加，只记最后一批会漏掉绝大部分成本
