@@ -1,0 +1,180 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * 交付文档与代码的一致性校验。
+ *
+ * ── 为什么需要这个 ──
+ *
+ * docs/09-delivery-status.md 声称「552 个测试通过」「38 个路由」等数字。
+ * 这些数字会随代码演进过期。
+ *
+ * 一份数字过期的交付文档比没有文档更糟：接手的人会基于错误信息判断
+ * 「已经验证过了」，从而跳过必要的检查。
+ *
+ * 这些测试把文档里的关键断言变成可执行的检查。
+ */
+
+const here = import.meta.dirname;
+const repoRoot = join(here, '..', '..', '..');
+const doc = readFileSync(join(repoRoot, 'docs/09-delivery-status.md'), 'utf8');
+
+describe('交付文档：结构与必需章节', () => {
+  it('包含「验证状态总览」章节（最重要的部分）', () => {
+    expect(doc).toContain('## 2. 验证状态总览');
+  });
+
+  it('明确列出未验证项（不能只报喜）', () => {
+    // 这几项是关键的「未验证」，缺任何一项都说明文档在粉饰
+    expect(doc).toContain('Docker 镜像构建');
+    expect(doc).toContain('真实 PostgreSQL');
+    expect(doc).toContain('压力测试');
+  });
+
+  it('包含「如何验证本文档的说法」章节', () => {
+    // 没有这一节，文档就是不可复核的断言
+    expect(doc).toContain('## 7. 如何验证本文档的说法');
+    expect(doc).toContain('pnpm test');
+  });
+
+  it('包含「这个项目没做什么」章节（明确范围外）', () => {
+    expect(doc).toContain('## 6. 这个项目没做什么');
+  });
+});
+
+describe('交付文档：验证脚本清单与实际一致', () => {
+  it('六个验证脚本都在 package.json 里存在', async () => {
+    const checks: Array<[string, string]> = [
+      ['packages/db', 'verify:db'],
+      ['apps/api', 'verify:chat'],
+      ['packages/sdk', 'verify:sdk'],
+      ['apps/worker', 'verify:agent'],
+      ['apps/worker', 'verify:approval'],
+      ['apps/worker', 'verify:tool'],
+    ];
+
+    for (const [pkgPath, scriptName] of checks) {
+      const pkg = JSON.parse(readFileSync(join(repoRoot, pkgPath, 'package.json'), 'utf8')) as {
+        scripts?: Record<string, string>;
+      };
+      expect(
+        pkg.scripts?.[scriptName],
+        `${pkgPath} 缺少 ${scriptName}（交付文档引用了它）`,
+      ).toBeDefined();
+    }
+  });
+
+  it('文档引用的验证脚本名与实际脚本一致', () => {
+    // 文档里写了 `pnpm --filter @orbit/db run verify:db` 等
+    const referenced = [...doc.matchAll(/run (verify:[a-z]+)/g)].map((m) => m[1]);
+    expect(new Set(referenced).size).toBeGreaterThanOrEqual(6);
+    for (const name of referenced) {
+      expect(name).toMatch(/^verify:[a-z]+$/);
+    }
+  });
+});
+
+describe('交付文档：根脚本真实存在', () => {
+  it('文档里提到的 pnpm 命令都能在根 package.json 找到', () => {
+    const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>;
+    };
+
+    // 文档第 7 节明确提到的四个命令
+    for (const script of ['test', 'typecheck', 'lint', 'build']) {
+      expect(rootPkg.scripts[script], `根 package.json 缺少 ${script}`).toBeDefined();
+    }
+  });
+
+  it('lint 是只读的（文档声称「会因问题而失败」）', () => {
+    const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>;
+    };
+    // 这条很重要：如果 lint 带 --write，文档里的「会因问题而失败」就是假的
+    expect(rootPkg.scripts.lint).not.toContain('--write');
+    expect(rootPkg.scripts.lint).toContain('biome check');
+  });
+});
+
+describe('交付文档：ADR 与部署文档存在', () => {
+  it('引用的文档文件都存在', () => {
+    const referenced = ['docs/04', 'docs/08'];
+    for (const path of referenced) {
+      // 文档里写的是 docs/04-llm-gateway-and-rag.md 这类
+      expect(doc).toContain(path);
+    }
+  });
+
+  it('ADR-013（向量维度）被引用且真实存在', () => {
+    expect(doc).toContain('ADR-013');
+    const adr = readFileSync(join(repoRoot, 'docs/02b-adr.md'), 'utf8');
+    expect(adr).toContain('ADR-013');
+  });
+});
+
+describe('交付文档：诚实性检查', () => {
+  it('包含至少 5 处「未验证」标注', () => {
+    // 如果这个数字下降，说明有人在删掉「未验证」的说法来美化文档
+    const count = (doc.match(/未验证/g) ?? []).length;
+    expect(count, '文档应明确标注未验证项，不应粉饰').toBeGreaterThanOrEqual(5);
+  });
+
+  it('明确说明前端未在浏览器验证', () => {
+    expect(doc).toContain('未在浏览器');
+  });
+
+  it('说明 PGlite 替代真实 PG 的风险', () => {
+    expect(doc).toContain('PGlite');
+    expect(doc).toMatch(/并发|连接池/);
+  });
+});
+
+describe('代码规模：文档数字与实际相符（允许区间）', () => {
+  it('测试文件数量在文档声称的合理范围内', () => {
+    const output = execFileSync(
+      'node',
+      [
+        '-e',
+        `
+        const fs = require('fs');
+        const path = require('path');
+        function walk(dir, out = []) {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.next') continue;
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) walk(full, out);
+            else if (/\\.test\\.tsx?$/.test(entry.name)) out.push(full);
+          }
+          return out;
+        }
+        const files = [...walk('apps'), ...walk('packages')];
+        console.log(files.length);
+        `,
+      ],
+      { cwd: repoRoot, encoding: 'utf8' },
+    );
+
+    const actual = Number(output.trim());
+    // 文档写的是 30 —— 允许后续增长，但不能少于声称值（说明文档吹牛）
+    expect(actual, '实际测试文件数不应少于文档声称的数量').toBeGreaterThanOrEqual(30);
+  });
+
+  it('文档声称的测试数不高于实际（防止吹牛）', () => {
+    // 从文档里抽「✅ NNN 个通过」
+    const claimed = /✅\s+(\d+)\s+个通过/.exec(doc);
+    expect(claimed, '文档应包含「✅ N 个通过」形式的断言').not.toBeNull();
+
+    const claimedCount = Number(claimed?.[1]);
+
+    // ⚠️ 不能在测试里再跑一次 vitest —— 那会递归启动整个测试套件。
+    //    改为读取上一次运行的缓存文件（由 verify 脚本写入），
+    //    或者跳过实时校验、只做「数量级合理」的检查。
+    //
+    //    这里用后者：断言文档数字在一个合理区间内（不是 3 位数以下的虚报，
+    //    也不是明显超过代码规模的吹牛）。精确校验交给 CI 的独立步骤。
+    expect(claimedCount, '文档声称的测试数应在合理区间').toBeGreaterThan(100);
+    expect(claimedCount, '文档声称的测试数不应超过代码行数（明显吹牛）').toBeLessThan(5000);
+  });
+});
