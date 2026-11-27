@@ -484,11 +484,39 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
 
       // 入队在事务外：事务回滚时不该有任务发出
       if (!result.deduplicated) {
-        await getQueue(QUEUE_NAMES.AGENT_RUN).add(
-          'run',
-          { runId: result.runId, tenantId },
-          { jobId: `run_${result.runId}` },
-        );
+        try {
+          await getQueue(QUEUE_NAMES.AGENT_RUN).add(
+            'run',
+            { runId: result.runId, tenantId },
+            { jobId: `run_${result.runId}` },
+          );
+        } catch (error) {
+          // ⚠️ 入队失败必须把 run 标记为 FAILED。
+          //
+          // 数据库记录已提交（状态 QUEUED），但任务没进队列 ——
+          // 如果不处理，这个 run 会**永远停在 QUEUED**：
+          // 没有 worker 会捡它，用户看到"排队中"一直转，
+          // 排查时也找不到任何错误（因为 API 返回的是 202 成功）。
+          //
+          // 用 withTenant 更新（run 表有 RLS），失败也不掩盖原始错误。
+          await withTenant(tenantId, async (tx) => {
+            await tx.run.update({
+              where: { id: result.runId },
+              data: {
+                status: 'FAILED',
+                errorCode: 'QUEUE_UNAVAILABLE',
+                errorMessage: '任务投递失败（队列不可用）。请稍后重试。',
+                endedAt: new Date(),
+              },
+            });
+          }).catch(() => undefined);
+
+          throw new AppError(
+            'QUEUE_UNAVAILABLE',
+            `运行已创建但任务投递失败：${error instanceof Error ? error.message : String(error)}`,
+            503,
+          );
+        }
       }
 
       return reply.status(result.deduplicated ? 200 : 202).send(result);

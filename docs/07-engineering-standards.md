@@ -398,3 +398,37 @@ pnpm --filter @orbit/worker dev   # 只跑 worker
 
 - 15 个单元测试（窗口语义、原子性、降级、熔断、实现一致性）
 - 运行时验证：Redis 不可达时 401（非 500），耗时 2ms，降级日志仅 1 条
+
+---
+
+## ⚠️ `prisma db push` 会删掉原生 SQL 创建的索引
+
+**现象**：本地跑过 `pnpm db:push` 之后，HNSW 向量索引、NULL-safe 唯一索引等
+全部消失，冒烟测试报「HNSW 索引缺失」。
+
+**原因**：`db push` 会按 Prisma schema 对齐数据库结构。
+Prisma schema 里没有声明这些索引（它们是用 `03_indexes.sql` 等原生 SQL 建的），
+所以 push 时被当作"多余对象"删除。
+
+**影响**：
+
+- 向量检索退化为全表扫描（数据量大时极慢）
+- 用量汇总可能重复累加（NULL-safe 唯一索引没了 → 账单算错）
+
+**正确做法**：
+
+```bash
+# 本地开发：push 之后**必须**重新应用 SQL
+pnpm db:push
+pnpm --filter @orbit/db run sql:apply   # ← 不能省
+
+# 或直接跑冒烟测试确认
+pnpm smoke --api http://localhost:4000
+```
+
+**生产环境不受影响**：用 `prisma migrate deploy`（按迁移文件执行），
+不会删除未在 schema 中声明的索引。migrator 服务在迁移后会自动跑 `sql:apply`。
+
+**根因层面的改进**：理想做法是把这些索引用 Prisma 的
+`@@index` 无法表达的表达式写进 migration SQL 文件，让 Prisma 感知到它们。
+当前用 `sql:apply` 幂等重放来保证一致性。

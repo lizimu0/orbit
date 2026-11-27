@@ -77,11 +77,15 @@ VALUES
     false,
     now()
   )
-ON CONFLICT (tier) DO UPDATE
-  SET name = EXCLUDED.name,
-      limits = EXCLUDED.limits,
-      monthly_usd = EXCLUDED.monthly_usd,
-      is_public = EXCLUDED.is_public;
+-- ⚠️ 这里是**首次初始化**，不是同步。
+--
+-- 用 DO NOTHING 而不是 DO UPDATE：
+--   管理员可以在管理端修改套餐（价格、限额、展示名）。
+--   如果这里是 DO UPDATE，**每次重新部署都会把管理员改的值覆盖回基线**，
+--   而且不会有任何报错 —— 客户发现套餐莫名恢复了原价。
+--
+--   需要主动同步基线时，用专门的脚本（sync-plans），不要靠部署时的迁移。
+ON CONFLICT (tier) DO NOTHING;
 
 -- ---------------------------------------------------------------------------
 -- 模型价格基线（USD / 1M tokens）。上线前用 `pnpm --filter @orbit/db run sync-prices`

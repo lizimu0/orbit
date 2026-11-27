@@ -50,6 +50,40 @@ const DEFAULT_LIMITS: Record<PlanTierName, QuotaLimits> = {
   ENTERPRISE: { llmTokensPerMonth: -1, runsPerMonth: -1, projects: -1, kbBytes: -1 },
 };
 
+/**
+ * 把数据库里的 plans.limits（任意 JSON）规整为 QuotaLimits。
+ *
+ * 为什么需要这层：
+ *   - limits 是 JSONB，写入方可能是管理端表单、SQL 手工修改、或历史版本
+ *   - 字段可能缺失、类型可能是字符串、可能是 null
+ *   - 直接 `as QuotaLimits` 会让 `undefined` 流进比较逻辑，
+ *     表现为「配额永远不超」（undefined > x 为 false）—— 静默失效
+ *
+ * 规则：
+ *   - 只接受有限数字；缺失/非法时用回落值
+ *   - 保留 -1（表示无限）语义
+ *   - 负值（除 -1）按 0 处理，避免脏数据造出「负配额」
+ */
+function normalizePlanLimits(raw: unknown, fallback: QuotaLimits): QuotaLimits {
+  if (!raw || typeof raw !== 'object') return fallback;
+
+  const source = raw as Record<string, unknown>;
+
+  const pick = (key: keyof QuotaLimits): number => {
+    const value = source[key];
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback[key];
+    if (value === -1) return -1; // 无限
+    return Math.max(0, value);
+  };
+
+  return {
+    llmTokensPerMonth: pick('llmTokensPerMonth'),
+    runsPerMonth: pick('runsPerMonth'),
+    projects: pick('projects'),
+    kbBytes: pick('kbBytes'),
+  };
+}
+
 export interface UsageSnapshot {
   periodStart: Date;
   periodEnd: Date;
@@ -93,7 +127,20 @@ export async function getUsageSnapshot(
     });
 
     const tier: PlanTierName = (subscription?.planTier ?? 'FREE') as PlanTierName;
-    const base = DEFAULT_LIMITS[tier] ?? DEFAULT_LIMITS.FREE;
+
+    // ⚠️ 限额以**数据库的 plans 表**为准，不是代码里的 DEFAULT_LIMITS。
+    //
+    //    管理端可以修改套餐限额（/v1/admin/plans/:tier），
+    //    如果这里读硬编码常量，后台改了不生效 —— 用户看到套餐变了但配额没变。
+    //
+    //    查不到时回落到 DEFAULT_LIMITS：数据库异常不应该把所有人的配额变成 0
+    //    （那会让整个平台不可用，比"配额暂时按默认值算"严重得多）。
+    const plan = await tx.plan.findUnique({
+      where: { tier },
+      select: { limits: true },
+    });
+
+    const base = normalizePlanLimits(plan?.limits, DEFAULT_LIMITS[tier] ?? DEFAULT_LIMITS.FREE);
 
     // overrides 是 JSON，可能只覆盖部分字段
     const overrides = (subscription?.overrides ?? {}) as Partial<Record<keyof QuotaLimits, number>>;

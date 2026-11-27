@@ -85,9 +85,45 @@ export interface RequestOptions {
 // ---------------------------------------------------------------------------
 
 let accessToken: string | null = null;
+/** access token 的过期时间戳（毫秒）；未知时为 null */
+let accessTokenExpiresAt: number | null = null;
 
 export function setAccessToken(token: string | null): void {
   accessToken = token;
+  accessTokenExpiresAt = token ? readJwtExpiry(token) : null;
+}
+
+/**
+ * 读取 token 的过期时间（毫秒时间戳）。
+ *
+ * 为什么要主动知道过期时间：
+ *   只靠 401 被动刷新有个体验问题 —— 用户点开页面、数据加载到一半，
+ *   token 恰好过期，请求先失败再刷新再重放，界面会闪一下。
+ *   更糟的是并发请求会各自触发一次 401（虽有 refreshPromise 去重，但仍有延迟）。
+ *
+ *   主动续期能在 token 快到期时先刷新，请求本身就不会失败。
+ *
+ * JWT 解析不做验签（前端无法验，也不需要）——
+ * 只读 exp 用于调度，安全性由后端保证。
+ */
+function readJwtExpiry(token: string): number | null {
+  try {
+    const payload = token.split('.')[1];
+    if (!payload) return null;
+    // base64url → base64
+    const normalized = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), '=');
+    const json = JSON.parse(atob(padded)) as { exp?: number };
+    return typeof json.exp === 'number' ? json.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 距离过期还有多久（毫秒）；未知时返回 null */
+function msUntilExpiry(): number | null {
+  if (!accessTokenExpiresAt) return null;
+  return accessTokenExpiresAt - Date.now();
 }
 
 export function getAccessToken(): string | null {
@@ -167,7 +203,29 @@ async function refreshSession(): Promise<boolean> {
         credentials: 'include',
         headers: { accept: 'application/json' },
       });
-      return response.ok;
+
+      if (!response.ok) return false;
+
+      // ⚠️ **必须保存新 token**。
+      //
+      // 早期实现只返回 response.ok，不更新 accessToken ——
+      // 后果是：刷新"成功"了，但下一个请求用的还是旧 token，
+      // 于是又 401，再刷新，再 401…… 表现为「登录后无法自动续期」，
+      // 用户 15 分钟后被踢回登录页。
+      //
+      // 这个 bug 在服务端主动续期（提前刷新）时也会暴露：
+      // 刷新后 token 没变，等于没刷。
+      const payload = (await response.json().catch(() => null)) as {
+        accessToken?: string;
+        access_token?: string;
+      } | null;
+
+      const nextToken = payload?.accessToken ?? payload?.access_token ?? null;
+      if (nextToken) {
+        setAccessToken(nextToken);
+      }
+
+      return true;
     } catch {
       return false;
     }
@@ -206,6 +264,22 @@ async function execute<T>(
   const DEFAULT_TIMEOUT_MS = 15_000;
   const timeoutSignal = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
   const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+  // ── 主动续期 ──
+  //
+  // 在发请求**之前**检查 token 是否即将过期。
+  // 提前量 60 秒：足够覆盖一次往返 + 时钟偏差，又不会频繁刷新。
+  //
+  // 为什么不等 401：等 401 意味着这次请求已经失败了，
+  // 用户会看到一次闪断（或至少多一个 RTT），并发请求还会各自撞 401。
+  //
+  // 失败不影响本次请求 —— 后续若真的 401，下面的被动刷新仍会兜住。
+  if (allowRefresh && accessToken && !path.startsWith('/auth/refresh')) {
+    const remaining = msUntilExpiry();
+    if (remaining !== null && remaining < 60_000) {
+      await refreshSession();
+    }
+  }
 
   let response: Response;
   try {

@@ -39,6 +39,23 @@ async function main(): Promise<void> {
     });
   });
 
+  /**
+   * 首位平台管理员。
+   *
+   * ── 为什么需要它 ──
+   *
+   * 管理端（/v1/admin/*）要求 `User.isPlatformAdmin = true`，
+   * 但没有管理端就无法把任何人设成管理员 —— 这是个鸡生蛋问题。
+   *
+   * 标准部署的解法：由 seed 把**首位**管理员预置出来。
+   * 生产环境通过 `PLATFORM_ADMIN_EMAIL` 指定（默认用 demo 账号）。
+   *
+   * ⚠️ 后续的管理员授予走管理端（/v1/admin/users/:id/platform-admin），
+   *    不需要再改环境变量。
+   */
+  const platformAdminEmail = process.env.PLATFORM_ADMIN_EMAIL ?? DEMO.ownerEmail;
+  const isFirstPlatformAdmin = platformAdminEmail.toLowerCase() === DEMO.ownerEmail.toLowerCase();
+
   const user = await withBypass(async (tx) =>
     tx.user.upsert({
       where: { email: DEMO.ownerEmail },
@@ -49,9 +66,21 @@ async function main(): Promise<void> {
         passwordHash,
         emailVerifiedAt: new Date(),
         locale: 'zh-CN',
+        // demo 账号即首位平台管理员（仅当它被指定为管理员时）
+        isPlatformAdmin: isFirstPlatformAdmin,
       },
     }),
   );
+
+  // 若已存在但不是管理员（旧部署升级），补设为管理员
+  if (isFirstPlatformAdmin && !user.isPlatformAdmin) {
+    await withBypass(async (tx) =>
+      tx.user.update({
+        where: { id: user.id },
+        data: { isPlatformAdmin: true },
+      }),
+    );
+  }
 
   await withBypass(async (tx) =>
     tx.membership.upsert({

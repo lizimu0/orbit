@@ -1,6 +1,6 @@
 'use client';
 
-import { Button, Card, CardContent, EmptyState, Skeleton } from '@orbit/ui';
+import { Button, Card, CardContent, EmptyState, Skeleton, Spinner, useToast } from '@orbit/ui';
 import { AlertCircle, RefreshCw, ScrollText, ShieldAlert } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { type AdminAuditEntry, listAdminAudit } from '@/lib/admin-api';
@@ -19,14 +19,19 @@ import { toErrorMessage } from '@/lib/api-client';
  * 这些操作绕过了 RLS，所以审计是唯一的追责依据。
  */
 export default function AdminAuditPage() {
+  const toast = useToast();
   const [data, setData] = useState<{ items: AdminAuditEntry[]; total: number } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cursor, setCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [platformOnly, setPlatformOnly] = useState(true);
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      setData(await listAdminAudit({ platformOnly, limit: 100 }));
+      const result = await listAdminAudit({ platformOnly, limit: 100 });
+      setData(result);
+      setCursor(result.nextCursor);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载审计日志失败'));
       setData(null);
@@ -36,6 +41,23 @@ export default function AdminAuditPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /** 追加下一页（游标分页，不重载已有数据） */
+  const loadMore = async (): Promise<void> => {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const next = await listAdminAudit({ platformOnly, limit: 100, cursor });
+      setData((prev) =>
+        prev ? { items: [...prev.items, ...next.items], total: next.total } : next,
+      );
+      setCursor(next.nextCursor);
+    } catch (cause) {
+      toast.toast({ title: '加载失败', description: toErrorMessage(cause), variant: 'error' });
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   if (error) {
     return (
@@ -139,6 +161,21 @@ export default function AdminAuditPage() {
               );
             })}
           </ul>
+
+          {/* 分页：管理端审计可能上万条，只显示前 100 会让排查漏掉更早的记录 */}
+          {cursor && (
+            <div className="flex justify-center pt-3">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore}
+                onClick={() => void loadMore()}
+              >
+                {loadingMore ? <Spinner className="mr-2 size-4" /> : null}
+                加载更多
+              </Button>
+            </div>
+          )}
         </>
       )}
     </div>

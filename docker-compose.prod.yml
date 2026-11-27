@@ -15,7 +15,16 @@ name: orbit-prod
 
 x-app-env: &app-env
   NODE_ENV: production
+  # ⚠️ 两个连接变量的语义必须分清（曾因写反导致生产无法启动）：
+  #
+  #   MIGRATION_DATABASE_URL  迁移账号：建表 / 装扩展 / 写 RLS 策略
+  #   DATABASE_URL            运行时账号：非特权角色（NOSUPERUSER NOBYPASSRLS）
+  #
+  # api/worker 把 DATABASE_URL 用作 RUNTIME_DATABASE_URL 的值 ——
+  # 因为 Prisma 客户端只认 DATABASE_URL，代码在 packages/db/src/index.ts
+  # 会优先读 RUNTIME_DATABASE_URL，缺失时生产环境直接抛错。
   DATABASE_URL: ${DATABASE_URL:?Set the runtime database URL}
+  RUNTIME_DATABASE_URL: ${DATABASE_URL:?Set the runtime database URL}
   REDIS_URL: ${REDIS_URL:-redis://redis:6379}
   API_URL: ${API_URL:?Set the public API URL}
   APP_URL: ${APP_URL:?Set the browser app URL}

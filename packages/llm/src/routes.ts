@@ -72,22 +72,28 @@ export const DEFAULT_ROUTES: Record<string, ModelRoute> = {
   },
   embed: {
     alias: 'embed',
-    candidates: [
-      // ⚠️ 当前供应商（intern-ai discovery）**没有 embedding 端点**，
-      //    此配置无法工作。启用 RAG 需要满足以下之一：
-      //      1. 换用提供 embedding 的供应商
-      //      2. 本地部署 embedding（如 Ollama + bge-m3，需注意 1536 维约束）
-      //
-      //    平台向量列固定 vector(1536)（ADR-013），
-      //    换模型前必须确认其输出维度。
-      {
-        provider: 'openai',
-        model: 'qwen3.8-27b',
-        weight: 1,
-        timeoutMs: 60_000,
-        maxRetries: 1,
-      },
-    ],
+    /**
+     * ⚠️ 向量化在**当前配置下不可用**，这是有意为之的显式失败。
+     *
+     * 之前的版本把这里指向一个 chat 模型（qwen3.8-27b），
+     * 结果是：上传文档 → worker 调 /embeddings → 供应商返回 404/400
+     * → 文档永久 FAILED，而错误信息指向"模型不存在"，
+     * 排查者很难意识到"我们根本没有配置 embedding 供应商"。
+     *
+     * 现在改为**空候选**：调用 `embed()` 会立刻抛
+     * 「alias embed 没有可用候选」——一眼就知道是配置缺失，
+     * 而不是去怀疑供应商或网络。
+     *
+     * ── 启用 RAG 需要做的事 ──
+     *
+     * 1. 准备一个提供 /embeddings 的 OpenAI 兼容端点
+     * 2. 确认其输出维度为 1536（平台硬约束，ADR-013）
+     * 3. 在下面添加候选，并配置对应的 key 与 baseURL
+     *
+     * 若供应商维度不是 1536 且支持 `dimensions` 参数，可直接指定；
+     * 否则需要改 PLATFORM_EMBEDDING_DIMENSIONS 并重建索引。
+     */
+    candidates: [],
   },
 };
 

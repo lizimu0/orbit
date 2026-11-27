@@ -1,4 +1,4 @@
-import { withBypass } from '@orbit/db';
+import { prisma, withBypass } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -30,6 +30,14 @@ import { platformAdminGuards, requireAdminUserId } from '../../middleware/platfo
 const tenantStatusSchema = z.enum(['ACTIVE', 'SUSPENDED', 'DELETED']);
 const planTierSchema = z.enum(['FREE', 'PRO', 'TEAM', 'ENTERPRISE']);
 
+/** 取操作者邮箱（平台审计需要可读的操作者标识） */
+async function loadActorEmail(adminId: string): Promise<string | null> {
+  const user = await prisma.user.findUnique({
+    where: { id: adminId },
+    select: { email: true },
+  });
+  return user?.email ?? null;
+}
 export const adminRoutes: FastifyPluginAsync = async (app) => {
   const router = app.withTypeProvider<ZodTypeProvider>();
 
@@ -380,8 +388,29 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           select: { id: true, status: true, suspendedAt: true },
         });
 
-        // 审计记到**被操作的租户**下：这样该租户的管理员也能看到
-        // "谁在什么时候停用了我们"。
+        // 停用/恢复**同时**写两处：
+        //   1. 平台审计（跨租户运维记录，只有平台管理员能看）
+        //   2. 租户审计（该租户的管理员有权知道"谁在什么时候停用了我们"）
+        //
+        // 这是有意的透明性：封禁决定不该是黑箱。
+        // 但其他平台操作（授予管理员、改套餐）不写租户审计 —— 见各自实现。
+        const actorEmail = await loadActorEmail(adminId);
+        await tx.platformAuditLog.create({
+          data: {
+            actorUserId: adminId,
+            actorEmail,
+            action:
+              status === 'SUSPENDED' ? 'platform.tenant.suspended' : 'platform.tenant.restored',
+            resourceType: 'tenant',
+            resourceId: tenantId,
+            targetTenantId: tenantId,
+            before: { status: before.status } as never,
+            after: { status, ...(reason ? { reason } : {}) } as never,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
+        });
+
         await tx.auditLog.create({
           data: {
             tenantId,
@@ -551,27 +580,28 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         // 平台级操作，没有明确的租户归属。
         // 记到**操作者自己所属的第一个租户**下最合理 ——
         // 这样这条记录会出现在操作者所在租户的审计里，便于追溯。
-        const actorMembership = await tx.membership.findFirst({
-          where: { userId: adminId },
-          select: { tenantId: true },
-        });
 
-        if (actorMembership) {
-          await tx.auditLog.create({
-            data: {
-              tenantId: actorMembership.tenantId,
-              actorType: 'user',
-              actorUserId: adminId,
-              action: isPlatformAdmin ? 'platform.admin.granted' : 'platform.admin.revoked',
-              resourceType: 'user',
-              resourceId: userId,
-              before: { isPlatformAdmin: before.isPlatformAdmin } as never,
-              after: { isPlatformAdmin, targetEmail: before.email } as never,
-              ip: request.ip,
-              userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
-            },
-          });
-        }
+        // ⚠️ 只写平台审计，**不写租户审计**。
+        //
+        // 早期实现记到「操作者自己所属的租户」下，后果是：
+        // 该租户的管理员会在自己的审计页面看到
+        // 「平台把某人的管理员权限授予了别人」—— 这是跨租户的运维行为，
+        // 不该泄露给被运维的租户。
+        const actorEmail = await loadActorEmail(adminId);
+        await tx.platformAuditLog.create({
+          data: {
+            actorUserId: adminId,
+            actorEmail,
+            action: isPlatformAdmin ? 'platform.admin.granted' : 'platform.admin.revoked',
+            resourceType: 'user',
+            resourceId: userId,
+            // 目标用户不属于某个特定租户，不设 targetTenantId
+            before: { isPlatformAdmin: before.isPlatformAdmin } as never,
+            after: { isPlatformAdmin, targetEmail: before.email } as never,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
+        });
 
         return { id: updated.id, isPlatformAdmin: updated.isPlatformAdmin };
       });
@@ -675,29 +705,23 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           },
         });
 
-        const actorMembership = await tx.membership.findFirst({
-          where: { userId: adminId },
-          select: { tenantId: true },
+        // 套餐是全局配置，不属于任何租户 → 只写平台审计。
+        const actorEmail = await loadActorEmail(adminId);
+        await tx.platformAuditLog.create({
+          data: {
+            actorUserId: adminId,
+            actorEmail,
+            action: 'platform.plan.updated',
+            resourceType: 'plan',
+            resourceId: tier,
+            before: {
+              name: before.name,
+              monthlyUsd: before.monthlyUsd === null ? null : Number(before.monthlyUsd),
+            } as never,
+            after: body as never,
+            ip: request.ip,
+          },
         });
-
-        if (actorMembership) {
-          await tx.auditLog.create({
-            data: {
-              tenantId: actorMembership.tenantId,
-              actorType: 'user',
-              actorUserId: adminId,
-              action: 'platform.plan.updated',
-              resourceType: 'plan',
-              resourceId: tier,
-              before: {
-                name: before.name,
-                monthlyUsd: before.monthlyUsd === null ? null : Number(before.monthlyUsd),
-              } as never,
-              after: body as never,
-              ip: request.ip,
-            },
-          });
-        }
 
         return {
           tier: updated.tier,
@@ -922,47 +946,61 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       const { tenantId, action, platformOnly, limit, cursor } = request.query;
 
       return withBypass(async (tx) => {
+        // 数据源：platform_audit_logs（平台级操作）。
+        //
+        // 为什么不查 audit_logs：
+        //   平台操作不再写入租户审计（避免跨租户信息泄露）。
+        //   历史上曾有部分记录写进了 audit_logs，那些记录仍可通过
+        //   租户内的 /v1/audit-logs 查到 —— 这里只展示新的平台审计。
         const where = {
-          ...(tenantId ? { tenantId } : {}),
+          ...(tenantId ? { targetTenantId: tenantId } : {}),
           ...(action ? { action } : {}),
           ...(platformOnly ? { action: { startsWith: 'platform.' } } : {}),
         };
 
         const [total, rows] = await Promise.all([
-          tx.auditLog.count({ where }),
-          tx.auditLog.findMany({
+          tx.platformAuditLog.count({ where }),
+          tx.platformAuditLog.findMany({
             where,
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
             take: limit,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             select: {
               id: true,
-              tenantId: true,
+              targetTenantId: true,
               action: true,
               resourceType: true,
               resourceId: true,
-              actorType: true,
               actorUserId: true,
+              actorEmail: true,
               ip: true,
               createdAt: true,
-              tenant: { select: { name: true } },
-              actorUser: { select: { email: true } },
             },
           }),
         ]);
+
+        // 目标租户名：一次查询拿全，避免 N+1
+        const targetIds = [
+          ...new Set(rows.map((r) => r.targetTenantId).filter(Boolean)),
+        ] as string[];
+        const tenants = await tx.tenant.findMany({
+          where: { id: { in: targetIds } },
+          select: { id: true, name: true },
+        });
+        const nameMap = new Map(tenants.map((t) => [t.id, t.name]));
 
         const last = rows[rows.length - 1];
         return {
           items: rows.map((row) => ({
             id: row.id,
-            tenantId: row.tenantId,
-            tenantName: row.tenant?.name ?? null,
+            tenantId: row.targetTenantId ?? '',
+            tenantName: row.targetTenantId ? (nameMap.get(row.targetTenantId) ?? null) : null,
             action: row.action,
             resourceType: row.resourceType,
             resourceId: row.resourceId,
-            actorType: row.actorType,
+            actorType: 'user',
             actorUserId: row.actorUserId,
-            actorEmail: row.actorUser?.email ?? null,
+            actorEmail: row.actorEmail,
             ip: row.ip,
             createdAt: row.createdAt.toISOString(),
           })),

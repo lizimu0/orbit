@@ -220,6 +220,7 @@ export async function listAdminAudit(params?: {
   action?: string;
   platformOnly?: boolean;
   limit?: number;
+  cursor?: string;
 }): Promise<{ items: AdminAuditEntry[]; nextCursor: string | null; total: number }> {
   return request('/admin/audit-logs', {
     query: {
@@ -227,6 +228,7 @@ export async function listAdminAudit(params?: {
       ...(params?.action ? { action: params.action } : {}),
       ...(params?.platformOnly ? { platformOnly: params.platformOnly } : {}),
       ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+      ...(params?.cursor ? { cursor: params.cursor } : {}),
     },
   });
 }

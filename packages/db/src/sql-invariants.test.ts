@@ -358,7 +358,21 @@ describe('套餐种子数据', () => {
 
   it('使用 ON CONFLICT 保证可重复执行', () => {
     const sql = readAllSql().find((f) => f.name.includes('04_plans'))?.content ?? '';
-    expect(sql).toMatch(/ON CONFLICT \(tier\) DO UPDATE/);
+    expect(sql).toMatch(/ON CONFLICT \(tier\)/);
+  });
+
+  it('**不能**用 DO UPDATE —— 会覆盖管理员在后台改的套餐', () => {
+    // 这是真实 bug 的防回归：
+    //   早期用 ON CONFLICT DO UPDATE，每次重新部署都会把管理员
+    //   在 /v1/admin/plans 里改的价格/限额覆盖回基线，
+    //   而且**不会有任何报错** —— 客户发现套餐莫名恢复原价。
+    //
+    //   正确行为：首次插入（DO NOTHING），后续同步走专门的脚本。
+    const sql = readAllSql().find((f) => f.name.includes('04_plans'))?.content ?? '';
+    expect(sql, '04_plans.sql 不能用 ON CONFLICT DO UPDATE（会覆盖管理端的修改）').not.toMatch(
+      /ON CONFLICT \(tier\)\s+DO UPDATE/,
+    );
+    expect(sql).toMatch(/ON CONFLICT \(tier\)\s+DO NOTHING/);
   });
 
   it('ENTERPRISE 的月费为 NULL（走商务合同）', () => {

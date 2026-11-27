@@ -159,6 +159,15 @@ export class HttpClient {
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const url = this.buildUrl(spec.path, spec.query);
 
+    // 幂等判定：决定「失败后能不能安全重试」。
+    //
+    // RequestSpec.method 只允许 POST / PATCH / DELETE（GET 是默认值）。
+    //   - DELETE 天然幂等（重复删除结果相同）
+    //   - POST / PATCH 不是 —— 除非调用方显式声明 idempotent: true
+    //     （意味着它带了 idempotencyKey，服务端会去重）
+    const method = spec.method ?? 'GET';
+    const retryable = method !== 'POST' && method !== 'PATCH' ? true : spec.idempotent === true;
+
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
@@ -195,8 +204,17 @@ export class HttpClient {
 
         const error = await this.parseError(response);
 
-        // 可重试且还有额度
-        if (isRetryableStatus(response.status) && attempt <= maxRetries) {
+        // 可重试且还有额度。
+        //
+        // ⚠️ **必须同时满足幂等条件**，否则会重复创建资源：
+        //    POST /v1/runs（发起 Agent 运行）如果因为 500 被重试，
+        //    会创建两次运行、扣两次费 —— 即使有 idempotencyKey 也依赖调用方传入。
+        //
+        // 判定规则：
+        //   - GET / PUT / DELETE / HEAD / OPTIONS：天然幂等，可重试
+        //   - POST / PATCH：只有显式声明 idempotent: true 才重试
+        //     （调用方传了 idempotencyKey 时才应该这么声明）
+        if (isRetryableStatus(response.status) && attempt <= maxRetries && retryable) {
           lastError = error;
           const retryAfter = parseRetryAfter(response.headers.get('retry-after'));
           await sleep(retryAfter ?? backoffDelay(attempt), spec.signal);
@@ -210,7 +228,8 @@ export class HttpClient {
           if (spec.signal?.aborted) throw error;
           // 超时（不是用户中止）：当作可重试
           lastError = new OrbitNetworkError(`请求超时（${timeoutMs}ms）`);
-          if (attempt <= maxRetries) {
+          // 非幂等请求不重试：超时时服务端可能已经处理了
+          if (retryable && attempt <= maxRetries) {
             await sleep(backoffDelay(attempt), spec.signal);
             continue;
           }
@@ -225,7 +244,8 @@ export class HttpClient {
           `网络请求失败：${error instanceof Error ? error.message : String(error)}`,
           error,
         );
-        if (attempt <= maxRetries) {
+        // 非幂等请求不重试：连接断开时服务端可能已收到并处理
+        if (retryable && attempt <= maxRetries) {
           await sleep(backoffDelay(attempt), spec.signal);
           continue;
         }

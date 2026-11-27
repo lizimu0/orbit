@@ -997,6 +997,38 @@ model AuditLog {
   @@map("audit_logs")
 }
 
+/// 平台级审计：**跨租户**的管理操作（停用租户、授予管理员、改套餐）。
+///
+/// 为什么不复用 audit_logs：
+///   audit_logs.tenant_id 是 NOT NULL 且有外键，平台操作没有租户归属。
+///   早期实现把它记到「操作者自己所属的租户」下，后果是：
+///   该租户的管理员会在**自己的审计页面里**看到
+///   「平台把某人的管理员权限授予了别人」这类他们不该知道的信息 ——
+///   跨租户的运维行为泄露给了被运维的租户。
+///
+/// 这张表没有 tenant_id，只有 targetTenantId（被操作的对象，可为空）。
+/// 它**只对平台管理员可见**（/v1/admin/audit-logs），租户内查询永远看不到。
+model PlatformAuditLog {
+  id           String   @id @default(cuid())
+  actorUserId  String?  @map("actor_user_id")
+  actorEmail   String?  @map("actor_email")
+  action       String
+  resourceType String   @map("resource_type")
+  resourceId   String?  @map("resource_id")
+  /// 被操作的目标租户（改套餐等全局操作时为 null）
+  targetTenantId String? @map("target_tenant_id")
+  before       Json?
+  after        Json?
+  ip           String?
+  userAgent    String?  @map("user_agent")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@index([targetTenantId, createdAt])
+  @@index([action, createdAt])
+  @@map("platform_audit_logs")
+}
+
 model WebhookEndpoint {
   id         String   @id @default(cuid())
   tenantId   String   @map("tenant_id")

@@ -71,7 +71,20 @@ async function loadTenantBillingRow(tenantId: string): Promise<TenantBillingRow 
   return rows[0] ?? null;
 }
 
-/** 列出所有活跃租户（供月结任务遍历） */
+/**
+ * 列出所有应出账的租户（供月结任务遍历）。
+ *
+ * ⚠️ **必须包含已停用（SUSPENDED）的租户。**
+ *
+ * 早期版本只取 status = 'ACTIVE'，导致：
+ *   租户在本月产生了用量 → 中途被停用 → 出账时被跳过
+ *   → 这部分成本永远不会出账，平台直接损失收入。
+ *
+ * 停用只是「不能再调用」，不是「不必付已经用掉的」。
+ *
+ * DELETED 才排除：那是彻底注销，通常会走单独的结算流程
+ * （且 deletedAt 会有记录，便于事后追查）。
+ */
 export async function listBillableTenants(): Promise<TenantBillingRow[]> {
   return withBypass(
     async (tx) =>
@@ -83,7 +96,7 @@ export async function listBillableTenants(): Promise<TenantBillingRow[]> {
       FROM tenants t
       LEFT JOIN subscriptions s ON s.tenant_id = t.id
       LEFT JOIN plans p ON p.tier = COALESCE(s.plan_tier, t.plan_tier)
-      WHERE t.status = 'ACTIVE'
+      WHERE t.status IN ('ACTIVE', 'SUSPENDED')
       ORDER BY t.id
     `,
   );
