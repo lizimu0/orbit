@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { chunkDocument, normalizeText, pageForOffset, parseDocumentAsync } from '@orbit/rag';
+import {
+  chunkDocument,
+  normalizeText,
+  pageForOffset,
+  parseDocumentAsync,
+  resolveChunkStrategy,
+} from '@orbit/rag';
 import { InMemoryStorage } from '@orbit/storage';
 
 /**
@@ -64,7 +70,8 @@ export async function prepareChunks(
     throw new Error(`「${options.fileName}」解析后没有可索引的文本内容`);
   }
 
-  const strategy = normalizeStrategy(options.knowledgeBase.chunkStrategy);
+  // 结构化文档自动用 markdown 策略（见 resolveChunkStrategy 的说明）
+  const strategy = resolveChunkStrategy(options.knowledgeBase.chunkStrategy, cleaned);
   const chunks = chunkDocument(cleaned, {
     chunkSize: options.knowledgeBase.chunkSize,
     chunkOverlap: options.knowledgeBase.chunkOverlap,
@@ -138,19 +145,6 @@ function pageForChunk(content: string, lookup: PageLookup): number | null {
   const firstStart = lookup.starts[0];
   if (firstStart === undefined) return null;
   return pageForOffset(lookup.pages, firstStart);
-}
-
-function normalizeStrategy(value: string): 'recursive' | 'semantic' | 'markdown' | 'fixed' {
-  switch (value) {
-    case 'markdown':
-    case 'semantic':
-    case 'fixed':
-    case 'recursive':
-      return value;
-    default:
-      // 未知策略回落 recursive，而不是抛错：策略是配置项，不该让已上传的文件失败
-      return 'recursive';
-  }
 }
 
 /**

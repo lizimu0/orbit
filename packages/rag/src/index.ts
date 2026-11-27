@@ -13,6 +13,11 @@ export {
   normalizeText,
 } from './chunker.js';
 export {
+  type ChunkStrategyName,
+  looksLikeMarkdown,
+  resolveChunkStrategy,
+} from './chunking-strategy.js';
+export {
   createInMemoryExecutor,
   createRetriever,
   DbRetriever,
@@ -56,6 +61,7 @@ export {
   selectWithinBudget,
 } from './retriever.js';
 export {
+  extractKeywords,
   KEYWORD_SEARCH_SQL,
   SET_EF_SEARCH_SQL,
   shouldTrigramSearch,

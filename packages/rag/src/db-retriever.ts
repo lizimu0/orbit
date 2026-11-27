@@ -10,8 +10,8 @@
 import type { RetrievedChunk, RetrieveOptions, Retriever } from './retriever.js';
 import { dedupeChunks, reciprocalRankFusion } from './retriever.js';
 import {
+  extractKeywords,
   KEYWORD_SEARCH_SQL,
-  shouldTrigramSearch,
   shouldVectorSearch,
   TRIGRAM_SEARCH_SQL,
   VECTOR_SEARCH_SQL,
@@ -165,13 +165,17 @@ export class DbRetriever implements Retriever {
 
       // --- trigram 兜底 ---
       // 这是中文检索**实际生效的那条路**，不是可选优化。
-      // 用 ILIKE 子串匹配：`退款` 能命中 `退款政策`，这正是 tsvector 做不到的。
-      if (this.options.enableTrigram !== false && shouldTrigramSearch(query)) {
+      //
+      // ⚠️ 必须传入**拆好的关键词数组**，不能传整句。
+      //   整句 ILIKE 对自然语言问句永远匹配不到（文档里不会恰好有一模一样的整句），
+      //   实测会导致中文检索静默退化为纯向量，而纯向量排序可能是错的。
+      const keywords = extractKeywords(query);
+      if (this.options.enableTrigram !== false && keywords.length > 0) {
         try {
           const rows = await executor.query<SearchRow>(TRIGRAM_SEARCH_SQL, [
             tenantId,
             knowledgeBaseIds,
-            `%${query}%`,
+            keywords,
             perRouteLimit,
           ]);
           // 与 tsvector 路区分权重：子串匹配更粗，权重略低

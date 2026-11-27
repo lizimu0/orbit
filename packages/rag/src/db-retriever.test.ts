@@ -156,9 +156,21 @@ describe('DbRetriever.retrieve', () => {
     await retriever().retrieve({ ...base, executor });
 
     expect(captured).toHaveLength(1);
-    // $1 tenantId, $2 kbIds, $3 子串模式, $4 limit
+    // $1 tenantId, $2 kbIds, $3 **关键词数组**, $4 limit
     expect(captured[0]).toHaveLength(4);
-    expect(String(captured[0]?.[2])).toContain('%');
+
+    // ⚠️ 第 3 个参数是关键词数组，不是整句子串。
+    //
+    // 早期传的是 `%${query}%`（整句）。实测自然语言问句永远匹配不到任何内容
+    //（文档里不会恰好有一模一样的整句），导致中文检索静默退化为纯向量。
+    // 现在传拆分后的关键词数组，由 SQL 侧用 unnest + ILIKE 逐词匹配。
+    const third = captured[0]?.[2];
+    expect(Array.isArray(third), '第 3 个参数必须是关键词数组').toBe(true);
+    expect((third as string[]).length).toBeGreaterThan(0);
+    // 关键词本身不该带 % 通配符（由 SQL 拼接）
+    for (const kw of third as string[]) {
+      expect(kw).not.toContain('%');
+    }
   });
 
   it('空知识库列表直接返回空，不发起任何查询', async () => {

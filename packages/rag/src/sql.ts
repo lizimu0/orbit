@@ -93,16 +93,136 @@ SELECT
   d.name          AS document_name,
   c.content       AS content,
   c.metadata      AS metadata,
-  -- 用命中位置给一个粗分：越靠前越可能相关（0.5~1.0）
-  GREATEST(0.5, 1.0 - (position(lower($3) in lower(c.content)) - 1) * 0.01) AS keyword_score
+  -- 评分：按**词长加权**的命中率（0~1）。
+  --
+  -- 为什么加权而不是简单计数：
+  --   查询「API 密钥最多能创建几个」拆出 ["API", "密钥最多", "最多创建", ...]。
+  --   "API" 在 5 个章节都出现（泛词），"密钥最多" 只在该章节出现（区别词）。
+  --   简单计数会把泛词的命中算成同等功劳，导致 429 章节与目标章节同分，
+  --   再按长度排序时短块（429 章节）反而排到第一 —— 实测就是这样。
+  --
+  --   用 length(kw) 加权后，长词（更具体）贡献更大，排序回到正确位置。
+  (
+    WITH hits AS (
+      SELECT length(kw) AS w
+      FROM unnest($3::text[]) AS kw
+      WHERE c.content ILIKE '%' || kw || '%'
+    )
+    SELECT COALESCE(sum(w), 0)::float
+         / GREATEST((SELECT COALESCE(sum(length(k)), 1) FROM unnest($3::text[]) AS k), 1)
+    FROM hits
+  ) AS keyword_score
 FROM document_chunks c
 JOIN documents d ON d.id = c.document_id
 WHERE c.tenant_id = $1
   AND c.knowledge_base_id = ANY($2::text[])
-  AND c.content ILIKE $3
+  -- 任一关键词命中即入选（命中质量在分数上体现）
+  AND EXISTS (
+    SELECT 1 FROM unnest($3::text[]) AS kw
+    WHERE c.content ILIKE '%' || kw || '%'
+  )
 ORDER BY keyword_score DESC, length(c.content) ASC
 LIMIT $4
 `;
+
+/**
+ * 把查询拆成用于子串匹配的关键词。
+ *
+ * ── 为什么必须拆 ──
+ *
+ * 早期直接用整句做 ILIKE：`content ILIKE '%两步验证的动态码多久刷新%'`。
+ * 实测这类**自然语言问句永远匹配不到任何内容** —— 文档里不会恰好出现
+ * 一模一样的整句。结果是 trigram 路对真实提问完全失效，
+ * 中文检索静默退化为纯向量，而纯向量在这种查询上排序是错的
+ * （实测含答案的块 sim=0.4011 排第 4，不含答案的 429 章节 sim=0.4921 排第 1）。
+ *
+ * ── 拆法（有意保守）──
+ *
+ * 1. 按标点/空白切分
+ * 2. 去掉疑问词与停用词（"多久"、"什么"、"怎么"…），它们不承载检索意图
+ * 3. 按「的/了/和」等虚词再切一层
+ * 4. **不做滑动窗口** —— 早期试过按 4 字窗口补词，产出的「密钥最多」「最多创建」
+ *    这类生造词在文档里根本不存在，既增加噪音又不增加召回。
+ *    宁可少给几个词，也不要给生造词。
+ *
+ * 剩下的就是实词，交给 ILIKE 做子串匹配（中文里「密钥」能命中「API 密钥管理」）。
+ */
+export function extractKeywords(query: string, maxKeywords = 8): string[] {
+  // 疑问词与语气词：去掉后剩下的才是检索意图
+  const STOP_WORDS = [
+    '多长时间',
+    '多久',
+    '什么时候',
+    '什么',
+    '怎么',
+    '如何',
+    '怎样',
+    '为什么',
+    '哪些',
+    '哪个',
+    '是否',
+    '可以',
+    '能不能',
+    '能',
+    '请问',
+    '我想',
+    '想知道',
+    '知道',
+    '帮我',
+    '查询',
+    '吗',
+    '呢',
+    '吧',
+  ];
+
+  const normalized = query
+    .replace(/[，。？！、；：""''（）【】《》,.?!;:()[\]<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const segments = normalized
+    .split(' ')
+    .flatMap((part) => part.split(/(?:的|了|着|过|和|与|及|或|是|有|会|要|在|对|从|把|被)/))
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  const words: string[] = [];
+  for (const seg of segments) {
+    let cleaned = seg;
+    for (const stop of STOP_WORDS) {
+      cleaned = cleaned.replaceAll(stop, '');
+    }
+    cleaned = cleaned.trim();
+    if (cleaned.length < 2) continue;
+
+    words.push(cleaned);
+
+    /**
+     * 长片段额外拆出**前缀片段**（不做滑动窗口）。
+     *
+     * 例：「密钥最多创建几个」整体在文档里不存在，但前缀
+     *     「密钥最多创建」「密钥最多」也不存在，
+     *     而「密钥」存在 —— 所以按 4/3/2 字逐步缩短前缀，保留能命中的最短有效片段。
+     *
+     * 为什么只取前缀不取中间/后缀：
+     *   「密钥最多创建几个」的语义重心在开头（密钥），中文问句通常「主题在前、疑问在后」。
+     *   取中间会切出「最多创建」这类无意义的组合（实测毫无召回）。
+     *
+     * 代价：会多几个词，但每个都是文档中可能真实存在的实词开头，
+     * 比早期滑动窗口的生造词可靠得多。
+     */
+    if (cleaned.length > 4) {
+      for (const len of [6, 4, 3, 2]) {
+        if (len < cleaned.length) words.push(cleaned.slice(0, len));
+      }
+    }
+  }
+
+  // 去重 + 截断，按长度降序（长词更有区分度，也优先被加权）
+  const unique = [...new Set(words)].filter((w) => w.length >= 2);
+  unique.sort((a, b) => b.length - a.length);
+  return unique.slice(0, maxKeywords);
+}
 
 /** 设置 HNSW 召回参数（必须在事务内执行） */
 export const SET_EF_SEARCH_SQL = (efSearch: number): string =>

@@ -37,16 +37,53 @@ const DEFAULT_OVERLAP = 120;
 /** 中英文通用的句子边界 */
 const SENTENCE_BOUNDARY = /(?<=[。！？；\n])|(?<=[.!?]\s)/u;
 
-/** 按 Markdown 标题切分，保留层级路径 */
-function splitMarkdown(text: string): Array<{ heading: string; body: string }> {
+/**
+ * 按 Markdown 标题切分，保留层级路径。
+ *
+ * 返回三项标题信息：
+ *   - `heading`：**路径**（`手册 > 第三章 > 密钥管理`），用于 metadata 与引用回链
+ *   - `headingMarkdown`：**本节原始标题**（`### 密钥管理`）
+ *   - `headingMarkdownChain`：**从顶层到本节的 Markdown 标题链**
+ *     （`# 手册\n\n### 密钥管理`），用于 chunk 正文
+ *
+ * 为什么 chunk 正文要用「链」而不是只放本节标题：
+ *   只有 `## 流程` 时，脱离上下文看不出它属于「退款政策」，
+ *   检索命中后模型也无法判断相关性。带上父级后每块自解释。
+ */
+function splitMarkdown(text: string): Array<{
+  heading: string;
+  headingMarkdown: string;
+  headingMarkdownChain: string;
+  level: number;
+  body: string;
+}> {
   const lines = text.split('\n');
-  const sections: Array<{ heading: string; body: string }> = [];
-  const stack: string[] = [];
-  let current: { heading: string; lines: string[] } = { heading: '', lines: [] };
+  const sections: Array<{
+    heading: string;
+    headingMarkdown: string;
+    headingMarkdownChain: string;
+    level: number;
+    body: string;
+  }> = [];
+  /** 每一层的 { 标题, 原始 Markdown 行 } */
+  const stack: Array<{ title: string; markdown: string }> = [];
+  let current: {
+    heading: string;
+    headingMarkdown: string;
+    headingMarkdownChain: string;
+    level: number;
+    lines: string[];
+  } = { heading: '', headingMarkdown: '', headingMarkdownChain: '', level: 0, lines: [] };
 
   const flush = (): void => {
     if (current.lines.length > 0 || current.heading) {
-      sections.push({ heading: current.heading, body: current.lines.join('\n').trim() });
+      sections.push({
+        heading: current.heading,
+        headingMarkdown: current.headingMarkdown,
+        headingMarkdownChain: current.headingMarkdownChain,
+        level: current.level,
+        body: current.lines.join('\n').trim(),
+      });
     }
   };
 
@@ -56,9 +93,19 @@ function splitMarkdown(text: string): Array<{ heading: string; body: string }> {
       flush();
       const level = match[1]?.length ?? 1;
       const title = match[2]?.trim() ?? '';
+      const markdown = `${'#'.repeat(level)} ${title}`;
+
       stack.length = level - 1;
-      stack[level - 1] = title;
-      current = { heading: stack.filter(Boolean).join(' > '), lines: [] };
+      stack[level - 1] = { title, markdown };
+
+      const chain = stack.filter(Boolean);
+      current = {
+        heading: chain.map((h) => h.title).join(' > '),
+        headingMarkdown: markdown,
+        headingMarkdownChain: chain.map((h) => h.markdown).join('\n\n'),
+        level,
+        lines: [],
+      };
     } else {
       current.lines.push(line);
     }
@@ -130,8 +177,31 @@ export function chunkDocument(text: string, options: ChunkOptions = {}): Chunk[]
       for (const piece of pieces) {
         if (piece.trim().length === 0) continue;
         raw.push({
-          content: section.heading ? `${section.heading}\n\n${piece}` : piece,
-          metadata: { heading: section.heading },
+          /**
+           * chunk 正文 = 标题路径（Markdown 形式）+ 该节正文。
+           *
+           * ── 为什么带**完整路径**而不是只带自己的标题 ──
+           *
+           * 只有 `## 流程` 时，脱离上下文看不出这是「退款政策」的流程，
+           * 检索命中后模型也无法知道所属文档/章节 —— 实测这类块
+           * 在跨文档检索里很容易被误判为通用内容。
+           *
+           * 带上父级（`# 退款政策` → `## 流程`）后每块自解释，
+           * 代价只是每块多十几个 token。
+           *
+           * ── 为什么不只放 metadata ──
+           *
+           * metadata 不进全文检索（ILIKE / tsvector 只看 content），
+           * 标题若只在 metadata 里，按标题关键词搜索时会漏掉。
+           */
+          content: section.headingMarkdownChain
+            ? `${section.headingMarkdownChain}\n\n${piece}`
+            : piece,
+          metadata: {
+            heading: section.heading,
+            ...(section.headingMarkdown ? { headingMarkdown: section.headingMarkdown } : {}),
+            ...(section.level ? { headingLevel: section.level } : {}),
+          },
         });
       }
     }
