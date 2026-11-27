@@ -90,3 +90,33 @@ export async function revokeInvitation(invitationId: string): Promise<void> {
     method: 'DELETE',
   });
 }
+
+// ---------------------------------------------------------------------------
+// 接受邀请（公开预览 + 已登录接受）
+// ---------------------------------------------------------------------------
+
+export interface InvitationPreview {
+  tenantName: string;
+  tenantSlug: string;
+  email: string;
+  role: MemberRole;
+  expiresAt: string;
+  expired: boolean;
+  accepted: boolean;
+  invitedByName: string | null;
+}
+
+/** 公开接口：未登录也能看到邀请内容（只有名称与角色，无租户数据） */
+export async function previewInvitation(token: string): Promise<InvitationPreview> {
+  return request<InvitationPreview>('/invitations/preview', { query: { token } });
+}
+
+export async function acceptInvitation(token: string): Promise<{
+  tenantId: string;
+  tenantName: string;
+  tenantSlug: string;
+  role: MemberRole;
+  alreadyMember: boolean;
+}> {
+  return request('/invitations/accept', { method: 'POST', body: { token } });
+}

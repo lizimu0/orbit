@@ -1,0 +1,254 @@
+import { hashToken } from '@orbit/crypto';
+import { prisma, withTenant } from '@orbit/db';
+import type { FastifyPluginAsync } from 'fastify';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import { z } from 'zod';
+import { AUDIT_ACTIONS } from '../../lib/audit.js';
+import { setTenantCookie } from '../../lib/cookies.js';
+import { AppError, NotFoundError } from '../../lib/errors.js';
+import { authenticate } from '../../middleware/auth.js';
+
+/**
+ * 接受邀请。
+ *
+ * ── 三种身份状态，每种处理不同 ──
+ *
+ * 1. **已登录，且邮箱匹配** → 直接加入，无需密码
+ * 2. **已登录，但邮箱不匹配** → **拒绝**。
+ *    这是关键的安全判断：不能因为拿到了链接就把别人的邀请绑到自己账号上。
+ *    （否则 A 把邀请链接转发给 B，B 就能以 A 的身份进入租户。）
+ * 3. **未登录** → 需要先注册或登录，再回到这个接口
+ *
+ * ── 另一个关键点：接口必须幂等且防重放 ──
+ *
+ *   acceptedAt 一旦写入就不再接受。同一 token 重复提交应返回「已接受」，
+ *   而不是重复创建 membership 或报错。
+ *
+ * ── 为什么 token 用 hashToken 比对而非明文 ──
+ *   库里只有哈希（与 API Key 同一策略）。明文只在邀请链接里出现一次。
+ *   这样即使数据库泄露，攻击者也无法用邀请记录加入租户。
+ */
+
+const tokenSchema = z.object({
+  token: z.string().min(10).max(200),
+});
+
+/** 邀请详情（接受前先展示「你要加入哪个工作区」） */
+const previewSchema = z.object({
+  tenantName: z.string(),
+  tenantSlug: z.string(),
+  email: z.string(),
+  role: z.enum(['OWNER', 'ADMIN', 'MEMBER', 'VIEWER']),
+  expiresAt: z.string().datetime(),
+  /** 是否已过期 */
+  expired: z.boolean(),
+  /** 是否已被接受 */
+  accepted: z.boolean(),
+  invitedByName: z.string().nullable(),
+});
+
+export const invitationRoutes: FastifyPluginAsync = async (app) => {
+  const router = app.withTypeProvider<ZodTypeProvider>();
+
+  // -------------------------------------------------------------------------
+  // 邀请预览（公开接口：让用户在注册前就知道邀请内容）
+  // -------------------------------------------------------------------------
+  router.get(
+    '/invitations/preview',
+    {
+      schema: {
+        tags: ['invitations'],
+        summary: '查看邀请详情（无需登录）',
+        description:
+          '公开接口：拿到链接的人可以先看到「加入哪个工作区、什么角色、发给谁」。\n\n' +
+          '**不返回任何租户数据**，只有名称与角色——避免链接泄露导致信息外泄。',
+        querystring: tokenSchema,
+        response: { 200: previewSchema },
+      },
+      // 公开接口也要限流：防止暴力枚举 token
+      config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    },
+    async (request) => {
+      const { token } = request.query;
+      const tokenHash = hashToken(token);
+
+      // 邀请查询发生在「还不知道租户」的时刻，必须 bypass RLS。
+      // 这是合理的：token 本身就是凭证。
+      const invitation = await prisma.invitation.findUnique({
+        where: { tokenHash },
+        select: {
+          id: true,
+          email: true,
+          role: true,
+          expiresAt: true,
+          acceptedAt: true,
+          tenant: { select: { name: true, slug: true } },
+          invitedBy: { select: { name: true, email: true } },
+        },
+      });
+
+      if (!invitation) {
+        throw new NotFoundError('邀请链接无效或已被撤销');
+      }
+
+      return {
+        tenantName: invitation.tenant.name,
+        tenantSlug: invitation.tenant.slug,
+        email: invitation.email,
+        role: invitation.role,
+        expiresAt: invitation.expiresAt.toISOString(),
+        expired: invitation.expiresAt.getTime() <= Date.now(),
+        accepted: invitation.acceptedAt !== null,
+        invitedByName: invitation.invitedBy?.name ?? invitation.invitedBy?.email ?? null,
+      };
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // 接受邀请（需要登录）
+  // -------------------------------------------------------------------------
+  router.post(
+    '/invitations/accept',
+    {
+      preHandler: [authenticate],
+      schema: {
+        tags: ['invitations'],
+        summary: '接受邀请',
+        description:
+          '**邮箱必须与邀请一致**。这是安全边界：不能因为拿到链接就把别人的邀请绑到自己账号上。\n\n' +
+          '幂等：已接受的邀请重复提交会返回成功（不会重复创建成员关系）。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        body: tokenSchema,
+        response: {
+          200: z.object({
+            tenantId: z.string(),
+            tenantName: z.string(),
+            tenantSlug: z.string(),
+            role: z.enum(['OWNER', 'ADMIN', 'MEMBER', 'VIEWER']),
+            alreadyMember: z.boolean(),
+          }),
+        },
+      },
+    },
+    async (request, reply) => {
+      const userId = request.auth?.userId;
+      if (!userId) throw new AppError('UNAUTHORIZED', '请先登录', 401);
+
+      const tokenHash = hashToken(request.body.token);
+
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, email: true, name: true },
+      });
+      if (!user) throw new AppError('UNAUTHORIZED', '用户不存在', 401);
+
+      const invitation = await prisma.invitation.findUnique({
+        where: { tokenHash },
+        select: {
+          id: true,
+          tenantId: true,
+          email: true,
+          role: true,
+          expiresAt: true,
+          acceptedAt: true,
+          tenant: { select: { id: true, name: true, slug: true } },
+        },
+      });
+
+      if (!invitation) {
+        throw new NotFoundError('邀请链接无效或已被撤销');
+      }
+
+      // ── 安全边界：邮箱必须匹配 ──
+      if (invitation.email.toLowerCase() !== user.email.toLowerCase()) {
+        throw new AppError(
+          'INVITATION_EMAIL_MISMATCH',
+          `这个邀请是发给 ${invitation.email} 的。请用该邮箱的账号登录后再接受。`,
+          403,
+        );
+      }
+
+      // 幂等：已接受过 → 直接返回成功
+      if (invitation.acceptedAt) {
+        const existing = await withTenant(invitation.tenantId, async (tx) =>
+          tx.membership.findFirst({
+            where: { tenantId: invitation.tenantId, userId: user.id },
+            select: { role: true },
+          }),
+        );
+        return {
+          tenantId: invitation.tenant.id,
+          tenantName: invitation.tenant.name,
+          tenantSlug: invitation.tenant.slug,
+          role: existing?.role ?? invitation.role,
+          alreadyMember: true,
+        };
+      }
+
+      // 过期检查
+      if (invitation.expiresAt.getTime() <= Date.now()) {
+        throw new AppError('INVITATION_EXPIRED', '邀请已过期，请联系管理员重新发送', 410);
+      }
+
+      // ── 接受：创建 membership + 标记 acceptedAt（同一事务）──
+      const result = await withTenant(invitation.tenantId, async (tx) => {
+        // 可能已经是成员（例如通过其他邀请加入过）→ 幂等
+        const existing = await tx.membership.findFirst({
+          where: { tenantId: invitation.tenantId, userId: user.id },
+          select: { id: true, role: true },
+        });
+
+        if (existing) {
+          await tx.invitation.update({
+            where: { id: invitation.id },
+            data: { acceptedAt: new Date() },
+          });
+          return { role: existing.role, alreadyMember: true };
+        }
+
+        await tx.membership.create({
+          data: {
+            tenantId: invitation.tenantId,
+            userId: user.id,
+            role: invitation.role,
+            status: 'ACTIVE',
+          },
+        });
+
+        await tx.invitation.update({
+          where: { id: invitation.id },
+          data: { acceptedAt: new Date() },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            tenantId: invitation.tenantId,
+            actorType: 'user',
+            actorUserId: user.id,
+            action: AUDIT_ACTIONS.MEMBER_JOINED,
+            resourceType: 'membership',
+            resourceId: user.id,
+            after: { role: invitation.role, viaInvitation: invitation.id } as never,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
+        });
+
+        return { role: invitation.role, alreadyMember: false };
+      });
+
+      // 自动切到新租户：用户刚加入，99% 的概率是想直接开始用
+      setTenantCookie(reply, invitation.tenantId);
+      // 刷新 token：membership 变了，前端需要新的租户列表
+      // （这里只重设 tenant cookie，access token 里的 userId 不变，无需重签）
+
+      return {
+        tenantId: invitation.tenant.id,
+        tenantName: invitation.tenant.name,
+        tenantSlug: invitation.tenant.slug,
+        role: result.role,
+        alreadyMember: result.alreadyMember,
+      };
+    },
+  );
+};

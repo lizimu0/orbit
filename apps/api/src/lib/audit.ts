@@ -63,6 +63,7 @@ export const AUDIT_ACTIONS = {
   TENANT_CREATED: 'tenant.created',
   TENANT_UPDATED: 'tenant.updated',
   MEMBER_INVITED: 'member.invited',
+  MEMBER_JOINED: 'member.joined',
   MEMBER_ROLE_CHANGED: 'member.role_changed',
   MEMBER_REMOVED: 'member.removed',
 

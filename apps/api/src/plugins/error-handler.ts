@@ -84,6 +84,32 @@ function statusToCode(statusCode: number): string {
   }
 }
 
+/**
+ * 判断是否为「数据库不可达」类错误。
+ *
+ * 覆盖 Prisma 的几种初始化/连接错误：
+ *   - PrismaClientInitializationError（连不上）
+ *   - PrismaClientRustPanicError（引擎崩溃）
+ *   - 带 P1001/P1002/P1008/P1017 错误码的
+ *
+ * 注意：**不覆盖** PrismaClientKnownRequestError 的业务错误
+ * （如 P2002 唯一约束冲突）—— 那些应由调用方转成 4xx。
+ */
+function isDatabaseUnavailable(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+
+  const name = (error as { name?: string }).name ?? '';
+  if (name === 'PrismaClientInitializationError') return true;
+  if (name === 'PrismaClientRustPanicError') return true;
+
+  const code = (error as { code?: string }).code ?? '';
+  // P1001 无法连接 / P1002 连接超时 / P1008 操作超时 / P1017 连接被关闭
+  if (['P1001', 'P1002', 'P1008', 'P1017'].includes(code)) return true;
+
+  const message = (error as { message?: string }).message ?? '';
+  return /Can't reach database server|ECONNREFUSED.*5432|Connection terminated/i.test(message);
+}
+
 const errorHandlerPlugin: FastifyPluginAsync = async (fastify) => {
   fastify.setErrorHandler((error: FastifyError | AppError | ZodError, request, reply) => {
     const requestId = request.requestId ?? 'unknown';
@@ -94,6 +120,26 @@ const errorHandlerPlugin: FastifyPluginAsync = async (fastify) => {
       return reply
         .status(error.httpStatus)
         .send(buildBody(requestId, error.code, error.message, error.details));
+    }
+
+    // 2.5) 数据库不可达：归一化为 503，且**不泄露连接信息**
+    //
+    // 为什么必须单独处理：
+    //   Prisma 的 PrismaClientInitializationError 会带上
+    //   「Can't reach database server at 10.0.1.5:5432」这类信息。
+    //   直接走兜底分支会返回 500 并把这段写进日志/响应——
+    //   对内网地址是无意的信息泄露，对用户则是「服务崩了」而非「稍后重试」。
+    //
+    //   503 + Retry-After 才是正确语义：依赖故障、可恢复。
+    if (isDatabaseUnavailable(error)) {
+      request.log.error(
+        { requestId, err: error instanceof Error ? error.name : String(error) },
+        '数据库不可达',
+      );
+      return reply
+        .status(503)
+        .header('retry-after', '5')
+        .send(buildBody(requestId, 'SERVICE_UNAVAILABLE', '服务暂时不可用，请稍后重试'));
     }
 
     // 3) zod 校验错误（service 内显式 parse 抛出的）
