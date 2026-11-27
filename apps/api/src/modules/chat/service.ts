@@ -129,7 +129,7 @@ export function __setChatDepsForTests(deps: ChatDeps | null): void {
 /**
  * 判断凭据是否为租户 BYO。
  *
- * 约定：Provider.credentialLabel 形如 	enant:xxx（BYO）或 platform:xxx（平台）。
+ * 约定：Provider.credentialLabel 形如 `tenant:xxx`（BYO）或 `platform:xxx`（平台）。
  * 这个约定来自 @orbit/llm 的 providers/index.ts，改动时必须同步。
  */
 function isByoLabel(label: string): boolean {

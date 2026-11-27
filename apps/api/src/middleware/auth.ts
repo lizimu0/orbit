@@ -47,15 +47,11 @@ export function looksLikeApiKey(token: string): boolean {
  *   外部系统不需要「ADMIN/MEMBER」这种人类角色，它需要的是「能调哪些接口」。
  *   默认给出最小可用集合，避免误授过宽权限。
  */
-export const API_KEY_SCOPES = [
-  'chat:write',
-  'documents:read',
-  'documents:write',
-  'knowledge-bases:read',
-  'runs:read',
-  'runs:write',
-] as const;
-export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
+// 单一来源在 @orbit/contracts：与 API 入参校验、前端下拉同源。
+// 这里 re-export 保持既有调用方不变，同时本地 import 供本文件类型使用。
+import { API_KEY_SCOPES, type ApiKeyScope } from '@orbit/contracts';
+
+export { API_KEY_SCOPES, type ApiKeyScope };
 
 /** 空 scopes 视为「拥有全部默认权限」——创建时若未指定就用这个语义 */
 export function hasScope(scopes: string[], required: ApiKeyScope): boolean {

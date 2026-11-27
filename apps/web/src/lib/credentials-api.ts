@@ -1,4 +1,15 @@
+import {
+  API_KEY_SCOPE_DESCRIPTIONS,
+  API_KEY_SCOPES as API_KEY_SCOPE_NAMES,
+  type ApiKeyScope as ApiKeyScopeName,
+} from '@orbit/contracts';
 import { request } from './api-client';
+
+/** 把共享枚举映射成 UI 下拉所需的形状（单一来源，不会漂移） */
+const API_KEY_SCOPE_OPTIONS = API_KEY_SCOPE_NAMES.map((value) => ({
+  value,
+  ...API_KEY_SCOPE_DESCRIPTIONS[value],
+}));
 
 /**
  * API Key 与 Webhook 管理 API。
@@ -21,20 +32,11 @@ export interface ApiKeySummary {
   createdAt: string;
 }
 
-export const API_KEY_SCOPES = [
-  { value: 'chat:write', label: '对话', description: '调用 /v1/chat 发起问答' },
-  { value: 'documents:read', label: '读文档', description: '查看知识库内的文档列表' },
-  { value: 'documents:write', label: '写文档', description: '上传与删除文档' },
-  {
-    value: 'knowledge-bases:read',
-    label: '读知识库',
-    description: '查看知识库列表与详情',
-  },
-  { value: 'runs:read', label: '读运行', description: '查询 Agent 运行记录' },
-  { value: 'runs:write', label: '写运行', description: '发起 Agent 运行' },
-] as const;
+// 从 @orbit/contracts 派生：与后端校验、鉴权中间件同源。
+// 这里只负责把枚举映射成 UI 需要的 {value,label,description} 形状。
+export const API_KEY_SCOPES = API_KEY_SCOPE_OPTIONS;
 
-export type ApiKeyScope = (typeof API_KEY_SCOPES)[number]['value'];
+export type ApiKeyScope = ApiKeyScopeName;
 
 export async function listApiKeys(): Promise<ApiKeySummary[]> {
   const result = await request<{ items: ApiKeySummary[] }>('/api-keys');

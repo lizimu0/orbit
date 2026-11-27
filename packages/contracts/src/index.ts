@@ -293,3 +293,42 @@ export const usageSummarySchema = z.object({
   series: z.array(usagePointSchema),
 });
 export type UsageSummary = z.infer<typeof usageSummarySchema>;
+
+// ---------------------------------------------------------------------------
+// API Key 权限范围
+//
+// 为什么放在 contracts 而不是各处硬编码：
+//   这个枚举此前在三个地方重复定义（后端 middleware/auth.ts、
+//   api-keys/routes.ts、前端 credentials-api.ts）。
+//   新增一个 scope 时漏改任何一处，就会「前端能选但后端拒绝」（400）
+//   或「后端支持但前端无法授予」——两类都是线上故障。
+//
+//   单一来源后，后端用 apiKeyScopeSchema 校验，前端用 API_KEY_SCOPES 渲染，
+//   类型层面强制一致。
+// ---------------------------------------------------------------------------
+
+/** 所有可授予的 API Key 权限。新增时只需改这里。 */
+export const API_KEY_SCOPES = [
+  'chat:write',
+  'documents:read',
+  'documents:write',
+  'knowledge-bases:read',
+  'runs:read',
+  'runs:write',
+] as const;
+
+export const apiKeyScopeSchema = z.enum(API_KEY_SCOPES);
+export type ApiKeyScope = z.infer<typeof apiKeyScopeSchema>;
+
+/** 每个 scope 的展示文案（前端渲染用，与枚举同源不会漂移） */
+export const API_KEY_SCOPE_DESCRIPTIONS: Record<
+  ApiKeyScope,
+  { label: string; description: string }
+> = {
+  'chat:write': { label: '对话', description: '调用 /v1/chat 发起问答' },
+  'documents:read': { label: '读文档', description: '查看知识库内的文档列表' },
+  'documents:write': { label: '写文档', description: '上传与删除文档' },
+  'knowledge-bases:read': { label: '读知识库', description: '查看知识库列表与详情' },
+  'runs:read': { label: '读运行', description: '查询 Agent 运行记录' },
+  'runs:write': { label: '写运行', description: '发起 Agent 运行' },
+};

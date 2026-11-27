@@ -1,3 +1,4 @@
+import { apiKeyScopeSchema } from '@orbit/contracts';
 import { generateApiKey } from '@orbit/crypto';
 import { withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
@@ -30,19 +31,8 @@ const createInputSchema = z.object({
    * 权限范围。留空表示使用默认集合。
    * 只允许白名单内的值，避免授出未定义的权限。
    */
-  scopes: z
-    .array(
-      z.enum([
-        'chat:write',
-        'documents:read',
-        'documents:write',
-        'knowledge-bases:read',
-        'runs:read',
-        'runs:write',
-      ]),
-    )
-    .max(10)
-    .default([]),
+  // 从 @orbit/contracts 取枚举：与前端、鉴权中间件同源，避免三处漂移
+  scopes: z.array(apiKeyScopeSchema).max(10).default([]),
   /** 有效期（天）。留空表示永不过期。 */
   expiresInDays: z.number().int().min(1).max(3650).optional(),
 });
