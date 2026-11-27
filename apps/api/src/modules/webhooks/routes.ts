@@ -4,6 +4,7 @@ import { type TenantTx, withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import { AUDIT_ACTIONS } from '../../lib/audit.js';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { authenticate, isApiKeyRequest } from '../../middleware/auth.js';
 import { requireRole } from '../../middleware/tenant.js';
@@ -176,7 +177,7 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
           throw new AppError('CONFLICT', '该 URL 已配置过 Webhook', 409);
         }
 
-        return tx.webhookEndpoint.create({
+        const endpoint = await tx.webhookEndpoint.create({
           data: {
             tenantId,
             url: request.body.url,
@@ -185,6 +186,23 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
           },
           select: { id: true, url: true, events: true, isActive: true, createdAt: true },
         });
+
+        // 审计：记 url 与事件，**绝不记 secretCipher**
+        await tx.auditLog.create({
+          data: {
+            tenantId,
+            actorType: 'user',
+            ...(request.auth?.userId ? { actorUserId: request.auth.userId } : {}),
+            action: AUDIT_ACTIONS.WEBHOOK_CREATED,
+            resourceType: 'webhook_endpoint',
+            resourceId: endpoint.id,
+            after: { url: endpoint.url, events: endpoint.events } as never,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
+        });
+
+        return endpoint;
       });
 
       return reply.status(201).send({
@@ -227,11 +245,27 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
         });
         if (!found) throw new NotFoundError('Webhook 不存在');
 
-        return tx.webhookEndpoint.update({
+        const endpoint = await tx.webhookEndpoint.update({
           where: { id: found.id },
           data: { isActive: request.body.isActive },
           select: { id: true, url: true, events: true, isActive: true, createdAt: true },
         });
+
+        await tx.auditLog.create({
+          data: {
+            tenantId,
+            actorType: 'user',
+            ...(request.auth?.userId ? { actorUserId: request.auth.userId } : {}),
+            action: AUDIT_ACTIONS.WEBHOOK_UPDATED,
+            resourceType: 'webhook_endpoint',
+            resourceId: endpoint.id,
+            after: { isActive: endpoint.isActive } as never,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
+        });
+
+        return endpoint;
       });
 
       return {
@@ -270,6 +304,19 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
         });
         if (!found) throw new NotFoundError('Webhook 不存在');
         await tx.webhookEndpoint.delete({ where: { id: found.id } });
+
+        await tx.auditLog.create({
+          data: {
+            tenantId,
+            actorType: 'user',
+            ...(request.auth?.userId ? { actorUserId: request.auth.userId } : {}),
+            action: AUDIT_ACTIONS.WEBHOOK_DELETED,
+            resourceType: 'webhook_endpoint',
+            resourceId: found.id,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
+        });
       });
 
       return reply.status(204).send(null);

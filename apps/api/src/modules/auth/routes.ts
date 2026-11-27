@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import { AUDIT_ACTIONS, recordAudit } from '../../lib/audit.js';
 import {
   clearAuthCookies,
   readRefreshToken,
@@ -95,6 +96,19 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request, reply) => {
       const result = await authService.login(request.body, meta(request));
+
+      // 审计登录成功。登录失败由 service 内部记录（见 recordLoginFailureAudit 的说明）。
+      if (result.tenant) {
+        await recordAudit({
+          tenantId: result.tenant.id,
+          actorType: 'user',
+          actorUserId: result.user.id,
+          action: AUDIT_ACTIONS.AUTH_LOGIN_SUCCEEDED,
+          resourceType: 'session',
+          ip: request.ip,
+          userAgent: request.headers['user-agent'] ?? null,
+        });
+      }
 
       setAuthCookies(reply, {
         accessToken: result.tokens.accessToken,

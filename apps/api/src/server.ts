@@ -13,6 +13,7 @@ import { logger } from './lib/logger.js';
 import { approvalRoutes } from './modules/agents/approval-routes.js';
 import { agentRoutes } from './modules/agents/routes.js';
 import { apiKeyRoutes } from './modules/api-keys/routes.js';
+import { auditRoutes } from './modules/audit/routes.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { billingRoutes } from './modules/billing/routes.js';
 import { chatRoutes } from './modules/chat/routes.js';
@@ -101,6 +102,7 @@ export async function buildServer(): Promise<OrbitServer> {
       await scope.register(agentRoutes);
       await scope.register(approvalRoutes);
       await scope.register(billingRoutes);
+      await scope.register(auditRoutes);
       await scope.register(knowledgeBaseRoutes);
       await scope.register(documentRoutes);
     },

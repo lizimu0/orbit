@@ -4,6 +4,7 @@ import { withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import { AUDIT_ACTIONS } from '../../lib/audit.js';
 import { AppError, ForbiddenError, NotFoundError } from '../../lib/errors.js';
 import { authenticate, isApiKeyRequest } from '../../middleware/auth.js';
 import { requireRole } from '../../middleware/tenant.js';
@@ -168,7 +169,7 @@ export const apiKeyRoutes: FastifyPluginAsync = async (app) => {
           if (!project) throw new NotFoundError('项目不存在');
         }
 
-        return tx.apiKey.create({
+        const createdKey = await tx.apiKey.create({
           data: {
             tenantId,
             ...(input.projectId ? { projectId: input.projectId } : {}),
@@ -188,6 +189,29 @@ export const apiKeyRoutes: FastifyPluginAsync = async (app) => {
             createdAt: true,
           },
         });
+
+        // 审计与业务**同一事务**：创建成功就必须有审计记录。
+        // 记录的是 prefix（可识别）而非 token/hash（敏感值）。
+        await tx.auditLog.create({
+          data: {
+            tenantId,
+            actorType: 'user',
+            ...(request.auth?.userId ? { actorUserId: request.auth.userId } : {}),
+            action: AUDIT_ACTIONS.API_KEY_CREATED,
+            resourceType: 'api_key',
+            resourceId: createdKey.id,
+            after: {
+              name: createdKey.name,
+              prefix: createdKey.prefix,
+              scopes: createdKey.scopes,
+              ...(createdKey.projectId ? { projectId: createdKey.projectId } : {}),
+            } as never,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
+        });
+
+        return createdKey;
       });
 
       return reply.status(201).send({
@@ -238,6 +262,22 @@ export const apiKeyRoutes: FastifyPluginAsync = async (app) => {
         await tx.apiKey.update({
           where: { id: found.id },
           data: { status: 'REVOKED', revokedAt: new Date() },
+        });
+
+        // 吊销是安全敏感操作，必须留痕（谁在何时吊销了哪把密钥）
+        await tx.auditLog.create({
+          data: {
+            tenantId,
+            actorType: 'user',
+            ...(request.auth?.userId ? { actorUserId: request.auth.userId } : {}),
+            action: AUDIT_ACTIONS.API_KEY_REVOKED,
+            resourceType: 'api_key',
+            resourceId: found.id,
+            before: { status: 'ACTIVE' } as never,
+            after: { status: 'REVOKED' } as never,
+            ip: request.ip,
+            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+          },
         });
       });
 
