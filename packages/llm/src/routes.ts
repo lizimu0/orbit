@@ -16,34 +16,53 @@ export const DEFAULT_ROUTES: Record<string, ModelRoute> = {
   fast: {
     alias: 'fast',
     candidates: [
-      { provider: 'openai', model: 'gpt-4o-mini', weight: 1, timeoutMs: 30_000, maxRetries: 2 },
-      { provider: 'deepseek', model: 'deepseek-chat', weight: 1, timeoutMs: 30_000, maxRetries: 1 },
-      { provider: 'dashscope', model: 'qwen-max', weight: 0, timeoutMs: 30_000, maxRetries: 1 },
+      // 便宜快：用于分类、抽取、路由判断
+      {
+        provider: 'openai',
+        model: 'Qwen/Qwen3.8-Flash',
+        weight: 1,
+        timeoutMs: 30_000,
+        maxRetries: 2,
+      },
+      {
+        provider: 'openai',
+        model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+        weight: 0,
+        timeoutMs: 60_000,
+        maxRetries: 1,
+      },
     ],
   },
   smart: {
     alias: 'smart',
     candidates: [
-      { provider: 'openai', model: 'gpt-4o', weight: 1, timeoutMs: 90_000, maxRetries: 2 },
+      // 质量优先：对客生成、复杂推理。
+      // 注意这是**推理模型**（会产生 reasoning_tokens），
+      // maxTokens 给小了会只输出思考、没有正文 —— 调用方需给足预算。
       {
-        provider: 'anthropic',
-        model: 'anthropic-flagship',
+        provider: 'openai',
+        model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
         weight: 1,
         timeoutMs: 90_000,
+        maxRetries: 2,
+      },
+      {
+        provider: 'openai',
+        model: 'Qwen/Qwen3.8-Flash',
+        weight: 0,
+        timeoutMs: 60_000,
         maxRetries: 1,
       },
-      { provider: 'deepseek', model: 'deepseek-chat', weight: 0, timeoutMs: 60_000, maxRetries: 1 },
     ],
   },
   vision: {
     alias: 'vision',
     candidates: [
-      { provider: 'openai', model: 'gpt-4o', weight: 1, timeoutMs: 90_000, maxRetries: 1 },
       {
-        provider: 'google',
-        model: 'gemini-2.5-flash',
+        provider: 'openai',
+        model: 'Qwen/Qwen3-VL-30B-A3B-Instruct',
         weight: 1,
-        timeoutMs: 60_000,
+        timeoutMs: 90_000,
         maxRetries: 1,
       },
     ],
@@ -51,9 +70,11 @@ export const DEFAULT_ROUTES: Record<string, ModelRoute> = {
   embed: {
     alias: 'embed',
     candidates: [
+      // ⚠️ 平台向量维度固定 1536（ADR-013）。
+      // 换 embedding 模型前必须确认其输出维度，否则写入会被 CHECK 约束拒绝。
       {
         provider: 'openai',
-        model: 'text-embedding-3-small',
+        model: 'Qwen/Qwen3-Embedding-0.6B',
         weight: 1,
         timeoutMs: 60_000,
         maxRetries: 2,
