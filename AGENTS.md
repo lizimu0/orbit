@@ -12,10 +12,12 @@
 使用 `todo_write` 建立任务列表后，**每完成一项就立即标记 `completed`**。
 
 ❌ 错误做法：
+
 - 建了 9 个任务 → 全部做完 → 提交推送 → **忘记更新状态**
 - 用户看到进度条一直停在「1 进行中 / 9 待处理」，与实际严重脱节
 
 ✅ 正确做法：
+
 - 建任务 → 做一项 → **立刻更新一项** → 做下一项
 - 一批任务完成后，回头确认列表里没有残留的 `pending` / `in_progress`
 
@@ -28,14 +30,15 @@
 
 本项目的历史教训（都是实际踩过的）：
 
-| 声称 | 实际 |
-|---|---|
-| 「生产 compose 可用」 | 缺 `RUNTIME_DATABASE_URL`，启动即失败 |
-| 「管理端完成」 | 接口全部 403（前置检查逻辑错误） |
-| 「审计已落地」 | 只有 1 个写入点，查询接口 0 个 |
-| 「文档已更新」 | 数字写错（552 vs 566、17 页 vs 14 页） |
+| 声称                  | 实际                                   |
+| --------------------- | -------------------------------------- |
+| 「生产 compose 可用」 | 缺 `RUNTIME_DATABASE_URL`，启动即失败  |
+| 「管理端完成」        | 接口全部 403（前置检查逻辑错误）       |
+| 「审计已落地」        | 只有 1 个写入点，查询接口 0 个         |
+| 「文档已更新」        | 数字写错（552 vs 566、17 页 vs 14 页） |
 
 **规则**：
+
 - 每个「✅」都要有**可执行的复核命令**
 - 改完文档要重跑文档一致性测试
 - 用真实服务验证，不能只看类型检查通过
@@ -46,6 +49,7 @@
 实际遇到过多次「改完文件 → lint exit 1 → 再 write 一次才过」。
 
 固定流程：
+
 ```bash
 pnpm lint          # 只读，必须 exit 0
 ```
@@ -54,6 +58,7 @@ pnpm lint          # 只读，必须 exit 0
 ### 4. 用 `edit` 工具改代码，不要用 PowerShell 做字符串替换
 
 PowerShell 会：
+
 - 把 `` `n `` 当字面字符写入（产生残留代码）
 - 破坏中文编码（产生 U+FFFD）
 - 在含引号/反引号的模板字符串上直接语法报错
@@ -95,10 +100,10 @@ packages/
 
 ### 数据库连接是两条
 
-| 变量 | 角色 | 用途 |
-|---|---|---|
-| `DATABASE_URL` | 表 owner / 迁移账号 | `migrate deploy`、`sql:apply` |
-| `RUNTIME_DATABASE_URL` | **非特权**（NOSUPERUSER NOBYPASSRLS） | api / worker 运行时 |
+| 变量                   | 角色                                  | 用途                          |
+| ---------------------- | ------------------------------------- | ----------------------------- |
+| `DATABASE_URL`         | 表 owner / 迁移账号                   | `migrate deploy`、`sql:apply` |
+| `RUNTIME_DATABASE_URL` | **非特权**（NOSUPERUSER NOBYPASSRLS） | api / worker 运行时           |
 
 ⚠️ **生产环境缺 `RUNTIME_DATABASE_URL` 会启动失败**（有意为之）。
 用 owner 连接时 PostgreSQL 的 RLS **不生效**，多租户隔离只剩应用层自觉过滤。
@@ -108,6 +113,7 @@ packages/
 ### 向量维度固定 1536（ADR-013）
 
 改动涉及四处，必须同步：
+
 1. `schema.prisma` 的 `vector(1536)`
 2. SQL 的 `app.embedding_dimensions()`
 3. `packages/config` 的 `PLATFORM_EMBEDDING_DIMENSIONS`
@@ -133,6 +139,7 @@ pnpm --filter @orbit/db run sql:apply   # ← 不能省
 ### 计费维度必须四处同步
 
 任何影响计费的维度（来源、区域、币种）都要同时出现在：
+
 1. 事实表（usage_events）
 2. 汇总表（usage_daily）
 3. 唯一索引
@@ -196,13 +203,35 @@ node ../../scripts/smoke-test.mjs --api http://127.0.0.1:4000
 
 ## 六、当前已知限制
 
-| 项 | 状态 |
-|---|---|
-| 真实 embedding | ❌ 需付费额度；配置 `EMBEDDING_MODEL` 后可用 |
-| Docker 容器内运行 | ⚠️ 镜像能构建，容器内冒烟未验证 |
-| Webhook 真实投递 | ⚠️ 修过 jobId bug，未做端到端验证 |
-| 限流多实例 | ✅ 已切 Redis（含熔断降级） |
-| Stripe 真实收款 | ❌ 未接入 |
-| SSO / GDPR | ❌ 未实现 |
+| 项                | 状态                                                 |
+| ----------------- | ---------------------------------------------------- |
+| 真实 embedding    | ❌ 需付费额度；配置 `EMBEDDING_MODEL` 后可用         |
+| Docker 容器内运行 | ✅ 已验证（2026-11-28）：镜像构建 + 容器内冒烟 20/20 |
+| Webhook 真实投递  | ✅ 已验证：投递成功 + 接收方独立验签通过             |
+| 限流多实例        | ✅ 已切 Redis（含熔断降级）                          |
+| 干净部署演练      | ✅ 已验证：空库 → 33 表 → 冒烟 20/20                 |
+| Stripe 真实收款   | ❌ 未接入                                            |
+| SSO / GDPR        | ❌ 未实现                                            |
+
+### Webhook 验证方式
+
+```bash
+# 1. 起接收器（记录完整签名到 .data/webhook-received.jsonl）
+node scripts/webhook-receiver.cjs
+
+# 2. 建端点并触发投递（见 probes 或管理端 UI）
+
+# 3. 验签（接收方视角）
+node scripts/verify-signature.mjs <secret> "<t=...,v1=...>" '<rawBody>'
+```
+
+⚠️ **签名必须完整比较**：`t=...,v1=` 后面是 64 字符 hex。
+用日志打印时**不要截断** —— 曾因 `slice(0,60)` 截掉后半段，
+导致"看起来相同但验证失败"，白排查半小时。
+
+⚠️ **`MASTER_ENCRYPTION_KEY` 必须稳定**：端点创建时用它加密 secret，
+worker 用同一个 key 解密。轮换 key 会让**所有已有 Webhook 失效**
+（表现为 delivery 标 DEAD + "签名密钥无法解密"）。
+此时只能重建端点 —— 重试不会恢复。
 
 详见 `docs/09-delivery-status.md`（**诚实交付说明**）。

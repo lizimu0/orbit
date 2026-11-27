@@ -151,11 +151,32 @@ export async function webhookDeliverProcessor(job: Job<WebhookDeliverJob>): Prom
       purpose: 'webhook-secret',
     });
   } catch (error) {
-    log.error({ err: error }, '签名密钥解密失败（主密钥变更？）');
+    /**
+     * ⚠️ 这是**配置错误**，不是临时故障，所以标 DEAD 而不是重试
+     *（重试一万次也不会变好）。
+     *
+     * 但必须让运维能一眼定位：
+     *   - 原因是 MASTER_ENCRYPTION_KEY 与加密时不一致（密钥轮换 / 部署配错）
+     *   - 处置方式是重新生成该端点的密钥，而不是"稍后重试"
+     *
+     * 早期只写「签名密钥不可用」，运维看到这条无从下手 ——
+     * 既不知道是密钥问题，也不知道该改什么。
+     */
+    log.error(
+      {
+        err: error,
+        tenantId,
+        deliveryId,
+        endpointId: delivery.endpoint.id,
+      },
+      '签名密钥解密失败：MASTER_ENCRYPTION_KEY 与加密时不一致（密钥轮换或部署配置错误）',
+    );
     await markDelivery(tenantId, deliveryId, {
       status: 'DEAD',
       attempts: delivery.attempts,
-      responseBody: '签名密钥不可用',
+      responseBody:
+        '签名密钥无法解密：MASTER_ENCRYPTION_KEY 与该端点创建时不一致。' +
+        '请在管理端删除并重建该 Webhook 端点（重试不会恢复）。',
     });
     return;
   }

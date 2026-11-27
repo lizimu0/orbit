@@ -60,6 +60,206 @@ async function loadActorEmail(
   });
   return user?.email ?? null;
 }
+/**
+ * 跨租户审计的合并查询。
+ *
+ * ── 为什么必须合并两个数据源 ──
+ *
+ * 平台审计（platform_audit_logs）只记录**平台级操作**
+ * （停用租户 / 授予管理员 / 改套餐）。
+ * 而运维排障真正要看的是**全部**安全事件：
+ * 哪个租户的谁在什么时候登录失败、吊销了密钥、改了成员角色。
+ * 那些记录在 audit_logs（租户内审计）里。
+ *
+ * 早期实现只查 platform_audit_logs —— 管理员在「平台审计」
+ * 页面看不到任何租户内事件，等于丢了一半信息。
+ *
+ * ── 为什么不用 UNION ──
+ *
+ * 两张表结构不同（audit_logs 有 tenant_id，platform_audit_logs 有
+ * target_tenant_id），筛选条件要分别应用。分别查询后在内存里按时间
+ * 合并 + 截断，逻辑更直白，数据量也可控（每表取 limit 条）。
+ *
+ * ── 游标 ──
+ *
+ * 合并两个源后**无法用单一 id 游标**（各自的 id 空间独立）。
+ * 改用时间戳：cursor 编码为 ISO 时间，取该时间之前的记录。
+ *
+ * 抽成独立函数是为了控制路由 handler 的复杂度
+ * （内联时认知复杂度 49，超过上限 30）。
+ */
+async function queryMergedAuditLogs(
+  tx: Parameters<Parameters<typeof withBypass>[0]>[0],
+  params: {
+    tenantId?: string | undefined;
+    action?: string | undefined;
+    platformOnly: boolean;
+    limit: number;
+    cursor?: string | undefined;
+  },
+): Promise<{
+  items: Array<{
+    id: string;
+    tenantId: string;
+    tenantName: string | null;
+    action: string;
+    resourceType: string;
+    resourceId: string | null;
+    actorType: string;
+    actorUserId: string | null;
+    actorEmail: string | null;
+    ip: string | null;
+    createdAt: string;
+  }>;
+  nextCursor: string | null;
+  total: number;
+}> {
+  const { tenantId, action, platformOnly, limit, cursor } = params;
+
+  const cursorTime = cursor ? new Date(cursor) : null;
+  const before = cursorTime && !Number.isNaN(cursorTime.getTime()) ? cursorTime : null;
+
+  const tenantWhere = {
+    ...(tenantId ? { tenantId } : {}),
+    ...(action ? { action } : {}),
+    ...(before ? { createdAt: { lt: before } } : {}),
+  };
+
+  const platformWhere = {
+    ...(tenantId ? { targetTenantId: tenantId } : {}),
+    ...(action ? { action } : {}),
+    ...(before ? { createdAt: { lt: before } } : {}),
+  };
+
+  const [tenantTotal, platformTotal] = await Promise.all([
+    platformOnly ? Promise.resolve(0) : tx.auditLog.count({ where: tenantWhere }),
+    tx.platformAuditLog.count({ where: platformWhere }),
+  ]);
+
+  const [tenantRows, platformRows] = await Promise.all([
+    platformOnly
+      ? Promise.resolve([] as never[])
+      : tx.auditLog.findMany({
+          where: tenantWhere,
+          take: limit,
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: {
+            id: true,
+            tenantId: true,
+            action: true,
+            resourceType: true,
+            resourceId: true,
+            actorUserId: true,
+            actorType: true,
+            ip: true,
+            createdAt: true,
+            tenant: { select: { name: true } },
+            actorUser: { select: { email: true } },
+          },
+        }),
+    tx.platformAuditLog.findMany({
+      where: platformWhere,
+      take: limit,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true,
+        targetTenantId: true,
+        action: true,
+        resourceType: true,
+        resourceId: true,
+        actorUserId: true,
+        actorEmail: true,
+        ip: true,
+        createdAt: true,
+      },
+    }),
+  ]);
+
+  type Merged = {
+    id: string;
+    tenantId: string;
+    tenantName: string | null;
+    action: string;
+    resourceType: string;
+    resourceId: string | null;
+    actorType: string;
+    actorUserId: string | null;
+    actorEmail: string | null;
+    ip: string | null;
+    createdAt: Date;
+  };
+
+  // 统一成同一形状
+  const merged: Merged[] = [
+    ...tenantRows.map((row) => ({
+      id: row.id,
+      tenantId: row.tenantId,
+      tenantName: row.tenant?.name ?? null,
+      action: row.action,
+      resourceType: row.resourceType,
+      resourceId: row.resourceId,
+      actorType: row.actorType,
+      actorUserId: row.actorUserId,
+      actorEmail: row.actorUser?.email ?? null,
+      ip: row.ip,
+      createdAt: row.createdAt,
+    })),
+    ...platformRows.map((row) => ({
+      id: row.id,
+      tenantId: row.targetTenantId ?? '',
+      tenantName: null, // 下面统一补齐
+      action: row.action,
+      resourceType: row.resourceType,
+      resourceId: row.resourceId,
+      actorType: 'user',
+      actorUserId: row.actorUserId,
+      actorEmail: row.actorEmail,
+      ip: row.ip,
+      createdAt: row.createdAt,
+    })),
+  ];
+
+  merged.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  const page = merged.slice(0, limit);
+
+  // 补齐缺失的租户名（一次查询，避免 N+1）
+  const missingNames = [
+    ...new Set(page.filter((r) => !r.tenantName && r.tenantId).map((r) => r.tenantId)),
+  ];
+  if (missingNames.length > 0) {
+    const tenants = await tx.tenant.findMany({
+      where: { id: { in: missingNames } },
+      select: { id: true, name: true },
+    });
+    const nameMap = new Map(tenants.map((t) => [t.id, t.name]));
+    for (const row of page) {
+      if (!row.tenantName && row.tenantId) {
+        row.tenantName = nameMap.get(row.tenantId) ?? null;
+      }
+    }
+  }
+
+  const last = page[page.length - 1];
+
+  return {
+    items: page.map((row) => ({
+      id: row.id,
+      tenantId: row.tenantId,
+      tenantName: row.tenantName,
+      action: row.action,
+      resourceType: row.resourceType,
+      resourceId: row.resourceId,
+      actorType: row.actorType,
+      actorUserId: row.actorUserId,
+      actorEmail: row.actorEmail,
+      ip: row.ip,
+      createdAt: row.createdAt.toISOString(),
+    })),
+    nextCursor: page.length === limit && last ? last.createdAt.toISOString() : null,
+    total: tenantTotal + platformTotal,
+  };
+}
+
 export const adminRoutes: FastifyPluginAsync = async (app) => {
   const router = app.withTypeProvider<ZodTypeProvider>();
 
@@ -967,184 +1167,15 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     async (request) => {
       const { tenantId, action, platformOnly, limit, cursor } = request.query;
 
-      return withBypass(async (tx) => {
-        /**
-         * 合并两个数据源。
-         *
-         * ── 为什么必须合并 ──
-         *
-         * 平台审计（platform_audit_logs）只记录**平台级操作**
-         * （停用租户 / 授予管理员 / 改套餐）。
-         * 而运维排障真正要看的是**全部**安全事件：
-         * 哪个租户的谁在什么时候登录失败、吊销了密钥、改了成员角色。
-         * 那些记录在 audit_logs（租户内审计）里。
-         *
-         * 早期实现只查 platform_audit_logs —— 管理员在「平台审计」
-         * 页面看不到任何租户内事件，等于丢了一半信息。
-         *
-         * ── 为什么不用 UNION ──
-         *
-         * 两张表结构不同（audit_logs 有 tenant_id，platform_audit_logs 有
-         * target_tenant_id），且筛选条件要分别应用。
-         * 分别查询后在内存里按时间合并 + 截断，逻辑更直白，
-         * 数据量也在可控范围（每表取 limit 条）。
-         *
-         * ── 游标 ──
-         *
-         * 合并两个源后**无法用单一游标**（各自的 id 空间独立）。
-         * 所以改用「时间戳游标」：cursor 编码为 ISO 时间，取该时间之前的记录。
-         * 精度到毫秒，配合 id 去重足够。
-         */
-        const cursorTime = cursor ? new Date(cursor) : null;
-        const before = cursorTime && !Number.isNaN(cursorTime.getTime()) ? cursorTime : null;
-
-        const tenantWhere = {
+      return withBypass(async (tx) =>
+        queryMergedAuditLogs(tx, {
           ...(tenantId ? { tenantId } : {}),
           ...(action ? { action } : {}),
-          // platformOnly 时只查平台表（租户表里理论上没有 platform.* 前缀，
-          // 但历史数据可能混入过，明确排除更干净）
-          ...(before ? { createdAt: { lt: before } } : {}),
-        };
-
-        const platformWhere = {
-          ...(tenantId ? { targetTenantId: tenantId } : {}),
-          ...(action ? { action } : {}),
-          ...(before ? { createdAt: { lt: before } } : {}),
-        };
-
-        const [tenantTotal, platformTotal] = await Promise.all([
-          platformOnly ? Promise.resolve(0) : tx.auditLog.count({ where: tenantWhere }),
-          tx.platformAuditLog.count({ where: platformWhere }),
-        ]);
-
-        // 各取 limit 条，合并后统一排序截断。
-        const [tenantRows, platformRows] = await Promise.all([
-          platformOnly
-            ? Promise.resolve([])
-            : tx.auditLog.findMany({
-                where: tenantWhere,
-                take: limit,
-                orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-                select: {
-                  id: true,
-                  tenantId: true,
-                  action: true,
-                  resourceType: true,
-                  resourceId: true,
-                  actorUserId: true,
-                  actorType: true,
-                  ip: true,
-                  createdAt: true,
-                  tenant: { select: { name: true } },
-                  actorUser: { select: { email: true } },
-                },
-              }),
-          tx.platformAuditLog.findMany({
-            where: platformWhere,
-            take: limit,
-            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            select: {
-              id: true,
-              targetTenantId: true,
-              action: true,
-              resourceType: true,
-              resourceId: true,
-              actorUserId: true,
-              actorEmail: true,
-              ip: true,
-              createdAt: true,
-            },
-          }),
-        ]);
-
-        // 统一成同一形状
-        type Merged = {
-          id: string;
-          tenantId: string;
-          tenantName: string | null;
-          action: string;
-          resourceType: string;
-          resourceId: string | null;
-          actorType: string;
-          actorUserId: string | null;
-          actorEmail: string | null;
-          ip: string | null;
-          createdAt: Date;
-          source: 'tenant' | 'platform';
-        };
-
-        const merged: Merged[] = [
-          ...tenantRows.map((row) => ({
-            id: row.id,
-            tenantId: row.tenantId,
-            tenantName: row.tenant?.name ?? null,
-            action: row.action,
-            resourceType: row.resourceType,
-            resourceId: row.resourceId,
-            actorType: row.actorType,
-            actorUserId: row.actorUserId,
-            actorEmail: row.actorUser?.email ?? null,
-            ip: row.ip,
-            createdAt: row.createdAt,
-            source: 'tenant' as const,
-          })),
-          ...platformRows.map((row) => ({
-            id: row.id,
-            tenantId: row.targetTenantId ?? '',
-            tenantName: null, // 下面统一补齐
-            action: row.action,
-            resourceType: row.resourceType,
-            resourceId: row.resourceId,
-            actorType: 'user',
-            actorUserId: row.actorUserId,
-            actorEmail: row.actorEmail,
-            ip: row.ip,
-            createdAt: row.createdAt,
-            source: 'platform' as const,
-          })),
-        ];
-
-        merged.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        const page = merged.slice(0, limit);
-
-        // 补齐缺失的租户名（一次查询，避免 N+1）
-        const missingNames = [
-          ...new Set(page.filter((r) => !r.tenantName && r.tenantId).map((r) => r.tenantId)),
-        ];
-        if (missingNames.length > 0) {
-          const tenants = await tx.tenant.findMany({
-            where: { id: { in: missingNames } },
-            select: { id: true, name: true },
-          });
-          const nameMap = new Map(tenants.map((t) => [t.id, t.name]));
-          for (const row of page) {
-            if (!row.tenantName && row.tenantId) {
-              row.tenantName = nameMap.get(row.tenantId) ?? null;
-            }
-          }
-        }
-
-        // 时间游标：取本页最后一条的时间
-        const last = page[page.length - 1];
-
-        return {
-          items: page.map((row) => ({
-            id: row.id,
-            tenantId: row.tenantId,
-            tenantName: row.tenantName,
-            action: row.action,
-            resourceType: row.resourceType,
-            resourceId: row.resourceId,
-            actorType: row.actorType,
-            actorUserId: row.actorUserId,
-            actorEmail: row.actorEmail,
-            ip: row.ip,
-            createdAt: row.createdAt.toISOString(),
-          })),
-          nextCursor: page.length === limit && last ? last.createdAt.toISOString() : null,
-          total: tenantTotal + platformTotal,
-        };
-      });
+          platformOnly,
+          limit,
+          ...(cursor ? { cursor } : {}),
+        }),
+      );
     },
   );
 };
