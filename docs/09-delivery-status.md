@@ -15,7 +15,7 @@
 Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / SDK）、
 以及企业化能力（审计日志、成员角色）。
 
-**代码规模**：208 个 TS/TSX 文件，33,367 行（其中测试 5,733 行，31 个测试文件）。
+**代码规模**：208 个 TS/TSX 文件，33,367 行（其中测试 5,733 行，32 个测试文件）。
 
 ---
 
@@ -23,7 +23,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 
 | 类别                | 状态            | 证据                                          |
 | ------------------- | --------------- | --------------------------------------------- |
-| 单元测试            | ✅ 573 个通过   | `pnpm test`                                   |
+| 单元测试            | ✅ 580 个通过   | `pnpm test`                                   |
 | 类型检查            | ✅ 12/12 包通过 | `pnpm typecheck`（strict 模式）               |
 | Lint                | ✅ 0 error      | `pnpm lint`（biome，只读模式）                |
 | 构建                | ✅ 4/4 产物     | `pnpm build`                                  |
@@ -33,14 +33,14 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 | Agent 运行时        | ✅ 16 项        | `pnpm --filter @orbit/worker verify:agent`    |
 | 审批挂起/恢复       | ✅ 20 项        | `pnpm --filter @orbit/worker verify:approval` |
 | HTTP 工具 + SSRF    | ✅ 26 项        | `pnpm --filter @orbit/worker verify:tool`     |
+| 浏览器 E2E          | ✅ 32 项        | `pnpm verify:browser`（真实 Chrome）          |
 | **Docker 镜像构建** | ❌ **未验证**   | 开发机无 Docker                               |
 | **真实 PostgreSQL** | ❌ **未验证**   | 用 PGlite（WASM）替代                         |
 | **真实 Redis**      | ❌ **未验证**   | 限流/队列逻辑用假对象测                       |
 | **真实模型 API**    | ❌ **未验证**   | 全部用 mock provider                          |
 | **压力测试**        | ❌ **未做**     | 无容量数据                                    |
-| **浏览器端 E2E**    | ❌ **未做**     | 无 Playwright 运行环境                        |
 
-**核心结论**：逻辑层面覆盖较充分（573 单测 + 119 项集成验证），
+**核心结论**：逻辑层面覆盖较充分（580 单测 + 119 项集成验证），
 但**运行时环境**（容器、真实依赖、真实网络）完全未验证。
 首次部署前必须按 `docs/08-deployment.md` 逐项确认。
 
