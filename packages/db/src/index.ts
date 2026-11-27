@@ -14,7 +14,35 @@ declare global {
 }
 
 function createClient(): PrismaClient {
+  /**
+   * 运行时连接串。
+   *
+   * ⚠️ 这是多租户隔离能否生效的**关键开关**。
+   *
+   * `DATABASE_URL` 通常是表 owner（甚至是超级用户），而 PostgreSQL 的
+   * RLS 对 owner/超级用户**不生效** —— 用它连接时，所有租户数据对应用
+   * 完全可见，隔离只剩应用层「自觉」过滤 tenant_id。
+   *
+   * `RUNTIME_DATABASE_URL` 指向 apply-sql 创建的非特权角色（NOSUPERUSER
+   * NOBYPASSRLS），用它连接时 RLS 才真正成为数据库层的强制约束。
+   *
+   * 生产环境**必须**配置；缺失时启动即失败，而不是静默降级成超级用户连接
+   * —— 后者是一个不会有任何报错的安全漏洞。
+   */
+  const runtimeUrl = process.env.RUNTIME_DATABASE_URL;
+
+  if (process.env.NODE_ENV === 'production' && !runtimeUrl) {
+    throw new Error(
+      '生产环境必须配置 RUNTIME_DATABASE_URL（非特权角色连接串）。\n' +
+        '用 DATABASE_URL 连接会绕过 RLS，导致多租户隔离失效。\n' +
+        '见 docs/06-security-and-compliance.md。',
+    );
+  }
+
   const client = new PrismaClient({
+    // 开发环境允许退回 DATABASE_URL（本地单租户调试方便），
+    // 生产环境已在上面强制要求。
+    ...(runtimeUrl ? { datasourceUrl: runtimeUrl } : {}),
     log:
       process.env.NODE_ENV === 'development'
         ? [

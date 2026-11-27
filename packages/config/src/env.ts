@@ -29,6 +29,14 @@ export const envSchema = z.object({
   API_PORT: z.coerce.number().int().positive().default(4000),
 
   DATABASE_URL: z.string().min(1, 'DATABASE_URL 必填'),
+  /**
+   * 运行时连接串（非特权角色）。
+   *
+   * 为什么必须与 DATABASE_URL 分开：后者通常是表 owner，
+   * 而 PostgreSQL 的 RLS 对 owner 不生效 —— 多租户隔离会失效。
+   * 生产环境由 packages/db/src/index.ts 强制要求。
+   */
+  RUNTIME_DATABASE_URL: z.string().optional(),
   REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
 
   S3_ENDPOINT: z.string().url().default('http://localhost:9000'),

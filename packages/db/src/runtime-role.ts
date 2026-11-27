@@ -48,8 +48,22 @@ export async function prepareRuntimeRole(admin: pg.Client, url: string): Promise
     GRANT USAGE ON SCHEMA public, app TO ${role};
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role};
     GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role};
-    REVOKE ALL ON TABLE public._prisma_migrations FROM ${role};
   `);
+
+  // 运行时角色不应看到迁移历史。
+  //
+  // ⚠️ 这张表只在「用 prisma migrate 管理 schema」时才存在。
+  //    开发环境常用 `prisma db push`（不创建迁移表），
+  //    直接 REVOKE 会报 `relation "_prisma_migrations" does not exist`
+  //    并让整个 apply-sql 回滚。
+  //
+  // 所以先判断存在性再 REVOKE —— 缺失不是错误，只是这个部署方式没有迁移表。
+  const migrationsTable = await admin.query<{ exists: boolean }>(
+    `SELECT to_regclass('public._prisma_migrations') IS NOT NULL AS exists`,
+  );
+  if (migrationsTable.rows[0]?.exists) {
+    await admin.query(`REVOKE ALL ON TABLE public._prisma_migrations FROM ${role}`);
+  }
 }
 
 export async function verifyRuntimeRole(url: string): Promise<void> {
