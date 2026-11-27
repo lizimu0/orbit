@@ -686,7 +686,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
 
   for (const deliveryId of deliveryIds) {
     await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
-      .add('deliver', { deliveryId, tenantId }, { jobId: `wh:${deliveryId}` })
+      .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
       .catch((error: unknown) => {
         // 入队失败必须记录：delivery 行已写入（在业务事务内），
         // 但没有队列任务就不会被投递 —— 表现为「Webhook 静默不触发」，

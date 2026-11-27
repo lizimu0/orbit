@@ -278,7 +278,7 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
       await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
         'deliver',
         { deliveryId, tenantId },
-        { jobId: `wh:${deliveryId}` },
+        { jobId: `wh_${deliveryId}` },
       );
     }
     if (deliveryIds.length > 0) {
@@ -325,7 +325,7 @@ async function markFailed(tenantId: string, documentId: string, message: string)
   // 失败事件同样要在提交后入队；这里即便文件已失败，通知也要发出去
   for (const deliveryId of deliveryIds) {
     await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
-      .add('deliver', { deliveryId, tenantId }, { jobId: `wh:${deliveryId}` })
+      .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
       .catch((error: unknown) => {
         logger.warn({ err: error, deliveryId }, '失败事件入队失败，投递记录会留在 PENDING');
       });

@@ -471,7 +471,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
         await getQueue(QUEUE_NAMES.AGENT_RUN).add(
           'run',
           { runId: result.runId, tenantId },
-          { jobId: `run:${result.runId}` },
+          { jobId: `run_${result.runId}` },
         );
       }
 

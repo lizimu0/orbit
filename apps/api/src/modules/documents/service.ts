@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { QUEUE_NAMES } from '@orbit/config';
 import { type TenantTx, withTenant } from '@orbit/db';
 import { buildObjectKey, safeExtension } from '@orbit/storage';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
+import { getQueue } from '../../lib/queue.js';
 import { getStorage, MAX_UPLOAD_BYTES } from '../../lib/storage.js';
 
 /**
@@ -200,6 +202,45 @@ export async function uploadDocument(params: {
     { tenantId, documentId, knowledgeBaseId, bytes: body.byteLength },
     '文档已上传，待入库',
   );
+
+  // ── 投递入库任务 ──
+  //
+  // ⚠️ 这一步此前**完全缺失**：uploadDocument 的注释写着「入库是异步的，
+  //    实际解析/切分/嵌入由 worker 完成」，但代码从未把任务放进队列。
+  //    结果是文档永远停在 PENDING —— 真实部署时用 docker + 真实 Redis
+  //    跑一遍才发现（单元测试与 PGlite 验证都覆盖不到队列投递）。
+  //
+  // 放在存储成功之后：任务投出去时文件必须已存在，否则 worker 会读不到。
+  // 失败时**抛出**而不是静默：文档已入库但没人处理，是最难排查的状态。
+  try {
+    await getQueue(QUEUE_NAMES.DOCUMENT_INGEST).add(
+      'ingest',
+      { documentId, tenantId },
+      // ⚠️ jobId **不能含冒号**：BullMQ 会报 "Custom Id cannot contain :"
+      //    （冒号是它内部 key 的分隔符）。
+      //    早期写成 `doc:${documentId}` 会被直接拒绝——这个错误只有在
+      //    真实 Redis 上跑才会暴露，单元测试与 PGlite 都覆盖不到。
+      { jobId: `doc_${documentId}` },
+    );
+  } catch (error) {
+    // 投递失败要把文档标记为 FAILED 并说明原因，
+    // 否则它会以 PENDING 状态永远悬着，用户完全无从判断。
+    await withTenant(tenantId, async (tx) => {
+      await tx.document.update({
+        where: { id: documentId },
+        data: {
+          status: 'FAILED',
+          errorMessage: '入库任务投递失败（队列不可用）。请稍后重试上传。',
+        },
+      });
+    }).catch(() => undefined);
+
+    throw new AppError(
+      'QUEUE_UNAVAILABLE',
+      `文档已保存，但入库任务投递失败：${error instanceof Error ? error.message : String(error)}`,
+      503,
+    );
+  }
 
   return { documentId, deduplicated: false, status: 'PENDING' };
 }

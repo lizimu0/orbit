@@ -195,7 +195,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
           { runId, tenantId, resumeFromNodeId: result.nextNodeId },
           // jobId 带上时间戳：同一 run 可能多次挂起（多个 approval 节点），
           // 用固定 jobId 会被 BullMQ 当作重复任务丢弃。
-          { jobId: `run:${runId}:resume:${Date.now()}` },
+          { jobId: `run_${runId}_resume_${Date.now()}` },
         );
       }
 

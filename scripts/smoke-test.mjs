@@ -299,9 +299,14 @@ async function level2Business() {
     const response = await authed('/v1/chat', {
       method: 'POST',
       headers: { accept: 'text/event-stream' },
+      // ⚠️ 入参形状必须与 chatRequestSchema 一致：
+      //    messages 是数组（不是 message 字符串），stream 默认为 true。
+      //    早期写错成 { message } 会得到 422 VALIDATION_FAILED，
+      //    而错误被误读成「模型不可用」—— 是脚本的问题，不是产品的问题。
       body: JSON.stringify({
-        projectId,
-        message: '这是一次部署冒烟测试，请回复"OK"',
+        messages: [{ role: 'user', content: '这是一次部署冒烟测试，请回复"OK"' }],
+        route: 'fast',
+        stream: true,
       }),
     });
 
@@ -322,24 +327,41 @@ async function level2Business() {
     let buffer = '';
     let sawToken = false;
     let sawDone = false;
+    let providerError = null;
 
     while (reader) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      if (buffer.includes('"type":"token"') || buffer.includes('event: token')) sawToken = true;
-      if (buffer.includes('"type":"done"') || buffer.includes('event: done')) {
+      if (buffer.includes('"type":"token"')) sawToken = true;
+      if (buffer.includes('"type":"done"')) {
         sawDone = true;
+        break;
+      }
+      // 捕获模型层错误（最常见的部署问题是没配 API key）
+      if (buffer.includes('"type":"error"')) {
+        const match = /"message":"((?:[^"\\]|\\.)*)"/.exec(
+          buffer.slice(buffer.indexOf('"type":"error"')),
+        );
+        if (match) providerError = match[1];
         break;
       }
       if (buffer.length > 200_000) break;
     }
     reader?.releaseLock?.();
 
+    // 没有凭据是**部署配置缺失**而非代码缺陷：
+    // 此时整条链路（路由 → SSE → 网关 → 归一化错误）都是通的，
+    // 只是没有可用的模型密钥。归为「跳过」比「失败」更准确。
+    if (providerError && /没有可用凭据|no available credential/i.test(providerError)) {
+      skip('SSE 流式问答（模型调用）', `链路已通，但未配置模型凭据：${providerError.slice(0, 80)}`);
+      return;
+    }
+
     record(
       'SSE 流式问答',
       sawToken && sawDone,
-      `token=${sawToken} done=${sawDone}`,
+      `token=${sawToken} done=${sawDone}${providerError ? ` error=${providerError.slice(0, 60)}` : ''}`,
       !sawToken ? '没收到 token：检查模型供应商连通性' : '没收到 done：检查 SSE 生成器',
     );
   } catch (error) {
