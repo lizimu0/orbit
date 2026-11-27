@@ -60,7 +60,25 @@ SELECT extversion FROM pg_extension WHERE extname = 'vector';
 cp .env.production.example .env.production
 ```
 
-填写两条指向同一数据库的连接地址。迁移服务使用 `MIGRATION_DATABASE_URL` 创建表、扩展和 RLS 策略。API 与 Worker 使用 `DATABASE_URL` 中的独立受限账号。首次迁移会创建该账号。托管数据库可提前创建运行账号，由迁移账号授予表访问权限。运行账号的密码由数据库管理员轮换。
+填写两条指向**同一数据库、不同角色**的连接地址：
+
+| 变量                   | 使用的角色                                  | 用途                          |
+| ---------------------- | ------------------------------------------- | ----------------------------- |
+| `DATABASE_URL`         | 表 owner / 迁移账号（可建表、改 schema）    | `migrate deploy`、`sql:apply` |
+| `RUNTIME_DATABASE_URL` | **非特权角色**（`NOSUPERUSER NOBYPASSRLS`） | API 与 Worker 的运行时连接    |
+
+迁移账号负责建表、装扩展、写 RLS 策略，并在首次 `sql:apply` 时**自动创建运行时角色**并授权（见 `packages/db/src/runtime-role.ts`）。
+
+> ⚠️ **`RUNTIME_DATABASE_URL` 不是可选项。**
+>
+> PostgreSQL 的 RLS 对**表 owner 和超级用户不生效**。如果 API 直接用 `DATABASE_URL` 连接，
+> 所有租户数据对应用完全可见——多租户隔离只剩应用层「自觉」加 `tenant_id` 过滤，
+> 一个查询写漏就是数据泄露。
+>
+> 应用已对此做强制校验：**生产环境（`NODE_ENV=production`）缺少 `RUNTIME_DATABASE_URL` 时启动即失败**，
+> 而不是静默降级成超级用户连接。这类漏洞最危险之处就是「看起来一切正常」。
+
+托管数据库可提前手工创建运行账号，由迁移账号授予表访问权限。运行账号密码应由数据库管理员轮换。
 
 已有数据库卷的初始化账号保持原值。通过 `db push` 或旧版脚本建表的数据库需要先备份，并核对当前结构与基线迁移一致，然后在同一数据库用迁移账号执行 `prisma migrate resolve --applied 20261127000000_init`。空库由 `migrate deploy` 自动应用基线。
 
@@ -216,6 +234,9 @@ api.orbit.example.com {
 
 ### 安全
 
+- [ ] **`RUNTIME_DATABASE_URL` 已配置，且其角色是 `NOSUPERUSER NOBYPASSRLS`**
+      验证方式：用该连接执行 `SELECT row_security_active('public.projects')`，必须返回 `t`。
+      配错或漏配会导致**多租户隔离失效**——这是本项目最严重的一类配置错误。
 - [ ] `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET` 各 ≥ 32 字符且互不相同
 - [ ] `MASTER_ENCRYPTION_KEY` 已生成并**离线备份**
 - [ ] 所有密钥通过环境变量注入，**没有**写进镜像或代码

@@ -442,6 +442,33 @@ async function level3Database() {
       '没有 FORCE 时表 owner 会绕过 RLS —— 多租户隔离失效',
     );
 
+    // 7. 运行时角色必须是**非特权**的
+    //
+    //    这是本项目最严重的一类配置错误：用超级用户或表 owner 连接时，
+    //    RLS 完全失效，所有租户数据对应用可见，且不会有任何报错。
+    //    文档里写了，但只有自动化检查能保证它真的被执行。
+    const roleCheck = await client.query(
+      `SELECT current_user AS name,
+              (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS is_super,
+              (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass_rls,
+              row_security_active('public.projects') AS rls_active`,
+    );
+    const role = roleCheck.rows[0] ?? {};
+    const isPrivileged = role.is_super === true || role.bypass_rls === true;
+    record(
+      '数据库角色非特权（RLS 才能生效）',
+      !isPrivileged,
+      `user=${role.name} super=${role.is_super} bypass_rls=${role.bypass_rls}`,
+      '当前连接用的是超级用户或 BYPASSRLS 角色 —— RLS 完全失效！' +
+        '请把 DATABASE_URL 换成 RUNTIME_DATABASE_URL 指向的非特权角色',
+    );
+    record(
+      'RLS 对当前连接已激活',
+      role.rls_active === true,
+      String(role.rls_active),
+      'row_security_active 返回 false 说明 RLS 未生效，多租户隔离形同虚设',
+    );
+
     // 4. 关键索引
     const indexes = await client.query(
       `SELECT indexname FROM pg_indexes
