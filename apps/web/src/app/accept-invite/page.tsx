@@ -5,7 +5,7 @@ import { AlertCircle, CheckCircle2, Loader2, Mail } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
-import { toErrorMessage } from '@/lib/api-client';
+import { apiClient, toErrorMessage } from '@/lib/api-client';
 import {
   acceptInvitation,
   type InvitationPreview,
@@ -63,10 +63,17 @@ export default function AcceptInvitePage() {
     }
   }, []);
 
-  // 判断登录态：调用 /auth/me，401 说明未登录
+  // 判断登录态：调用 /auth/me，401 说明未登录。
+  //
+  // ⚠️ 这里必须用 api-client 的 request()，不能用裸 fetch：
+  //   1. 裸 fetch 没有超时 —— 后端挂起时页面永久卡在「加载中」
+  //   2. 相对路径 `/v1/auth/me` 会打到**前端自己的服务器**（Next），
+  //      得到 404 而不是后端响应。API_BASE_URL 才能指向后端。
+  //   这两个问题都是浏览器 E2E 抓到的（页面 goto 20 秒超时）。
   useEffect(() => {
-    void fetch('/v1/auth/me', { credentials: 'include' })
-      .then((response) => setIsLoggedIn(response.ok))
+    void apiClient
+      .get<{ user?: { id: string } }>('/auth/me')
+      .then((result) => setIsLoggedIn(Boolean(result?.user)))
       .catch(() => setIsLoggedIn(false));
   }, []);
 

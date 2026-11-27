@@ -174,12 +174,30 @@ async function execute<T>(
   const { method = 'GET', body, query, signal, headers } = options;
   const hasBody = body !== undefined;
 
+  /**
+   * 默认超时。
+   *
+   * ⚠️ 这是浏览器 E2E 抓到的真实问题：
+   *   此前调用方不传 signal 时，fetch **没有任何超时**。
+   *   后端挂起（不是拒绝连接，而是 TCP 连上但不响应）时，
+   *   请求会挂到浏览器自身的超时（可达数分钟），页面表现为「永久加载」。
+   *
+   *   浏览器 E2E 里具体表现为：接受邀请页在无后端时 20 秒仍未完成 goto。
+   *
+   *   15 秒是权衡：足够覆盖慢查询（文档列表、用量聚合），
+   *   又不会让用户对着转圈等到放弃。
+   *   调用方传了 signal 时以调用方为准（可组合，取更早触发的那个）。
+   */
+  const DEFAULT_TIMEOUT_MS = 15_000;
+  const timeoutSignal = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
   let response: Response;
   try {
     response = await fetch(buildUrl(path, query), {
       method,
       credentials: 'include',
-      signal,
+      signal: combinedSignal,
       headers: {
         accept: 'application/json',
         ...(hasBody ? { 'content-type': 'application/json' } : {}),

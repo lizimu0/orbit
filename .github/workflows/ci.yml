@@ -101,6 +101,40 @@ jobs:
       - name: HTTP 工具 + SSRF 防护
         run: pnpm --filter @orbit/worker run verify:tool
 
+  browser-e2e:
+    name: 浏览器 E2E（真实 Chrome）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @orbit/db run generate
+
+      # 构建前端（E2E 跑的是生产产物，与线上一致）
+      - name: 构建 Web
+        run: pnpm --filter @orbit/web run build
+
+      # GitHub 的 ubuntu runner 自带 chrome，playwright-core 直接用它，
+      # 不需要下载浏览器（省 ~150MB 与几分钟）
+      - name: 安装 Chrome
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      # 这一步会启动 Next 生产服务、用真实 Chrome 打开全部 13 个页面，
+      # 并断言：无白屏、无 JS 运行时错误、表单可交互、移动端无横向溢出
+      - name: 浏览器 E2E
+        run: pnpm verify:browser
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+
   docker-build:
     name: 生产镜像构建
     runs-on: ubuntu-latest

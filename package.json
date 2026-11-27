@@ -16,6 +16,7 @@
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "test:e2e": "turbo run test:e2e",
+    "verify:browser": "node e2e/browser-check.cjs",
     "format": "biome format --write .",
     "check": "biome check --write .",
     "clean": "turbo run clean && rimraf node_modules .turbo",
@@ -33,6 +34,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.2.5",
     "@types/node": "^22.18.0",
+    "playwright-core": "1.65.1",
     "rimraf": "^6.0.1",
     "tsx": "^4.20.6",
     "turbo": "^2.5.8",
