@@ -52,10 +52,27 @@ export function envCredentialResolver(source: NodeJS.ProcessEnv = process.env): 
         };
       }
       case 'openai-embed': {
-        // 向量化专用端点：优先用自己的 key/baseURL，缺省回落到 OPENAI_*
-        const apiKey = source.EMBEDDING_API_KEY ?? source.OPENAI_API_KEY;
+        /**
+         * 向量化专用端点：优先用自己的 key/baseURL，缺省回落到 OPENAI_*。
+         *
+         * ⚠️ 必须过滤**空字符串**，不能用 `??`。
+         *
+         * `.env` 里写 `EMBEDDING_API_KEY=`（声明但未填）时，值是 `''` 而非
+         * `undefined` —— `??` 只在 null/undefined 时回退，所以 `'' ?? x` 得到 `''`，
+         * 随后 `if (!apiKey) return null` 直接失败。
+         *
+         * 后果：用户在 .env 里留了一行空的 EMBEDDING_API_KEY 占位，
+         * 即使 OPENAI_API_KEY 完全可用，embedding 也会报「没有可用候选」——
+         * 排查方向会被误导到"供应商没配"。
+         */
+        const trim = (v: string | undefined): string | undefined => {
+          const t = v?.trim();
+          return t ? t : undefined;
+        };
+
+        const apiKey = trim(source.EMBEDDING_API_KEY) ?? trim(source.OPENAI_API_KEY);
         if (!apiKey) return null;
-        const baseUrl = source.EMBEDDING_BASE_URL ?? source.OPENAI_BASE_URL;
+        const baseUrl = trim(source.EMBEDDING_BASE_URL) ?? trim(source.OPENAI_BASE_URL);
         if (!baseUrl) return null;
         return { apiKey, baseUrl, label: 'platform:openai-embed' };
       }
@@ -85,9 +102,18 @@ export function envCredentialResolver(source: NodeJS.ProcessEnv = process.env): 
         return { apiKey, baseUrl: DEFAULT_BASE_URLS.moonshot, label: 'platform:moonshot' };
       }
       case 'openai-compat': {
-        const baseUrl = source.LOCAL_OPENAI_COMPAT_BASE_URL;
+        const baseUrl = source.LOCAL_OPENAI_COMPAT_BASE_URL?.trim();
         if (!baseUrl) return null;
-        return { apiKey: source.OPENAI_API_KEY ?? 'not-needed', baseUrl, label: 'local:compat' };
+        // 本地推理（Ollama / vLLM）通常不校验 key，但要避免把空字符串
+        // 塞进 Authorization 头（`Bearer ` 后面什么都没有，有些实现会 401）。
+        //
+        // `??` 在这里不够：.env 里 `OPENAI_API_KEY=` 得到的是 '' 而非 undefined。
+        const localKey = source.OPENAI_API_KEY?.trim();
+        return {
+          apiKey: localKey || 'not-needed',
+          baseUrl,
+          label: 'local:compat',
+        };
       }
       case 'azure-openai':
         return null;

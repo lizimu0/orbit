@@ -268,3 +268,56 @@ describe('P2-3: 零额度不能除零', () => {
     expect(quota).toMatch(/limit === 0/);
   });
 });
+
+// ===========================================================================
+// embedding 配置（2026-11-28 接入 SiliconFlow 时发现）
+// ===========================================================================
+
+describe('embedding 凭据解析必须过滤空字符串', () => {
+  const providers = read('packages/llm/src/providers/index.ts');
+
+  it('openai-embed 不能直接用 ?? 回退', () => {
+    /**
+     * `.env` 里写 `EMBEDDING_API_KEY=`（声明但未填）时值是 `''` 而非 undefined。
+     * `??` 只在 null/undefined 时回退 —— `'' ?? OPENAI_API_KEY` 得到 `''`，
+     * 随后 `if (!apiKey) return null` 直接失败。
+     *
+     * 后果：用户留了一行空占位，即使 OPENAI_API_KEY 完全可用，
+     * embedding 也报「没有可用候选」，排查方向被误导。
+     */
+    const idx = providers.indexOf("case 'openai-embed'");
+    expect(idx).toBeGreaterThan(0);
+    const block = providers.slice(idx, idx + 1200);
+
+    expect(block, 'openai-embed 必须先 trim 再判断').toMatch(/trim\(/);
+    expect(block, '不能出现裸的 ?? OPENAI_API_KEY 回退').not.toMatch(
+      /EMBEDDING_API_KEY\s*\?\?\s*source\.OPENAI_API_KEY/,
+    );
+  });
+
+  it('openai-compat 的本地 key 不能用裸 ?? 回退到 not-needed', () => {
+    // 空字符串会绕过 ?? 得到 ''，让 Authorization 变成 `Bearer `（尾部空），
+    // 有些本地推理实现会因此 401。
+    const idx = providers.indexOf("case 'openai-compat'");
+    const block = providers.slice(idx, idx + 600);
+    expect(block).not.toMatch(/OPENAI_API_KEY\s*\?\?\s*'not-needed'/);
+  });
+});
+
+describe('embedding 路由由环境变量驱动', () => {
+  it('EMBEDDING_MODEL 控制 embed 候选，且 provider 是 openai-embed', () => {
+    const routes = read('packages/llm/src/routes.ts');
+    const idx = routes.indexOf('function buildDefaultRoutes');
+    const block = routes.slice(idx, idx + 1400);
+
+    expect(block).toMatch(/EMBEDDING_MODEL/);
+    expect(block).toMatch(/provider: 'openai-embed'/);
+  });
+
+  it('env schema 允许 embedding 三项留空（optional）', () => {
+    const env = read('packages/config/src/env.ts');
+    expect(env).toMatch(/EMBEDDING_MODEL:.*optional/);
+    expect(env).toMatch(/EMBEDDING_BASE_URL:.*optionalUrl/);
+    expect(env).toMatch(/EMBEDDING_API_KEY:.*optional/);
+  });
+});
