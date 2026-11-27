@@ -201,7 +201,18 @@ async function refreshSession(): Promise<boolean> {
       const response = await fetch(`${API_BASE_URL}${API_PREFIX}/auth/refresh`, {
         method: 'POST',
         credentials: 'include',
-        headers: { accept: 'application/json' },
+        headers: {
+          accept: 'application/json',
+          // ⚠️ 必须带 content-type + 空 JSON body。
+          //
+          // 后端 /auth/refresh 声明了 `body: refreshInputSchema`（refreshToken 可选，
+          // 通常从 httpOnly cookie 读）。Fastify 在没有 content-type 时会返回
+          // 415 UNSUPPORTED_MEDIA_TYPE；声明了 content-type 却不给 body 则返回 400。
+          //
+          // 早期这里两者都没有 → **刷新永远失败** → 用户 15 分钟后被踢回登录页。
+          'content-type': 'application/json',
+        },
+        body: '{}',
       });
 
       if (!response.ok) return false;

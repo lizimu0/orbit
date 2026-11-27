@@ -1,8 +1,33 @@
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
 
-/** 登录态 cookie（后端 httpOnly 下发，middleware 只能判断「有没有」，不能读内容） */
-const AUTH_COOKIES = ['orbit_at', 'orbit_rt'] as const;
+/**
+ * 登录态判断。
+ *
+ * ── 为什么不能只看 orbit_at / orbit_rt ──
+ *
+ *   - `orbit_at`（access）maxAge 只有 15 分钟。**过期后浏览器会删掉它**，
+ *     此时用户其实仍是合法的（refresh token 还有 30 天），
+ *     但 middleware 会误判为未登录 → 踢回登录页。
+ *     这就是「登录后无法自动续期」的直接原因。
+ *
+ *   - `orbit_rt`（refresh）的 path 被限定在 `/v1/auth`（安全设计），
+ *     浏览器**不会**在 `/dashboard` 之类的请求上携带它 ——
+ *     middleware 根本读不到。
+ *
+ * ── 所以用 orbit_tid 作为「曾登录」信号 ──
+ *
+ *   它是可读 cookie（httpOnly: false，前端切租户要用）、path='/'、
+ *   maxAge 与 refresh token 一致（30 天）。
+ *   有它就说明「这个浏览器登录过，且 refresh 可能仍有效」。
+ *
+ *   这只是**粗判断**，真正是否有效由后端 /auth/me 决定：
+ *   SSR 拿不到用户时会渲染空态，客户端 api-client 会用 refresh 续期后重试。
+ *   middleware 的职责只是「别把可能有救的用户直接踢走」。
+ */
+const SESSION_HINT_COOKIE = 'orbit_tid';
+const ACCESS_COOKIE = 'orbit_at';
+const REFRESH_COOKIE = 'orbit_rt';
 
 /** 需要登录才能访问的路径前缀 */
 const PROTECTED_PREFIXES = [
@@ -12,17 +37,34 @@ const PROTECTED_PREFIXES = [
   '/agents',
   '/runs',
   '/usage',
+  '/billing',
+  '/audit',
   '/settings',
+  '/admin',
 ] as const;
 
 /** 已登录时不应再看到的路径（直接送回控制台） */
 const AUTH_ONLY_PATHS = ['/login', '/register'] as const;
 
+function readCookie(request: NextRequest, name: string): boolean {
+  const value = request.cookies.get(name)?.value;
+  return typeof value === 'string' && value.length > 0;
+}
+
+/**
+ * 是否「可能已登录」。
+ *
+ * 任一存在即可：
+ *   - orbit_at：当前会话有效（最常见）
+ *   - orbit_tid：access 过期但 refresh 可能仍有效（需要客户端续期）
+ *   - orbit_rt：仅当请求路径落在 /v1/auth 时浏览器才会带上
+ */
 function hasSessionCookie(request: NextRequest): boolean {
-  return AUTH_COOKIES.some((name) => {
-    const cookie = request.cookies.get(name);
-    return typeof cookie?.value === 'string' && cookie.value.length > 0;
-  });
+  return (
+    readCookie(request, ACCESS_COOKIE) ||
+    readCookie(request, SESSION_HINT_COOKIE) ||
+    readCookie(request, REFRESH_COOKIE)
+  );
 }
 
 export function middleware(request: NextRequest) {
@@ -49,13 +91,31 @@ export function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
+    // ⚠️ `:path*` 匹配「有子路径」的情况，**不匹配路径本身**。
+    //    只写 '/dashboard/:path*' 会导致访问 '/dashboard'（无子路径）时
+    //    中间件完全不执行 —— 实测无 cookie 也能拿到 200，等于没有保护。
+    //
+    //    所以每个前缀都要**同时列出**裸路径与通配形式。
+    '/dashboard',
     '/dashboard/:path*',
+    '/projects',
     '/projects/:path*',
+    '/knowledge',
     '/knowledge/:path*',
+    '/agents',
     '/agents/:path*',
+    '/runs',
     '/runs/:path*',
+    '/usage',
     '/usage/:path*',
+    '/billing',
+    '/billing/:path*',
+    '/audit',
+    '/audit/:path*',
+    '/settings',
     '/settings/:path*',
+    '/admin',
+    '/admin/:path*',
     '/login',
     '/register',
   ],
