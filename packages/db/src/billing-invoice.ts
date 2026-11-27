@@ -57,7 +57,10 @@ async function loadTenantBillingRow(tenantId: string): Promise<TenantBillingRow 
   const rows = await withBypass(
     async (tx) =>
       tx.$queryRaw<TenantBillingRow[]>`
-      SELECT t.id, t.slug, t.plan_tier::text AS plan_tier,
+      SELECT t.id, t.slug,
+             -- ⚠️ 套餐以**订阅**为准：租户升级后 t.plan_tier 可能没同步，
+             --    按它计费会一直按旧套餐收钱（真实 bug）。
+             COALESCE(s.plan_tier, t.plan_tier)::text AS plan_tier,
              COALESCE(s.seats, 1) AS seats,
              p.monthly_usd::text AS monthly_usd,
              s.overrides
@@ -89,7 +92,10 @@ export async function listBillableTenants(): Promise<TenantBillingRow[]> {
   return withBypass(
     async (tx) =>
       tx.$queryRaw<TenantBillingRow[]>`
-      SELECT t.id, t.slug, t.plan_tier::text AS plan_tier,
+      SELECT t.id, t.slug,
+             -- ⚠️ 套餐以**订阅**为准：租户升级后 t.plan_tier 可能没同步，
+             --    按它计费会一直按旧套餐收钱（真实 bug）。
+             COALESCE(s.plan_tier, t.plan_tier)::text AS plan_tier,
              COALESCE(s.seats, 1) AS seats,
              p.monthly_usd::text AS monthly_usd,
              s.overrides
