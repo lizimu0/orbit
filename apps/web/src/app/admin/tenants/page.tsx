@@ -24,6 +24,7 @@ import {
   type TenantStatus,
 } from '@/lib/admin-api';
 import { toErrorMessage } from '@/lib/api-client';
+import { useLatestRequest } from '@/lib/hooks/use-latest-request';
 
 /**
  * 租户列表。
@@ -36,6 +37,7 @@ import { toErrorMessage } from '@/lib/api-client';
  */
 export default function AdminTenantsPage() {
   const toast = useToast();
+  const latestRequest = useLatestRequest();
   const [data, setData] = useState<{
     items: AdminTenantSummary[];
     total: number;
@@ -70,13 +72,17 @@ export default function AdminTenantsPage() {
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
+    // 搜索/筛选变化会连发多次 load：序号保证只有最新那次能写 state
     try {
-      const result = await listTenants({
-        ...(status ? { status } : {}),
-        ...(planTier ? { planTier } : {}),
-        ...(q.trim() ? { q: q.trim() } : {}),
-        limit: 100,
-      });
+      const result = await latestRequest(() =>
+        listTenants({
+          ...(status ? { status } : {}),
+          ...(planTier ? { planTier } : {}),
+          ...(q.trim() ? { q: q.trim() } : {}),
+          limit: 100,
+        }),
+      );
+      if (!result) return;
       setData({
         items: result.items,
         total: result.total,
@@ -88,7 +94,7 @@ export default function AdminTenantsPage() {
       setData(null);
       setCursor(null);
     }
-  }, [status, planTier, q]);
+  }, [status, planTier, q, latestRequest]);
 
   /** 追加下一页（游标分页）。租户多了以后，前 100 条之外的就找不到了。 */
   const loadMore = async (): Promise<void> => {

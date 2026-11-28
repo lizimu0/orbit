@@ -167,21 +167,41 @@ async function queryMergedAuditLogs(
    */
   const parsedCursor = parseAuditCursor(cursor);
 
-  const tenantWhere = {
+  /**
+   * 筛选条件（**不含游标**）。
+   *
+   * ⚠️ 统计必须用它，不能用下面带游标的条件（P1-12）。
+   *
+   *   早期 `count({ where: tenantWhere })` 里的条件包含游标：
+   *   翻到第 2 页时游标把"更早的记录"也排除掉，于是
+   *   `total` 变成"剩余条数"而不是"总数" ——
+   *   加载 150 条后页面显示"共 50 条"，越翻越少。
+   */
+  const tenantFilter = {
     ...(tenantId ? { tenantId } : {}),
     ...(action ? { action } : {}),
+  };
+
+  const platformFilter = {
+    ...(tenantId ? { targetTenantId: tenantId } : {}),
+    ...(action ? { action } : {}),
+  };
+
+  // 查询条件 = 筛选 + 游标
+  const tenantWhere = {
+    ...tenantFilter,
     ...(parsedCursor ? { OR: buildBeforeClause(parsedCursor) } : {}),
   };
 
   const platformWhere = {
-    ...(tenantId ? { targetTenantId: tenantId } : {}),
-    ...(action ? { action } : {}),
+    ...platformFilter,
     ...(parsedCursor ? { OR: buildBeforeClause(parsedCursor) } : {}),
   };
 
   const [tenantTotal, platformTotal] = await Promise.all([
-    platformOnly ? Promise.resolve(0) : tx.auditLog.count({ where: tenantWhere }),
-    tx.platformAuditLog.count({ where: platformWhere }),
+    // ⚠️ 用 tenantFilter（不含游标）—— 否则 total 会随翻页缩水
+    platformOnly ? Promise.resolve(0) : tx.auditLog.count({ where: tenantFilter }),
+    tx.platformAuditLog.count({ where: platformFilter }),
   ]);
 
   const [tenantRows, platformRows] = await Promise.all([

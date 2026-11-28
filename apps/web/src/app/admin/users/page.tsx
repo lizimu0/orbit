@@ -14,6 +14,7 @@ import { AlertCircle, RefreshCw, Search, Shield, ShieldOff, User } from 'lucide-
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type AdminUserSummary, listUsers, setPlatformAdmin } from '@/lib/admin-api';
 import { toErrorMessage } from '@/lib/api-client';
+import { useLatestRequest } from '@/lib/hooks/use-latest-request';
 
 /**
  * 用户管理。
@@ -26,6 +27,7 @@ import { toErrorMessage } from '@/lib/api-client';
  */
 export default function AdminUsersPage() {
   const toast = useToast();
+  const latestRequest = useLatestRequest();
   const [data, setData] = useState<{ items: AdminUserSummary[]; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState('');
@@ -47,19 +49,24 @@ export default function AdminUsersPage() {
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
+    // 逐字输入会连发多次 load：用序号保证只有最新那次能写 state
     try {
-      const result = await listUsers({
-        ...(q.trim() ? { q: q.trim() } : {}),
-        ...(adminsOnly ? { platformAdminsOnly: true } : {}),
-        limit: 100,
-      });
+      const result = await latestRequest(() =>
+        listUsers({
+          ...(q.trim() ? { q: q.trim() } : {}),
+          ...(adminsOnly ? { platformAdminsOnly: true } : {}),
+          limit: 100,
+        }),
+      );
+      // null = 期间有更新的请求，丢弃本次结果
+      if (!result) return;
       setData({ items: result.items, total: result.total });
       setCursor(result.nextCursor);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载用户列表失败'));
       setData(null);
     }
-  }, [q, adminsOnly]);
+  }, [q, adminsOnly, latestRequest]);
 
   useEffect(() => {
     void load();

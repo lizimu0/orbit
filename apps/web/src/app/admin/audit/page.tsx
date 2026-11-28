@@ -5,6 +5,7 @@ import { AlertCircle, RefreshCw, ScrollText, ShieldAlert } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { type AdminAuditEntry, listAdminAudit } from '@/lib/admin-api';
 import { toErrorMessage } from '@/lib/api-client';
+import { useLatestRequest } from '@/lib/hooks/use-latest-request';
 
 /**
  * 平台审计。
@@ -20,6 +21,7 @@ import { toErrorMessage } from '@/lib/api-client';
  */
 export default function AdminAuditPage() {
   const toast = useToast();
+  const latestRequest = useLatestRequest();
   const [data, setData] = useState<{ items: AdminAuditEntry[]; total: number } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -38,15 +40,17 @@ export default function AdminAuditPage() {
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
+    // 切换筛选会连发多次 load：序号保证只有最新那次能写 state
     try {
-      const result = await listAdminAudit({ platformOnly, limit: 100 });
+      const result = await latestRequest(() => listAdminAudit({ platformOnly, limit: 100 }));
+      if (!result) return;
       setData(result);
       setCursor(result.nextCursor);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载审计日志失败'));
       setData(null);
     }
-  }, [platformOnly]);
+  }, [platformOnly, latestRequest]);
 
   useEffect(() => {
     void load();
