@@ -5,8 +5,19 @@
 > 写作原则：**不夸大**。凡是没在真实环境验证过的，明确标注「未验证」——
 > 让接手的人知道哪里需要额外小心，比给一个漂亮的完成度数字有用。
 
-最后更新：对应提交 `335b16f`（文档自身的数字由 `delivery-doc.test.ts` 与
-`readme-consistency.test.ts` 自动校验）
+最后更新：对应提交 `a1b3f67`。
+
+> **数字校验的实际边界**（重要，避免过度信任）：
+>
+> - `delivery-doc.test.ts` 做**双向**校验：文档声称的测试文件数与实际
+>   差距须 ≤ max(3, 10%)。早期它只写 `actual >= 30`（单向），
+>   于是文档写 33 而实际 56 也能通过 —— 只防高报不防低报，等于没防。
+> - **测试数**（`✅ N 个通过`）无法在测试内精确校验：在 vitest 里再跑一次
+>   vitest 会递归启动整个套件。精确比对由 `pnpm check:doc-numbers`
+>   （独立进程，已接入 CI）完成。
+>
+> 两者都不是"随便写个数字就能过"，但也都不覆盖全部数字 ——
+> 文中其余数字（各验证脚本的项数等）仍需人工在发布前核对。
 
 ---
 
@@ -66,7 +77,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 
 ## 2.1 最终验证快照
 
-以上结果在交付时（提交 `9855c30`）实际跑过一次，命令与输出一一对应：
+以上结果在交付时（提交 `a1b3f67`）实际跑过一次，命令与输出一一对应：
 
 ```
 单元测试      Test Files 56 passed (56) | Tests 834 passed (834)
@@ -74,6 +85,23 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 Lint          exit 0
 构建          Tasks: 4 successful, 4 total
 浏览器 E2E    总计 32 项，通过 32，失败 0
+文档数字      ✅ 与实际一致
+```
+
+**干净部署演练（`orbit_final`，全新空库）** 也在此次交付前完整跑过：
+
+```
+空库 → migrate deploy → 10 个 SQL 全部应用
+  → 33 张表 / 28 张启用 RLS / 部分唯一索引 / 视图 security_invoker=true
+  → seed 成功
+  → 冒烟 20/20（含 RLS 用非特权角色实测：user=orbit_app super=false rls_active=true）
+  → 六个集成验证在新库上全部重跑：
+      verify:db        33 / 33
+      verify:chat      13 / 13
+      verify:agent     16 / 16
+      verify:approval  20 / 20
+      verify:tool      26 / 26
+      verify:sdk       17 / 17
 ```
 
 六个集成验证脚本（项数取自各自的实际输出）：
