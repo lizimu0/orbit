@@ -12,9 +12,8 @@
 
 import {
   computeCompletionCost,
-  computeEmbeddingCost,
   DEFAULT_PRICES,
-  isEmbeddingPriced,
+  embeddingPricingVerdict,
   priceKey,
 } from './pricing.js';
 import {
@@ -402,16 +401,19 @@ export class DefaultLlmGateway implements LlmGateway {
             options?.signal,
           );
           const pricing = await this.pricingFor(candidate.provider, result.model);
-          const costUsd = computeEmbeddingCost(result.usage.inputTokens, pricing);
           /**
-           * ⚠️ **必须告诉调用方这笔成本是否真的定过价（P2-2）。**
+           * ⚠️ **必须把"是否定价"与"成本"作为同一个结论返回（P2-2）。**
            *
            *   `computeEmbeddingCost` 在「价格表没配这个模型」时也返回 0，
            *   与「模型真的免费」无法区分。调用方若一律标 `priced: true`，
            *   配置缺失就会被伪装成"零成本已核算"：看板显示没花钱、
            *   账单不发超额费，而平台实际在垫付。
+           *
+           *   这里用 `embeddingPricingVerdict` 把两者绑成一个值 ——
+           *   调用方拿到的 `verdict` 无法只取成本而丢掉定价标记。
            */
-          const priced = isEmbeddingPriced(pricing);
+          const verdict = embeddingPricingVerdict(result.usage.inputTokens, pricing);
+          const costUsd = verdict.costUsd;
           this.emit({
             alias,
             provider: candidate.provider,
@@ -422,7 +424,7 @@ export class DefaultLlmGateway implements LlmGateway {
             costUsd,
             streamed: false,
           });
-          return { ...result, costUsd, priced };
+          return { ...result, costUsd, priced: verdict.priced };
         } catch (error) {
           lastError = error;
 

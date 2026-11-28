@@ -25,7 +25,7 @@ export interface RetrievedChunk {
   metadata?: Record<string, unknown>;
 }
 
-export interface RetrieveOptions {
+export interface RetrieveOptionsBase {
   tenantId: string;
   knowledgeBaseIds: string[];
   query: string;
@@ -37,46 +37,73 @@ export interface RetrieveOptions {
   /** 是否启用关键词路，默认 true */
   enableKeyword?: boolean;
   /**
-   * 预先算好的查询向量。
+   * 查询向量的来源（见 `VectorInput`）。
    *
-   * ⚠️ **强烈建议传入（P1-7）。**
-   *
-   *   不给的话 retriever 会在**事务内**调 `embedQuery` —— 那是一次外部 HTTP
-   *   调用（最长 60s），期间一直占着数据库连接，且会撞上 15s 的事务超时。
-   *   并发几个检索就能把连接池占满。
-   *
-   *   传入后，向量检索变成纯 SQL（无网络），事务时间可忽略。
-   */
-  queryVector?: number[];
-  /**
-   * 期望的查询向量维度（默认 1536，对应 ADR-013）。
-   *
-   * 允许覆盖的原因：
-   *   - 单测用 3 维假向量即可，不必构造 1536 个数字
-   *   - 将来换维度时这里跟着改，而不是在库里硬编码
+   * ⚠️ 通过下面的交叉类型合并，因此**必须**显式选择三种状态之一。
+   *   三个都不给（`{}`）会编译失败 —— 那正是"在事务内偷偷发 HTTP"的事故形态。
    */
   expectedDimensions?: number;
   /** RRF 常数，默认 60（经验值，越大越平滑） */
   rrfK?: number;
-  /**
-   * 没拿到 `queryVector` 时**直接跳过向量路**，不要在事务内补算（P2-1）。
-   *
-   * ── 为什么需要这个开关 ──
-   *
-   *   调用方的典型流程是「**在事务外**先算查询向量 → 失败则降级为纯关键词」。
-   *   但如果调用方算失败了，它只能不传 `queryVector` —— 而 retriever 看到
-   *   没有向量，就会在**事务内**再调一次 `embedQuery`。
-   *
-   *   于是"降级"变成了"在更糟的位置重试"：
-   *     - 外部 HTTP 进入事务，占着连接等 60s，撞 15s 事务超时
-   *     - 同一个故障点再失败一次，日志里出现两条一模一样的错
-   *     - 并发检索时把连接池占满，连带其他接口一起变慢
-   *
-   *   设为 true 表示「没传向量就是算不出来，跳过向量路」。
-   *   默认 false，保留旧行为给"我真的想让你在这里算"的单测与脚本。
-   */
-  skipVectorOnMissingQueryVector?: boolean;
 }
+
+/**
+ * 完整的检索参数 = 基础选项 + **必须显式选择的向量来源**。
+ *
+ * 用交叉类型而不是在 interface 里直接写可选字段，是为了让
+ * `{}`（三个状态都不给）成为**类型错误**。
+ */
+export type RetrieveOptions = RetrieveOptionsBase & VectorInput;
+
+/**
+ * 查询向量的来源 —— **必须显式选择一种**。
+ *
+ * ── 三个合法状态 ──
+ *
+ *   1. `{ queryVector }`         已算好向量（推荐；事务内只剩纯 SQL）
+ *   2. `{ skipVectorOnMissingQueryVector: true }`
+ *                                算失败了，跳过向量路降级为关键词
+ *   3. `{ computeVectorInsideTransaction: true }`
+ *                                明确同意在事务内调外部 HTTP
+ *                                （只有单测/离线脚本该用；生产代码会被
+ *                                  `pnpm check:invariants` 标记为可疑）
+ *
+ * ── 为什么不是两个可选 boolean ──
+ *
+ *   `queryVector?: number[]` + `skipVectorOnMissingQueryVector?: boolean`
+ *   允许 `{}` 这个组合 —— 而它正是事故形态：调用方以为"不传就是不用向量"，
+ *   retriever 却在事务里发起了 HTTP。
+ *
+ *   改成联合类型后，`{}` 不满足任何一支 → 编译失败。
+ *   这是把"必须想清楚"从文档约定变成类型约束。
+ */
+export type VectorInput =
+  | {
+      /** 已在**事务外**算好的查询向量 */
+      queryVector: number[];
+      skipVectorOnMissingQueryVector?: never;
+      computeVectorInsideTransaction?: never;
+    }
+  | {
+      queryVector?: never;
+      /**
+       * 没拿到向量 → 跳过向量路（降级为纯关键词）。
+       * 这是**生产代码应该用的**分支：调用方已在事务外尝试过并失败。
+       */
+      skipVectorOnMissingQueryVector: true;
+      computeVectorInsideTransaction?: never;
+    }
+  | {
+      queryVector?: never;
+      skipVectorOnMissingQueryVector?: never;
+      /**
+       * 明确同意在事务内计算向量。
+       *
+       * ⚠️ 仅限单测与离线脚本：会发起外部 HTTP、占一条数据库连接最长 60s。
+       *    生产代码用这个会被不变量检查点名。
+       */
+      computeVectorInsideTransaction: true;
+    };
 
 export interface Retriever {
   retrieve(options: RetrieveOptions): Promise<RetrievedChunk[]>;

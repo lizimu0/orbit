@@ -205,17 +205,17 @@ async function executeRetrieve(
         knowledgeBaseIds: [knowledgeBaseId],
         query,
         topK,
-        ...(queryVector ? { queryVector } : {}),
         /**
-         * ⚠️ 上面已在**事务外**算过查询向量，失败就不传。
+         * 显式二选一（`VectorInput` 是判别联合）。
          *
-         * 不设这个开关的话，retriever 看到没有 `queryVector` 会在
-         * **事务内**再调一次 `embedQuery`（外部 HTTP）：占着连接等 60s、
-         * 撞 15s 事务超时、日志里两条一样的错（第十二轮 P2-1）。
+         * 上面已在**事务外**算过查询向量：
+         *   - 拿到 → `queryVector`，事务内只剩纯 SQL
+         *   - 没拿到 → 明确跳过向量路，降级关键词
          *
-         * 与 chat 路径（`apps/api/src/modules/chat/service.ts`）保持一致。
+         * 绝不能在事务内重试 embedQuery（外部 HTTP，占连接 60s、
+         * 撞 15s 事务超时）。与 chat 路径保持一致。
          */
-        skipVectorOnMissingQueryVector: true,
+        ...(queryVector ? { queryVector } : { skipVectorOnMissingQueryVector: true as const }),
         executor: prismaExecutor(tx as unknown as Parameters<typeof prismaExecutor>[0]),
       }),
     );

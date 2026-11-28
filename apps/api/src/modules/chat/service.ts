@@ -158,11 +158,16 @@ export interface QueryEmbedding {
   /**
    * 这笔成本是否**真的**按价目表核算过（P2-2）。
    *
-   * 缺省（undefined）按 false 处理 —— 见落库处的说明。
-   * 价格表没配这个 embedding 模型时 `costUsd` 也是 0，
-   * 若不区分，看板会显示"这个月没花钱"，而平台实际在垫付。
+   * ⚠️ **必填，不是可选。**
+   *
+   *   做成可选时，构造点漏传 → 类型检查通过 → 记账处 `priced === true`
+   *   恒为 false → **所有 embedding 都被标成"未定价"**，
+   *   即使价格表里明明配了单价。第十二轮就是这么引入的。
+   *
+   *   现在改为必填：注入 `embedQuery` 的实现（含测试替身）
+   *   必须显式给出这个结论，漏传编译失败。
    */
-  priced?: boolean;
+  priced: boolean;
 }
 
 function getRetriever(gateway: LlmGateway): DbRetriever {
@@ -222,13 +227,24 @@ interface PreparedContext {
    * 不在这里计费，是因为 `prepareContext` 不持有租户事务；
    * 由调用方在落库时一并 recordUsage。
    */
-  embeddingUsage?: {
-    inputTokens: number;
-    costUsd: number;
-    model: string;
-    /** 是否真实定价（见 QueryEmbedding.priced）；缺省按未定价处理 */
-    priced?: boolean;
-  };
+  embeddingUsage?: EmbeddingUsage;
+}
+
+/**
+ * 查询 embedding 的计费信息。
+ *
+ * ⚠️ **抽成单一类型，不要在两处各写一遍。**
+ *
+ *   第十二轮的缺陷正是"字段定义了两处、其中一处漏传"：
+ *   类型里加了 `priced?:`，构造点没传，类型检查照样通过。
+ *   统一成一个类型后，字段增删只有一处，漏传会直接编译失败（`priced` 必填）。
+ */
+export interface EmbeddingUsage {
+  inputTokens: number;
+  costUsd: number;
+  model: string;
+  /** 是否真实定价（由 `embeddingPricingVerdict` 产生，必填） */
+  priced: boolean;
 }
 
 /** 引用片段的最大长度：太长会把 SSE 事件撑大，且 UI 上没必要 */
@@ -307,7 +323,14 @@ async function prepareContext(params: {
           inputTokens: embedded.inputTokens,
           costUsd: embedded.costUsd,
           model: embedded.model,
-          ...(embedded.priced !== undefined ? { priced: embedded.priced } : {}),
+          /**
+           * `priced` 现在是**必填字段** —— 忘了写会编译失败。
+           *
+           * 这正是想要的效果：第十二轮的缺陷就是"字段可选 + 构造点漏传"
+           * → 恒 false → 所有 embedding 被标成未定价。
+           * 改成必填后，这类遗漏在 `tsc` 阶段就暴露。
+           */
+          priced: embedded.priced,
         };
       } catch (error) {
         // 向量算不出来不阻断检索：关键词路仍可工作
@@ -326,13 +349,17 @@ async function prepareContext(params: {
         knowledgeBaseIds: params.knowledgeBaseIds,
         query: params.query,
         topK: RETRIEVAL_TOP_K,
-        ...(queryVector ? { queryVector } : {}),
         /**
-         * 查询向量已在**事务外**算过（上面那个 try/catch）。
-         * 没拿到就是算失败了 —— 让 retriever 跳过向量路降级为关键词，
-         * 而不是在事务内再调一次外部 HTTP（P2-1）。
+         * 显式二选一（`VectorInput` 是判别联合，不允许多状态叠加）。
+         *
+         *   - 拿到向量 → `{ queryVector }`（事务内纯 SQL）
+         *   - 没拿到   → `{ skipVectorOnMissingQueryVector: true }`
+         *                （算失败了，降级关键词；**不要**在事务内重试外部 HTTP）
+         *
+         * 用三元而不是 `...(cond ? {...} : {})`：展开会让 TS 推出
+         * "两种属性都可能存在"的联合，与 `never` 冲突。
          */
-        skipVectorOnMissingQueryVector: true,
+        ...(queryVector ? { queryVector } : { skipVectorOnMissingQueryVector: true as const }),
         executor,
       });
     });
@@ -452,13 +479,7 @@ async function persistAssistantTurn(params: {
   latencyMs: number;
   aborted: boolean;
   /** RAG 查询 embedding 的用量（P2-d）：与对话用量同事务记账，避免漏计 */
-  embeddingUsage?: {
-    inputTokens: number;
-    costUsd: number;
-    model: string;
-    /** 是否真实定价（见 QueryEmbedding.priced）；缺省按未定价处理 */
-    priced?: boolean;
-  };
+  embeddingUsage?: EmbeddingUsage;
 }): Promise<void> {
   await getTenantRunner()(
     params.tenantId,

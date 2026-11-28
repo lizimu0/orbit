@@ -90,10 +90,21 @@ function retriever(): DbRetriever {
   return new DbRetriever({ embedQuery: embed, expectedDimensions: TEST_DIMS });
 }
 
+/**
+ * 测试的公共参数。
+ *
+ * ⚠️ `computeVectorInsideTransaction: true` 是**必须显式写出来**的 ——
+ *   这些测试用的 `embedQuery` 是本地假函数（不发真实 HTTP），
+ *   所以允许在"事务内"算向量。
+ *
+ *   生产代码不该用这个分支：会发起外部 HTTP、占一条连接最长 60s。
+ *   判别联合强制每一处调用点表态，`{}`（什么都不说）直接编译失败。
+ */
 const base = {
   tenantId: 't1',
   knowledgeBaseIds: ['kb1'],
   query: '退款',
+  computeVectorInsideTransaction: true as const,
 };
 
 describe('DbRetriever.retrieve', () => {

@@ -98,6 +98,110 @@ export function isEmbeddingPriced(pricing: ModelPricing | null | undefined): boo
   return typeof pricing.embeddingPerMtok === 'number' && Number.isFinite(pricing.embeddingPerMtok);
 }
 
+/**
+ * 「这次调用到底有没有真实价格」的**结论**。
+ *
+ * ── 为什么用 branded 类型而不是裸 boolean ──
+ *
+ *   `costUsd === 0` 有二义性：真免费 vs 价格表没配这个模型。
+ *   早期把「是否定价」写成可选字段（`priced?: boolean`），结果是：
+ *     - 构造时忘了传 → 类型检查通过 → 运行时恒 false
+ *     - 记账处只能写 `priced === true`，于是"漏传"和"明确未定价"
+ *       在数据上完全一样
+ *
+ *   这个类型把结论变成**必须显式产生**的值：
+ *     - 它带一个 `unique symbol` 品牌，**无法用字面量伪造**
+ *       （`{ costUsd: 0, priced: true }` 不满足类型，编译失败）
+ *     - 只能通过下面两个工厂函数得到，而它们都要求传入真实 pricing
+ *     - 于是"忘了算定价"从运行时缺陷变成**编译错误**
+ *
+ *   这是本项目里少数几个"能在编译期挡住"的约束 ——
+ *   比事后用不变量扫描源码更早、更可靠。
+ */
+/**
+ * 品牌键。
+ *
+ * 用 `unique symbol` 而不是字符串：字符串键在类型层可以被猜出来，
+ * 而 `unique symbol` 无法从外部构造 —— 这正是品牌的强度来源。
+ *
+ * 运行时它是个真实存在的 Symbol（工厂函数要往里写），
+ * 但没有导出，外部代码拿不到这个键。
+ */
+const PRICING_VERDICT: unique symbol = Symbol('orbit.pricing.verdict');
+
+export interface PricingVerdict {
+  /** 真的有单价（能算出成本） */
+  readonly priced: boolean;
+  /** 按真实单价算出的成本（未定价时为 0） */
+  readonly costUsd: number;
+  /**
+   * 品牌字段。
+   *
+   * ⚠️ **必须是必需属性（不能写成 `?:`）。**
+   *
+   *   写成可选时，`{ priced: true, costUsd: 0 }` 这种字面量
+   *   **可以省略**这个字段从而满足类型 —— 品牌完全失效。
+   *   这正好被 `@ts-expect-error` 抓到过：`Unused '@ts-expect-error'`
+   *   说明"本该编译失败的写法居然通过了"。
+   *
+   *   因为 `PRICING_VERDICT` 没有导出，外部代码既拿不到这个键、
+   *   也无法构造满足它的对象 —— 所以 `PricingVerdict` 只能由下面
+   *   两个工厂函数产生。
+   */
+  readonly [PRICING_VERDICT]: true;
+}
+
+/**
+ * 由真实价格记录产生结论（embedding 场景）。
+ *
+ * 调用方**必须**把 pricing 传进来 —— 没有 pricing 就无法判断，
+ * 这正是要强制的事情。
+ */
+export function embeddingPricingVerdict(
+  inputTokens: number,
+  pricing: ModelPricing | null | undefined,
+): PricingVerdict {
+  return makeVerdict(isEmbeddingPriced(pricing), computeEmbeddingCost(inputTokens, pricing));
+}
+
+/**
+ * 由真实价格记录产生结论（对话场景）。
+ *
+ * 与 `embeddingPricingVerdict` 分开是因为两者"什么算有价格"不同：
+ *   - embedding 必须配 `embeddingPerMtok`
+ *   - 对话至少要有 input 或 output 单价
+ * 混用会让"配了对话价但没配嵌入价"的模型被误判为已定价。
+ */
+export function completionPricingVerdict(
+  pricing: ModelPricing | null | undefined,
+  costUsd: number,
+): PricingVerdict {
+  const usable =
+    pricing !== null &&
+    pricing !== undefined &&
+    [pricing.inputPerMtok, pricing.outputPerMtok].some(
+      (rate) => typeof rate === 'number' && Number.isFinite(rate),
+    );
+  return makeVerdict(usable, usable ? costUsd : 0);
+}
+
+/**
+ * 构造结论（唯一能产出 `PricingVerdict` 的地方）。
+ *
+ * 集中在一处有两个好处：
+ *   - 品牌键只在**这个模块内**被写入，对外彻底不可构造
+ *   - `priced === false` 时强制把成本归零，语义闭环：
+ *     "没查到价格却有成本"只可能来自错误的兜底单价，
+ *     那会让账单收一笔无依据的钱
+ */
+function makeVerdict(priced: boolean, costUsd: number): PricingVerdict {
+  return {
+    priced,
+    costUsd: priced ? costUsd : 0,
+    [PRICING_VERDICT]: true,
+  };
+}
+
 export function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }

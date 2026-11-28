@@ -158,20 +158,28 @@ describe('P2-1: 向量失败后不能在事务内重试', () => {
   const types = read('packages/rag/src/retriever.ts');
   const chat = read('apps/api/src/modules/chat/service.ts');
 
-  it('有 skipVectorOnMissingQueryVector 开关', () => {
-    expect(types).toMatch(/skipVectorOnMissingQueryVector\?: boolean/);
+  it('有 skipVectorOnMissingQueryVector 开关（现在是判别联合的一支）', () => {
     /**
      * 改回去会怎样：调用方在事务外算向量失败 → 不传 queryVector
      * → retriever 在**事务内**再调 embedQuery（外部 HTTP）
      * → 占着连接 60s、撞 15s 事务超时、日志里两条一样的错误。
+     *
+     * 第十三轮把两个可选字段升级成判别联合 `VectorInput`：
+     * "三个都不声明"现在是**编译错误**，比源码断言更早拦住。
      */
+    expect(types).toMatch(/export type VectorInput =/);
+    expect(types).toMatch(/skipVectorOnMissingQueryVector: true;/);
+    expect(types).toMatch(/computeVectorInsideTransaction: true;/);
+    // 交叉类型保证必须选一支
+    expect(types).toMatch(/export type RetrieveOptions = RetrieveOptionsBase & VectorInput/);
     expect(retriever).toMatch(
-      /const vectorSkipped =\s*options\.skipVectorOnMissingQueryVector === true/,
+      /const skipVector = options\.skipVectorOnMissingQueryVector === true/,
     );
   });
 
-  it('chat 传了该开关', () => {
-    expect(chat).toMatch(/skipVectorOnMissingQueryVector: true/);
+  it('chat 显式二选一（向量 / 跳过）', () => {
+    expect(chat).toMatch(/\.\.\.\(queryVector\s*\?\s*\{ queryVector \}/);
+    expect(chat).toMatch(/skipVectorOnMissingQueryVector: true as const/);
   });
 });
 
@@ -190,14 +198,40 @@ describe('P2-2: 查询向量不能按零成本伪装成已定价', () => {
     expect(chat).not.toMatch(/costUsd,\s*priced: true,\s*\}/);
   });
 
-  it('网关返回 priced', () => {
-    expect(gateway).toMatch(/const priced = isEmbeddingPriced\(pricing\)/);
-    expect(gateway).toMatch(/return \{ \.\.\.result, costUsd, priced \}/);
+  it('网关用 embeddingPricingVerdict 把成本与定价绑成一个结论', () => {
+    /**
+     * 第十三轮升级：不再是"分别算 costUsd 和 priced"，
+     * 而是由 `embeddingPricingVerdict` 产生一个 branded 结论，
+     * 调用方**无法只取成本而丢掉定价标记**。
+     */
+    expect(gateway).toMatch(/const verdict = embeddingPricingVerdict\(/);
+    expect(gateway).toMatch(/return \{ \.\.\.result, costUsd, priced: verdict\.priced \}/);
+    expect(gateway).toMatch(/embeddingPricingVerdict,/);
   });
 
   it('isEmbeddingPriced 只在真有 rate 时返回 true', () => {
     expect(pricing).toMatch(/export function isEmbeddingPriced/);
     expect(pricing).toMatch(/typeof pricing\.embeddingPerMtok === 'number'/);
+  });
+
+  it('PricingVerdict 是 branded 类型，无法用字面量伪造', () => {
+    /**
+     * `unique symbol` 品牌：`{ priced: true, costUsd: 0 }` 这种字面量
+     * 不满足 `PricingVerdict`，必须走工厂函数 —— 而工厂函数要求传真实 pricing。
+     * 于是"忘了算定价"从运行时缺陷变成编译错误。
+     */
+    expect(pricing).toMatch(/const PRICING_VERDICT: unique symbol = Symbol\(/);
+    /**
+     * ⚠️ 品牌字段必须是**必需**属性。
+     *
+     *   写成 `?:` 时字面量可以省略它，品牌完全失效 ——
+     *   这一条是被 `@ts-expect-error` 的 "Unused directive" 抓出来的：
+     *   `{ priced: true, costUsd: 0 }` 本该编译失败却通过了。
+     */
+    expect(pricing).toMatch(/readonly \[PRICING_VERDICT\]: true;/);
+    expect(pricing).not.toMatch(/readonly \[PRICING_VERDICT\]\?: true/);
+    expect(pricing).toMatch(/export function embeddingPricingVerdict\(/);
+    expect(pricing).toMatch(/export function completionPricingVerdict\(/);
   });
 });
 

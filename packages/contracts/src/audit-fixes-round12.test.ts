@@ -203,15 +203,34 @@ describe('P2-1: Agent 检索失败不能在事务内重试向量', () => {
 describe('P2-2: embedding 的 priced 标记必须真正传递', () => {
   const chat = read('apps/api/src/modules/chat/service.ts');
 
-  it('embeddingUsage 带上 priced', () => {
+  it('embeddingUsage 带上 priced（现在是必填字段，漏传编译失败）', () => {
     /**
-     * 上一轮把硬编码 `priced: true` 改成 `=== true`，但这里没传字段 →
-     * 恒为 undefined → 恒 false → 所有 embedding 都被标成"未定价"，
-     * 即使价格表里配了单价。这是修复引入的过度保守缺陷。
+     * 第十二轮的缺陷：类型里 `priced?:` 可选、构造点没传 →
+     * 恒 undefined → 恒 false → 所有 embedding 都被标成"未定价"。
+     *
+     * 第十三轮把 `EmbeddingUsage.priced` 改成**必填**：
+     * 漏传不再是运行时问题，而是 `TS2741`。实测删掉该行 tsc 立刻报错。
      */
-    expect(chat).toMatch(
-      /\.\.\.\(embedded\.priced !== undefined \? \{ priced: embedded\.priced \} : \{\}\)/,
-    );
+    expect(chat).toMatch(/priced: embedded\.priced,/);
+    // 类型层：必填而非可选
+    expect(chat).toMatch(/export interface EmbeddingUsage \{[\s\S]*?priced: boolean;/);
+    expect(chat).not.toMatch(/priced\?: boolean/);
+  });
+
+  it('两处 priced 都是必填，且内部结构统一引用单一类型', () => {
+    /**
+     * "字段定义了两处、其中一处漏传"是这类缺陷的根源。
+     *
+     * 现在有两个**语义不同**的类型，都必填：
+     *   · `QueryEmbedding`  —— 注入接口的返回（外部实现必须给出结论）
+     *   · `EmbeddingUsage`  —— 内部传递的结构
+     * 而 handler / persistAssistantTurn 的参数都引用 `EmbeddingUsage`，
+     * 不再各写一份对象字面量（那正是漏传的温床）。
+     */
+    expect(chat).not.toMatch(/priced\?: boolean/);
+    // 内部结构被统一引用，而不是在多处重复展开
+    expect(chat).toMatch(/embeddingUsage\?: EmbeddingUsage;/g);
+    expect(chat).toMatch(/export interface EmbeddingUsage \{/);
   });
 
   it('记账处仍用真实标记，不硬编码', () => {

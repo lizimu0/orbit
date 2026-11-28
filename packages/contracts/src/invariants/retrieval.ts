@@ -37,12 +37,32 @@ export const retrieveMustDeclareVectorSkip: Invariant = {
     const out: Violation[] = [];
     for (const m of findMatches(source, /\.retrieve\s*\(/)) {
       const call = extractCall(source, m.index);
-      if (call.includes('skipVectorOnMissingQueryVector')) continue;
+      /**
+       * 第十三轮起 `RetrieveOptions` 是判别联合，三种状态必须选一种：
+       *   queryVector / skipVectorOnMissingQueryVector / computeVectorInsideTransaction
+       *
+       * 类型层已经禁止"三个都不给"，所以这条规则现在主要防**生产代码
+       * 用了 `computeVectorInsideTransaction`** —— 那是"在事务内发外部 HTTP"，
+       * 类型上合法但生产不该用（只有单测和离线脚本可以）。
+       */
+      const usesInTx = call.includes('computeVectorInsideTransaction');
+      if (usesInTx) {
+        out.push({
+          file,
+          line: m.line,
+          snippet: lineAt(source, m.line),
+          reason: '生产代码用了 computeVectorInsideTransaction（会在事务内发起外部 HTTP）',
+        });
+        continue;
+      }
+      const declares =
+        call.includes('skipVectorOnMissingQueryVector') || call.includes('queryVector');
+      if (declares) continue;
       out.push({
         file,
         line: m.line,
         snippet: lineAt(source, m.line),
-        reason: '调用 retrieve() 却没有传 skipVectorOnMissingQueryVector',
+        reason: '调用 retrieve() 时没有声明向量来源（queryVector / skipVectorOnMissing）',
       });
     }
     return out;
@@ -132,12 +152,16 @@ export const gatewayEmbedReturnsPriced: Invariant = {
       return out;
     }
     const body = source.slice(embedIdx, embedIdx + 12000);
-    if (!body.includes('isEmbeddingPriced')) {
+    /**
+     * 第十三轮：定价结论由 `embeddingPricingVerdict` 产生（branded 类型），
+     * 不再允许"分别算 costUsd 和 priced" —— 那样容易只取成本丢掉标记。
+     */
+    if (!body.includes('embeddingPricingVerdict')) {
       out.push({
         file,
         line: source.slice(0, embedIdx).split('\n').length,
         snippet: 'async embed(',
-        reason: 'embed() 没有调用 isEmbeddingPriced 判断真实定价',
+        reason: 'embed() 没有用 embeddingPricingVerdict 产生定价结论',
       });
     }
     if (!/return \{[^}]*priced/.test(body)) {

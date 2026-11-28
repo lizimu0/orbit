@@ -163,23 +163,22 @@ export class DbRetriever implements Retriever {
 
     // --- 向量路 ---
     /**
-     * ⚠️ **没传向量且调用方要求跳过时，直接不走向量路（P2-1）。**
+     * ⚠️ **向量来源现在是判别联合，三种状态互斥（见 `VectorInput`）。**
      *
-     *   下面的 `??` 兜底会在**事务内**调 `embedQuery` —— 外部 HTTP。
-     *   而调用方不传 `queryVector` 的最常见原因恰恰是「它在事务外算过了、失败了」，
-     *   此时在事务里再试一次只会：把连接占满 60s、再失败一次、
-     *   并在日志里留下两条重复错误。
+     *   1. `queryVector`            已算好 → 纯 SQL
+     *   2. `skipVectorOnMissingQueryVector: true` → 跳走向量路
+     *   3. `computeVectorInsideTransaction: true` → 允许在事务内调 embedQuery
      *
-     *   这不是"少了一次重试"，而是把一次**已知失败**挪到了代价更高的位置。
-     *   正确做法是降级到关键词路 —— 那正是调用方的意图。
+     *   类型层已经禁止"三个都不给"，所以这里不需要再判 `undefined` ——
+     *   到了这一步，要么有向量、要么明确要求跳过、要么明确同意在事务内算。
      */
-    const vectorSkipped =
-      options.skipVectorOnMissingQueryVector === true && options.queryVector === undefined;
-    if (shouldVectorSearch(query) && !vectorSkipped) {
+    const skipVector = options.skipVectorOnMissingQueryVector === true;
+    if (shouldVectorSearch(query) && !skipVector) {
       const result = await runIsolated('vector', async () => {
         /**
-         * 优先用调用方预计算的向量（见 RetrieveOptions.queryVector 的说明）。
-         * 只有在没传时才在这里调 embedQuery —— 那会把外部 HTTP 拉进事务。
+         * 只有显式声明 `computeVectorInsideTransaction: true` 时才会走到
+         * `embedQuery` —— 那会把外部 HTTP 拉进事务（最长 60s）。
+         * 生产代码不该用那个分支，见 `VectorInput` 的说明。
          */
         const vector = options.queryVector ?? (await this.options.embedQuery(query));
 

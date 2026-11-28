@@ -9,12 +9,16 @@
 
 export { DefaultLlmGateway } from './gateway.js';
 export {
+  // 定价结论：branded 类型，必须经工厂函数产生（防止漏算定价）
+  completionPricingVerdict,
   computeCompletionCost,
   computeEmbeddingCost,
   DEFAULT_PRICES,
+  embeddingPricingVerdict,
   estimateTokens,
   isEmbeddingPriced,
   type PriceTable,
+  type PricingVerdict,
   priceKey,
   roundUsd,
 } from './pricing.js';
