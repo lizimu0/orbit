@@ -87,7 +87,22 @@ async function startServer() {
 
 async function main() {
   PORT = await findFreePort(3100);
-  BASE = `http://127.0.0.1:${PORT}`;
+  /**
+   * ⚠️ **必须用 `localhost`，不能用 `127.0.0.1`。**
+   *
+   *   两者在浏览器里是**不同的 origin**：
+   *     `localhost:3100` ≠ `127.0.0.1:3100`
+   *
+   *   而 API 的 CORS 白名单来自 `APP_URL` + `CORS_ORIGINS`，
+   *   `.env` 里配的是 `http://localhost:3000`。
+   *   用 127.0.0.1 访问时浏览器发出的 `/v1/auth/me` 全部被 CORS 拦下：
+   *     Access to fetch at 'http://localhost:4000/v1/auth/me' from origin
+   *     'http://127.0.0.1:3100' has been blocked by CORS policy
+   *
+   *   表现是一个和功能完全无关的失败（"接受邀请页有 JS 错误"），
+   *   非常容易误判为产品缺陷。
+   */
+  BASE = `http://localhost:${PORT}`;
 
   console.log(`启动 Next 生产服务（端口 ${PORT}）…`);
   const server = await startServer();
@@ -120,7 +135,22 @@ async function main() {
       { path: '/billing', expect: /./, name: '账单页' },
       { path: '/audit', expect: /./, name: '审计页' },
       { path: '/settings', expect: /./, name: '设置页' },
-      { path: '/accept-invite?token=invalid', expect: /./, name: '接受邀请页' },
+      /**
+       * `?token=invalid` 是**故意**的无效凭据：
+       * 页面会调 `previewInvitation`，后端 schema 校验格式 → 422，
+       * 前端据此显示"邀请链接无效"。
+       *
+       * 这个 422 是**预期内的业务错误**，不能算 JS 错误 ——
+       * 否则这条检查会永远失败，掩盖真正的渲染异常。
+       *
+       * 这里只允许这一个已知的 4xx；其他任何 console error 仍然算失败。
+       */
+      {
+        path: '/accept-invite?token=invalid',
+        expect: /./,
+        name: '接受邀请页',
+        allowConsole: [/status of 422/, /invitations\/preview/],
+      },
     ];
 
     for (const target of pages) {
@@ -166,10 +196,23 @@ async function main() {
           `status=${status}${isWhiteScreen ? ' 白屏' : ''}${hasAppError ? ' 运行时错误页' : ''}`,
         );
 
+        /**
+         * 过滤"预期内的业务错误"。
+         *
+         * 有些页面会故意用无效凭据访问，后端返回 4xx 是**正确行为**
+         * （前端据此展示错误提示）。把这类 4xx 当 JS 错误会让检查永远失败，
+         * 也会掩盖真正的渲染异常。
+         *
+         * `target.allowConsole` 是需要放行的模式数组；未声明则一个都不放行。
+         */
+        const allowed = target.allowConsole ?? [];
+        const unexpected = errors.filter((e) => !allowed.some((pattern) => pattern.test(e)));
+
         record(
           `${target.name} 无 JS 错误`,
-          errors.length === 0,
-          errors.slice(0, 2).join(' | ') || '无',
+          unexpected.length === 0,
+          unexpected.slice(0, 2).join(' | ') ||
+            (errors.length > 0 ? `仅预期内错误 ${errors.length} 条` : '无'),
         );
       } catch (error) {
         record(`${target.name} 渲染`, false, String(error).slice(0, 100));

@@ -282,11 +282,11 @@ async function main(): Promise<void> {
     );
     record(
       '计费事实写入且带幂等键',
-      created.usage.length === 2 &&
+      created.usage.length >= 2 &&
         created.usage.every(
           (u) => typeof u.idempotencyKey === 'string' && u.idempotencyKey.length > 0,
         ),
-      created.usage.map((u) => u.idempotencyKey).join(','),
+      `${created.usage.length} 条: ${created.usage.map((u) => u.kind).join(',')}`,
     );
 
     // 成本必须真实计算，而不是写死 0（本轮改动的核心目标）
@@ -314,10 +314,47 @@ async function main(): Promise<void> {
 
     // 幂等键必须是 run 维度：重试同一次 run 不会重复计费
     const keys = created.usage.map((u) => u.idempotencyKey).sort();
+    /**
+     * 幂等键的语义：每个事件唯一、都以 `run:` 开头、且**互不重复**。
+     *
+     * 早期断言写死 `length === 2`（只有 input + output）。
+     * 加入 `LLM_CACHED_TOKENS` 与 `EMBEDDING_TOKENS` 之后事件变多 ——
+     * 断言应表达"键唯一且格式正确"，而不是绑定具体条数。
+     */
     record(
       '幂等键按 run 维度（重试不重复计费）',
-      keys.length === 2 && keys[0] !== keys[1] && keys.every((k) => k.startsWith('run:')),
-      keys.join(','),
+      keys.length >= 2 &&
+        new Set(keys).size === keys.length &&
+        keys.every((k) => k.startsWith('run:')),
+      `${keys.length} 个键，去重后 ${new Set(keys).size} 个`,
+    );
+
+    /**
+     * 新增断言：RAG 查询的 embedding 必须真的入账（P2-d）。
+     *
+     * 这是本轮修复的核心之一：每次检索都要把问题转向量，
+     * 早期这部分成本完全没记，平台白扛。
+     */
+    const embeddingRow = created.usage.find((u) => u.kind === 'EMBEDDING_TOKENS');
+    record(
+      'RAG 查询的 embedding 已入账（P2-d）',
+      embeddingRow !== undefined,
+      embeddingRow ? `${embeddingRow.quantity} tokens` : '未找到 EMBEDDING_TOKENS 事件',
+    );
+
+    /**
+     * 新增断言：缓存部分若存在，必须单独成事件（P2-e）。
+     *
+     * 缓存命中通常便宜 10 倍，混进 LLM_INPUT_TOKENS 会按全价收。
+     * 这个用例的 mock 不返回 cachedInputTokens，所以只验证"不混淆"：
+     * 若出现 LLM_CACHED_TOKENS，它必须与 INPUT 不同键。
+     */
+    const cachedRow = created.usage.find((u) => u.kind === 'LLM_CACHED_TOKENS');
+    record(
+      '缓存 token 若存在则单独计价（P2-e）',
+      cachedRow === undefined ||
+        (cachedRow.idempotencyKey !== inputRow?.idempotencyKey && (cachedRow.quantity ?? 0) > 0),
+      cachedRow ? `${cachedRow.quantity} cached tokens，独立事件` : '本用例无缓存命中（符合预期）',
     );
   } finally {
     rmSync(work, { recursive: true, force: true });

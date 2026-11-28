@@ -21,6 +21,25 @@ import {
 export default function AcceptInvitePage() {
   const router = useRouter();
   const [token, setToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    /**
+     * ⚠️ `get()` 在没有该参数时返回 **null**，不是空串。
+     *
+     *   而 `token` 的初值也是 `null`，于是下面的
+     *   `if (token === null) return;` 无法区分两种状态：
+     *     - 还没读 URL（真正的初始态）
+     *     - 读了但 URL 里没有 token
+     *
+     *   结果是**永远停在"加载中"，且不给出任何提示** ——
+     *   用户打开一个缺 token 的链接，页面会一直转圈。
+     *   （代码里 `if (token === '')` 那个分支永远不会被执行到。）
+     *
+     *   用空串明确表达"读过了，但没有值"。
+     */
+    setToken(params.get('token') ?? '');
+  }, []);
   const [preview, setPreview] = useState<InvitationPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -31,11 +50,6 @@ export default function AcceptInvitePage() {
     alreadyMember: boolean;
   } | null>(null);
   const [isLoggedIn, setIsLoggedIn] = useState<boolean | null>(null);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    setToken(params.get('token'));
-  }, []);
 
   const load = useCallback(async (inviteToken: string): Promise<void> => {
     setLoading(true);
