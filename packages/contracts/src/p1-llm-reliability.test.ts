@@ -86,7 +86,9 @@ describe('P1-9: embed() 必须有重试循环', () => {
      * 路由里配的 maxRetries: 2 从未生效，一次 429 就让整篇文档 FAILED。
      */
     const idx = gateway.indexOf('async embed(');
-    const block = gateway.slice(idx, idx + 3000);
+    const block = gateway.slice(idx, idx + 8000);
+    // 窗口取大一些：embed 里还含计费与 priced 标记的说明，
+    // 固定小窗口会随无关改动误报（这里断言"存在"，不关心位置）
     expect(block).toMatch(/const maxRetries = candidate\.maxRetries \?\? 2/);
     expect(block).toMatch(/for \(let attempt = 0; attempt <= maxRetries; attempt\+\+\)/);
     // 重试时要退避

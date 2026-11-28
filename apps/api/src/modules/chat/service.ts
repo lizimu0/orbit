@@ -69,11 +69,37 @@ export interface ChatDeps {
 let cachedGateway: LlmGateway | null = null;
 let cachedRetriever: DbRetriever | null = null;
 let cachedTenantRunner: TenantRunner | null = null;
-let cachedPriceResolver: PriceResolver | null = null;
 
-function getPriceResolver(): PriceResolver {
-  cachedPriceResolver ??= async (provider, model, occurredAt) =>
-    lookupPrice(provider, model, occurredAt);
+/**
+ * 价格解析器。
+ *
+ * ⚠️ **必须接受并传递 `tx`（P1-4）。**
+ *
+ *   早期签名是 `(provider, model, at) => lookupPrice(provider, model, at)`
+ *   —— **没有 tx**。于是调用点 `getPriceResolver()(provider, model, at)`
+ *   在**已打开的事务里**触发了 `lookupPrice` 的 `withBypass` 分支，
+ *   那是另开一个事务、另占一条连接。
+ *
+ *   并发对话时：N 个请求各持一条连接跑自己的事务，
+ *   又各自再申请一条去查价格。连接池（容器内常见 5~9）被瞬间打满后，
+ *   新事务永远拿不到连接、旧事务又在等它返回 → P2028 超时死锁。
+ *   而 `persistAssistantTurn` 的失败会被吞，表现为**回答与计费双双静默丢失**。
+ *
+ *   传 tx 后走同一条连接、同一个事务，没有额外开销。
+ *   这条与 `usage-pricing.ts` 的 `queryPrice` 注释描述的是同一个坑。
+ */
+type TxAwarePriceResolver = (
+  provider: string,
+  model: string,
+  at: Date,
+  tx?: TenantTx,
+) => Promise<ModelPricing | null>;
+
+let cachedPriceResolver: TxAwarePriceResolver | null = null;
+
+function getPriceResolver(): TxAwarePriceResolver {
+  cachedPriceResolver ??= async (provider, model, occurredAt, tx) =>
+    lookupPrice(provider, model, occurredAt, tx);
   return cachedPriceResolver;
 }
 
@@ -129,6 +155,14 @@ export interface QueryEmbedding {
   inputTokens: number;
   costUsd: number;
   model: string;
+  /**
+   * 这笔成本是否**真的**按价目表核算过（P2-2）。
+   *
+   * 缺省（undefined）按 false 处理 —— 见落库处的说明。
+   * 价格表没配这个 embedding 模型时 `costUsd` 也是 0，
+   * 若不区分，看板会显示"这个月没花钱"，而平台实际在垫付。
+   */
+  priced?: boolean;
 }
 
 function getRetriever(gateway: LlmGateway): DbRetriever {
@@ -188,7 +222,13 @@ interface PreparedContext {
    * 不在这里计费，是因为 `prepareContext` 不持有租户事务；
    * 由调用方在落库时一并 recordUsage。
    */
-  embeddingUsage?: { inputTokens: number; costUsd: number; model: string };
+  embeddingUsage?: {
+    inputTokens: number;
+    costUsd: number;
+    model: string;
+    /** 是否真实定价（见 QueryEmbedding.priced）；缺省按未定价处理 */
+    priced?: boolean;
+  };
 }
 
 /** 引用片段的最大长度：太长会把 SSE 事件撑大，且 UI 上没必要 */
@@ -272,6 +312,12 @@ async function prepareContext(params: {
         query: params.query,
         topK: RETRIEVAL_TOP_K,
         ...(queryVector ? { queryVector } : {}),
+        /**
+         * 查询向量已在**事务外**算过（上面那个 try/catch）。
+         * 没拿到就是算失败了 —— 让 retriever 跳过向量路降级为关键词，
+         * 而不是在事务内再调一次外部 HTTP（P2-1）。
+         */
+        skipVectorOnMissingQueryVector: true,
         executor,
       });
     });
@@ -391,7 +437,13 @@ async function persistAssistantTurn(params: {
   latencyMs: number;
   aborted: boolean;
   /** RAG 查询 embedding 的用量（P2-d）：与对话用量同事务记账，避免漏计 */
-  embeddingUsage?: { inputTokens: number; costUsd: number; model: string };
+  embeddingUsage?: {
+    inputTokens: number;
+    costUsd: number;
+    model: string;
+    /** 是否真实定价（见 QueryEmbedding.priced）；缺省按未定价处理 */
+    priced?: boolean;
+  };
 }): Promise<void> {
   await getTenantRunner()(
     params.tenantId,
@@ -462,7 +514,19 @@ async function persistAssistantTurn(params: {
             // 单价按「成本 / 用量」反推（网关已按真实价目核算）
             unitCostUsd: tokens > 0 ? costUsd / tokens : 0,
             costUsd,
-            priced: true,
+            /**
+             * ⚠️ **不能用硬编码的 `true`（P2-2）。**
+             *
+             * `computeEmbeddingCost` 在价格表**没有这个 embedding 模型**时
+             * 同样返回 0。早期这里写死 `priced: true`，于是：
+             *   - 看板的模型成本显示 $0，看起来"这个月没花钱"
+             *   - 账单不发超额费，平台白扛 embedding 成本
+             *   - 排查时无从发现，因为数据自己声称"已定价"
+             *
+             * 现在用网关给出的真实定价标记；注入方未提供时按未定价处理
+             * （宁可显示"未定价"让人来配价格，也不要谎报零成本）。
+             */
+            priced: params.embeddingUsage.priced === true,
           },
         );
         totalCostUsd += costUsd;
@@ -488,7 +552,7 @@ async function persistAssistantTurn(params: {
          */
         const cached = Math.min(params.cachedInputTokens ?? 0, params.inputTokens);
         const uncached = Math.max(params.inputTokens - cached, 0);
-        const pricing = await getPriceResolver()(params.provider, params.model, new Date());
+        const pricing = await getPriceResolver()(params.provider, params.model, new Date(), tx);
 
         if (uncached > 0) {
           const inputCost = await recordUsage(
@@ -553,7 +617,7 @@ async function persistAssistantTurn(params: {
             credentialSource: isByoLabel(params.credentialLabel) ? 'BYO' : 'PLATFORM',
             idempotencyKey: `run:${params.runId}:output`,
           },
-          { pricing: await getPriceResolver()(params.provider, params.model, new Date()) },
+          { pricing: await getPriceResolver()(params.provider, params.model, new Date(), tx) },
         );
         totalCostUsd += outputCost.costUsd;
       }
@@ -635,6 +699,9 @@ export async function* runChat(
         inputTokens: result.usage.inputTokens,
         costUsd: result.costUsd,
         model: result.model,
+        // 价格表没配这个 embedding 模型时 costUsd 也是 0，
+        // 必须把「是否真定价」一起带下去，否则零成本会被当成已核算（P2-2）
+        priced: result.priced,
       };
     },
   });

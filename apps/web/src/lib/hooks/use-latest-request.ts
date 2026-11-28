@@ -35,7 +35,33 @@ export function useLatestRequest(): <T>(fn: () => Promise<T>) => Promise<T | nul
   return useCallback(async <T>(fn: () => Promise<T>): Promise<T | null> => {
     seqRef.current += 1;
     const mySeq = seqRef.current;
-    const result = await fn();
+
+    /**
+     * ⚠️ **过时请求的错误必须被吞掉，不能冒泡给调用方（P2-6）。**
+     *
+     *   调用方普遍这么写：
+     *
+     *     const data = await latest(() => api.list());
+     *     if (data) setData(data);
+     *     // catch { setData([]); setError(...) }
+     *
+     *   于是旧请求（已过时）抛出的异常会走到那个 catch 里，
+     *   把**最新**请求刚拿到的结果清成空数组、并弹一个错误提示。
+     *
+     *   用户看到的现象：快速切换几次筛选，界面突然变空并报错，
+     *   而实际上最后一次请求是成功的。
+     *
+     *   序号已经判定它过时了 —— 那就连它的失败也一并丢弃，
+     *   返回 null 让调用方当作"没有结果"，而不是"出错了"。
+     */
+    let result: T;
+    try {
+      result = await fn();
+    } catch (error) {
+      if (mySeq !== seqRef.current) return null; // 过时请求的失败：静默丢弃
+      throw error; // 最新请求的失败：正常抛给调用方展示
+    }
+
     // 期间又发起了更新的请求 → 本次结果已过时
     if (mySeq !== seqRef.current) return null;
     return result;

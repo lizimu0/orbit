@@ -21,6 +21,28 @@
 -- =============================================================================
 
 -- 1) 复制到平台审计表
+--
+-- ── ⚠️ 必须区分「租户该不该看到」，不能一刀切（P2-4）──
+--
+--   早期把**所有** `platform.%` 记录都搬走并从 audit_logs 删除，
+--   并把这些记录的 `target_tenant_id` 一律置为 NULL。后果：
+--
+--     - `platform.tenant.suspended` / `restored` 是**针对某个租户**的操作。
+--       租户本来能在自己的审计里看到"我的账号为什么被停用" ——
+--       搬走后租户端彻底看不到，只剩下"某天开始登录失败"。
+--     - 同时 `target_tenant_id` 被置空，平台侧也失去了归属：
+--       查询"这个租户被谁在什么时候停过"变成不可能，只能靠 actor_email 猜。
+--
+--   也就是说数据两头都丢了可用性，而这并非迁移的目的 ——
+--   目的是**不把跨租户的平台内部操作泄漏给租户看**。
+--
+--   现在的划分：
+--     · 针对单个租户的处置（suspend/restore）→ 保留在 audit_logs，
+--       租户可见（这是审计透明性要的）；同时**也**写进平台表并纠正归属，
+--       让平台侧能按租户检索。
+--     · 纯平台内部操作（改套餐、授撤管理员）→ 迁到平台表并从租户侧删除。
+-- ─────────────────────────────────────────────────────────────────────────────
+
 INSERT INTO "platform_audit_logs"
   ("id", "actor_user_id", "actor_email", "action", "resource_type", "resource_id",
    "target_tenant_id", "before", "after", "ip", "user_agent", "created_at")
@@ -31,9 +53,20 @@ SELECT
   a."action",
   a."resource_type",
   a."resource_id",
-  -- 历史记录里的 tenant_id 是「操作者所属租户」，不是被操作对象。
-  -- 不猜测目标租户，置空更诚实（避免写入错误归属，误导后续审计）。
-  NULL,
+  /**
+   * 归属修正：
+   *   · 针对单个租户的处置 → 用这条审计自身的 tenant_id（就是被处置的租户）
+   *   · 纯平台操作 → NULL（不猜测目标租户，避免写入错误归属）
+   *
+   * 判据用动作白名单而不是"tenant_id 非空"：
+   * 平台管理员自己也属于某个租户，其操作的 tenant_id 恒非空，
+   * 用它当判据会把所有平台操作都错误归到管理员自己那个租户头上。
+   */
+  CASE
+    WHEN a."action" IN ('platform.tenant.suspended', 'platform.tenant.restored')
+      THEN a."tenant_id"
+    ELSE NULL
+  END,
   a."before",
   a."after",
   a."ip",
@@ -66,7 +99,18 @@ BEGIN
 END
 $$;
 
-DELETE FROM "audit_logs" WHERE "action" LIKE 'platform.%';
+/**
+ * ⚠️ **只删「租户不该看到」的那部分（P2-4）。**
+ *
+ *   针对单个租户的处置（suspend / restore）必须留在 audit_logs ——
+ *   那是租户"为什么我被停用"的唯一记录，删掉等于剥夺审计透明性。
+ *
+ *   它们已经同时写进了 platform_audit_logs（见上面的 INSERT），
+ *   所以平台侧照样能按租户检索，不存在"两边都没有"的情况。
+ */
+DELETE FROM "audit_logs"
+WHERE "action" LIKE 'platform.%'
+  AND "action" NOT IN ('platform.tenant.suspended', 'platform.tenant.restored');
 
 DO $$
 BEGIN

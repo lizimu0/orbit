@@ -13,6 +13,7 @@ export {
   computeEmbeddingCost,
   DEFAULT_PRICES,
   estimateTokens,
+  isEmbeddingPriced,
   type PriceTable,
   priceKey,
   roundUsd,

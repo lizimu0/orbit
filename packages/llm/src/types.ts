@@ -299,7 +299,19 @@ export interface LlmGateway {
     alias: string,
     input: string[],
     options?: { signal?: AbortSignal; dimensions?: number },
-  ): Promise<EmbeddingResult & { costUsd: number }>;
+  ): Promise<
+    EmbeddingResult & {
+      costUsd: number;
+      /**
+       * 这次调用是否**真的**按价目表核算过。
+       *
+       * 价格表没有该 embedding 模型时 `costUsd` 也是 0 —— 与"模型免费"
+       * 无法区分。计费侧必须据此决定 `usage_events.metadata.priced`，
+       * 否则配置缺失会被伪装成零成本（P2-2）。
+       */
+      priced: boolean;
+    }
+  >;
   /** 列出可用别名，给前端做模型选择器 */
   listAliases(): string[];
 }

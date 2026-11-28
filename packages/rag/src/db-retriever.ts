@@ -162,7 +162,20 @@ export class DbRetriever implements Retriever {
     };
 
     // --- 向量路 ---
-    if (shouldVectorSearch(query)) {
+    /**
+     * ⚠️ **没传向量且调用方要求跳过时，直接不走向量路（P2-1）。**
+     *
+     *   下面的 `??` 兜底会在**事务内**调 `embedQuery` —— 外部 HTTP。
+     *   而调用方不传 `queryVector` 的最常见原因恰恰是「它在事务外算过了、失败了」，
+     *   此时在事务里再试一次只会：把连接占满 60s、再失败一次、
+     *   并在日志里留下两条重复错误。
+     *
+     *   这不是"少了一次重试"，而是把一次**已知失败**挪到了代价更高的位置。
+     *   正确做法是降级到关键词路 —— 那正是调用方的意图。
+     */
+    const vectorSkipped =
+      options.skipVectorOnMissingQueryVector === true && options.queryVector === undefined;
+    if (shouldVectorSearch(query) && !vectorSkipped) {
       const result = await runIsolated('vector', async () => {
         /**
          * 优先用调用方预计算的向量（见 RetrieveOptions.queryVector 的说明）。

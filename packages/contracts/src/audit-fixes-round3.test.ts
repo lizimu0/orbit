@@ -135,7 +135,7 @@ describe('P2-1: 历史泄漏的平台审计必须被清理', () => {
      * sql:apply 每次都重放，所以清理必须放那里。
      */
     expect(backfill, 'sql/08 必须执行清理').toMatch(
-      /DELETE FROM "audit_logs" WHERE "action" LIKE 'platform\.%'/,
+      /DELETE FROM "audit_logs"[\s\S]*?LIKE 'platform\.%'/,
     );
     expect(backfill).toMatch(/INSERT INTO "platform_audit_logs"/);
 

@@ -53,7 +53,8 @@ describe('P1-4: 审批并发 TOCTOU', () => {
     const idx = routes.indexOf("status: 'SUCCEEDED',");
     expect(idx).toBeGreaterThan(0);
     const after = routes.slice(idx, idx + 2500);
-    expect(after).toMatch(/return \{ runId, status: 'SUCCEEDED' as const/);
+    // 允许跨行（对象字面量里多了一个 deliveryIds 字段）
+    expect(after).toMatch(/status: 'SUCCEEDED' as const/);
   });
 
   it('响应 schema 包含 SUCCEEDED 与 RUNNING', () => {

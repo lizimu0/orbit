@@ -234,15 +234,42 @@ export async function generateInvoice(
       'LLM_CACHED_TOKENS',
       'EMBEDDING_TOKENS',
     ]);
-    const totalTokens = byKindAndSource
-      .filter((row) => TOKEN_KINDS.has(row.kind))
-      .reduce((sum, row) => sum + Number(row._sum.quantity ?? 0), 0);
+    const sumTokens = (filterBySource: boolean): number =>
+      byKindAndSource
+        .filter((row) => TOKEN_KINDS.has(row.kind))
+        .filter((row) => !filterBySource || row.credentialSource === 'PLATFORM')
+        .reduce((sum, row) => sum + Number(row._sum.quantity ?? 0), 0);
+
+    /**
+     * ⚠️ **平台侧 token 与总量必须分开算（P1-2）。**
+     *
+     *   超额费的本质是「平台垫付了模型成本、要在这部分上加价回收」。
+     *   而 BYO 用量的模型费是客户**直接付给供应商**的 ——
+     *   平台既没垫付、也就没有理由再收一遍超额费。
+     *
+     *   早期用不区分 `credentialSource` 的 `totalTokens` 计算超额：
+     *   一个全部走 BYO 密钥的租户，只要 token 数超过套餐额度，
+     *   就会被收超额费 —— 而那些 token 平台一分钱没花。
+     *
+     *   配额（`apps/api/src/lib/quota.ts`）仍然按**总量**算，
+     *   因为平台确实要为 BYO 请求付出调度、检索与存储成本。
+     *   两件事的口径不同，是有意为之，不是不一致。
+     */
+    const totalTokens = sumTokens(false);
+    const platformTokens = sumTokens(true);
 
     return {
       platformCostUsd,
       byoCostUsd,
       totalCostUsd,
       totalTokens,
+      /**
+       * 参与超额计费的 token 数。
+       *
+       * 只看 PLATFORM 来源；若该周期完全没有平台侧用量，
+       * 意味着超额费应为 0（即使总量很大）。
+       */
+      platformTokens,
       byKind: byKindAndSource.map((row) => ({
         kind: row.kind,
         credentialSource: row.credentialSource,
@@ -277,11 +304,15 @@ export async function generateInvoice(
   const overrides = (tenant.overrides ?? {}) as { overagePerMtokUsd?: number; taxRate?: number };
 
   /**
-   * 超额 token 量 = 本期实际 token − 套餐内含额度。
+   * 超额 token 量 = 本期**平台侧** token − 套餐内含额度。
    *
    * ⚠️ 早期完全没接线：`calculateInvoice` 支持 `overageTokens`，
    *   但**唯一的调用方从未传它**（只有单测传），于是超额费恒为 0 ——
    *   套餐额度用完后继续免费用模型，平台白扛成本。
+   *
+   * ⚠️ **必须用 `platformTokens` 而不是 `totalTokens`（P1-2）。**
+   *   BYO 用量的模型费由客户直接付给供应商，平台没有垫付，
+   *   再收一遍超额费就是重复收费。
    *
    *   - 套餐限额从 plans.limits.llmTokensPerMonth 读（与配额校验同源）
    *   - 限额为 -1（不限）或缺失时不收超额
@@ -289,8 +320,8 @@ export async function generateInvoice(
    */
   const planTokenLimit = tenant.plan_token_limit === null ? -1 : Number(tenant.plan_token_limit);
   const overageTokens =
-    planTokenLimit > 0 && usage.totalTokens > planTokenLimit
-      ? usage.totalTokens - planTokenLimit
+    planTokenLimit > 0 && usage.platformTokens > planTokenLimit
+      ? usage.platformTokens - planTokenLimit
       : 0;
 
   // BYO 占比由真实数据算出，而不是猜测。

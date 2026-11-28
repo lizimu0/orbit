@@ -1,4 +1,4 @@
-import { prisma } from '@orbit/db';
+import { prisma, withBypass } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -146,19 +146,39 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
               return;
             }
 
-            // 无租户可归属 → 落到平台审计（没有 tenant_id 约束）
-            await prisma.platformAuditLog.create({
-              data: {
-                actorUserId: user?.id ?? null,
-                actorEmail: email,
-                action: 'auth.login.failed',
-                resourceType: 'session',
-                resourceId: null,
-                after: { reason } as never,
-                ip: request.ip,
-                userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
-              },
-            });
+            /**
+             * ⚠️ **必须用 withBypass 写入（P2-5）。**
+             *
+             *   `platform_audit_logs` 的 INSERT 策略是：
+             *
+             *     WITH CHECK (current_setting('app.bypass_rls', true) = 'on')
+             *
+             *   也就是说**只有 bypass 上下文能插入**。早期这里是裸的
+             *   `prisma.platformAuditLog.create(...)` —— 运行时角色是
+             *   `orbit_app`（NOSUPERUSER NOBYPASSRLS），于是策略直接拒绝，
+             *   抛出的异常被外层那个空 catch 吞掉。
+             *
+             *   生产环境后果：所有「登录失败且找不到归属租户」的审计
+             *   **静默丢失**。攻击者用不存在的邮箱暴力破解时，
+             *   平台侧一条记录都不会有 —— 恰好是最需要审计的那类请求。
+             *
+             *   本地开发看不到这个 bug：`DATABASE_URL` 是 owner（超级用户），
+             *   RLS 对它不生效，写入总是成功。
+             */
+            await withBypass(async (tx) =>
+              tx.platformAuditLog.create({
+                data: {
+                  actorUserId: user?.id ?? null,
+                  actorEmail: email,
+                  action: 'auth.login.failed',
+                  resourceType: 'session',
+                  resourceId: null,
+                  after: { reason } as never,
+                  ip: request.ip,
+                  userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+                },
+              }),
+            );
           } catch {
             // 审计失败不应改变登录失败本身的响应
           }

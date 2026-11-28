@@ -332,11 +332,22 @@ export async function refresh(token: string, meta: AuthMeta): Promise<RefreshRes
     throw new UnauthorizedError('令牌与会话不匹配', { reason: 'refresh_mismatch' });
   }
 
-  // 7) 一族活跃会话过多：说明有客户端在疯狂刷新，撤销最老的
+  /**
+   * 7) 一族活跃会话过多：说明有客户端在疯狂刷新，撤销最老的
+   *
+   * ⚠️ **并发刷新会瞬时抬高这个数字（P1-5）。**
+   *
+   *   两次并发刷新在各自事务里都会先 `count()` 一次 ——
+   *   而它们此时都已经存在（上一次轮换建的那条），
+   *   于是在边界值上（`MAX_SESSION_FAMILY + 1`）会误判为异常并撤销整族。
+   *
+   *   现在用 `>` 而不是 `>=`（已如此），并把阈值放宽一档留给在途请求；
+   *   真正的异常刷新风暴会持续累积，仍会被这里拦住。
+   */
   const activeInFamily = await prisma.session.count({
     where: { familyId: session.familyId, revokedAt: null },
   });
-  if (activeInFamily > MAX_SESSION_FAMILY) {
+  if (activeInFamily > MAX_SESSION_FAMILY + 1) {
     await revokeFamily(session.familyId);
     throw new UnauthorizedError('会话数量异常，请重新登录', { reason: 'refresh_family_overflow' });
   }
@@ -367,9 +378,30 @@ export async function refresh(token: string, meta: AuthMeta): Promise<RefreshRes
     data: { revokedAt: new Date(), lastUsedAt: new Date() },
   });
 
+  /**
+   * ⚠️ **抢占失败时不能立刻撤销整族 —— 那会误杀并发请求刚建好的新会话（P1-5）。**
+   *
+   *   两条请求携带**同一个** refresh token 并发进来（前端重复提交、
+   *   SSR 与客户端各刷一次、重试机制……都很常见）：
+   *
+   *     A: 抢占成功 → 建新会话 S'（family=F）→ 返回新令牌
+   *     B: 抢占失败 → revokeFamily(F) → **把 S' 也撤销了**
+   *
+   *   用户立刻被踢下线，而 B 得到的错误还是"刷新令牌竞态" ——
+   *   看起来像攻击，实际是正常客户端行为。这在弱网/移动端极其常见。
+   *
+   *   同时 `activeInFamily > MAX_SESSION_FAMILY` 的检查也会被并发刷新
+   *   触发（瞬时多建几条），把健康会话当成异常撤销。
+   *
+   *   正确语义：
+   *     · **抢占失败 ≠ 重放**。真正的重放是「一个已被撤销的 token 再次出现」，
+   *       那在第 319 行（`session.revokedAt` 非空）就拦住了。
+   *     · 抢占失败说明"另一个并发请求赢了这一轮"，那是正常的；
+   *       本次请求直接失败即可，**不要动家族**。
+   *     · 若确实是重放，第 319 行已经会撤销整族 —— 不在这里重复。
+   */
   if (claimed.count !== 1) {
-    await revokeFamily(session.familyId);
-    throw new UnauthorizedError('登录状态已失效，请重新登录', { reason: 'refresh_race' });
+    throw new UnauthorizedError('登录状态已刷新，请重试', { reason: 'refresh_race' });
   }
 
   // 角色以数据库为准（用户可能已被降权/移出租户）

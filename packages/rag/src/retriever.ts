@@ -58,6 +58,24 @@ export interface RetrieveOptions {
   expectedDimensions?: number;
   /** RRF 常数，默认 60（经验值，越大越平滑） */
   rrfK?: number;
+  /**
+   * 没拿到 `queryVector` 时**直接跳过向量路**，不要在事务内补算（P2-1）。
+   *
+   * ── 为什么需要这个开关 ──
+   *
+   *   调用方的典型流程是「**在事务外**先算查询向量 → 失败则降级为纯关键词」。
+   *   但如果调用方算失败了，它只能不传 `queryVector` —— 而 retriever 看到
+   *   没有向量，就会在**事务内**再调一次 `embedQuery`。
+   *
+   *   于是"降级"变成了"在更糟的位置重试"：
+   *     - 外部 HTTP 进入事务，占着连接等 60s，撞 15s 事务超时
+   *     - 同一个故障点再失败一次，日志里出现两条一模一样的错
+   *     - 并发检索时把连接池占满，连带其他接口一起变慢
+   *
+   *   设为 true 表示「没传向量就是算不出来，跳过向量路」。
+   *   默认 false，保留旧行为给"我真的想让你在这里算"的单测与脚本。
+   */
+  skipVectorOnMissingQueryVector?: boolean;
 }
 
 export interface Retriever {

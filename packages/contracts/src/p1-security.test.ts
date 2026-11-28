@@ -76,7 +76,9 @@ describe('P1-5: Refresh Token 轮换必须原子抢占', () => {
      */
     const idx = service.indexOf('const claimed = await prisma.session.updateMany');
     expect(idx, '必须是 updateMany 原子抢占').toBeGreaterThan(0);
-    const block = service.slice(idx, idx + 500);
+    // 窗口放宽：抢占失败分支现在带大段注释说明"为什么不能撤销整族"，
+    // 用固定 500 字符会把 `claimed.count !== 1` 挤出窗口
+    const block = service.slice(idx, idx + 2500);
     expect(block).toMatch(/revokedAt: null/);
     expect(block).toMatch(/expiresAt: \{ gt: new Date\(\) \}/);
     expect(block).toMatch(/claimed\.count !== 1/);

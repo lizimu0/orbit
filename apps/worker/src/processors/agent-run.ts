@@ -658,99 +658,148 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
     return;
   }
 
-  const result = await executeGraph(
-    graph,
-    run.input,
-    async (node, variables) => {
-      const execution = await executor(node, variables);
-      // 每个节点执行后立刻写一条 run_step：即使后面崩溃，已执行的步骤也在库里
-      await persistStep(tenantId, runId, run.projectId, node, execution);
-      return execution;
-    },
-    {
-      maxSteps,
-      ...(resumeMode && resumeSnapshot && job.data.resumeFromNodeId
-        ? {
-            resume: {
-              fromNodeId: job.data.resumeFromNodeId,
-              steps: resumeSnapshot.steps,
-              vars: resumeSnapshot.vars,
-              input: resumeSnapshot.input,
-            },
-          }
-        : {}),
-    },
-  );
-
-  const { deliveryIds, totals } = await withTenant(tenantId, async (tx) => {
-    // 从已落库的步骤汇总，审批前后的调用都计入整次运行。
-    const { _sum } = await tx.runStep.aggregate({
-      where: { tenantId, runId },
-      _sum: { inputTokens: true, outputTokens: true, costUsd: true },
-    });
-    const totals = {
-      inputTokens: _sum.inputTokens ?? 0,
-      outputTokens: _sum.outputTokens ?? 0,
-      costUsd: Number(_sum.costUsd ?? 0),
-    };
-    await tx.run.update({
-      where: { id: runId },
-      data: {
-        status:
-          result.status === 'succeeded'
-            ? 'SUCCEEDED'
-            : result.status === 'awaiting_approval'
-              ? 'AWAITING_APPROVAL'
-              : 'FAILED',
-        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
-        ...(result.errorMessage ? { errorMessage: result.errorMessage.slice(0, 1000) } : {}),
-        inputTokens: totals.inputTokens,
-        outputTokens: totals.outputTokens,
-        costUsd: totals.costUsd,
-        latencyMs: Date.now() - started,
-        endedAt: new Date(),
-        output: {
-          finalSteps: result.steps.map((s) => s.nodeId),
-          vars: result.variables.vars,
-          // 挂起时保存**完整快照**：恢复执行需要它还原表达式作用域。
-          // 只保存 nextNodeId 不够——没有 steps 的话，
-          // 恢复后所有 `steps.xxx` 引用都是 undefined，条件判断会全错。
-          ...(result.status === 'awaiting_approval'
-            ? {
-                resume: {
-                  awaitingNodeId: result.awaitingNodeId ?? null,
-                  nextNodeId: result.nextNodeId ?? null,
-                  steps: result.variables.steps,
-                  vars: result.variables.vars,
-                  input: result.variables.input,
-                },
-              }
-            : {}),
-        } as never,
+  /**
+   * ⚠️ **认领之后的整段执行必须有兜底（P1-3）。**
+   *
+   *   第 596 行的条件 updateMany 把 run 从 QUEUED 改成 RUNNING 并提交。
+   *   从那一刻起，这个 run 就"属于本 worker"了 —— 如果后续任何一步抛异常
+   *   又没有 catch，run 会**永远停在 RUNNING**：
+   *
+   *     - 前端一直显示"运行中"，轮询永不停止
+   *     - 用户的用量/账单里看不到这次运行的结果，但它已消耗了 token
+   *     - 没有任何机制会再碰它（QUEUED 才会被重新入队）
+   *     - 运维只能手工改库
+   *
+   *   BullMQ 的 failed 事件只记录 job 失败，不会回写业务表。
+   *
+   *   所以这里把 `executeGraph` 及其后的落库整体包起来：
+   *   任何未预期异常 → `failRun` 落一个明确的终态与错误码。
+   *   `failRun` 内部自己也吞异常（见文件末尾），保证兜底本身不会二次抛出。
+   */
+  let result: Awaited<ReturnType<typeof executeGraph>>;
+  try {
+    result = await executeGraph(
+      graph,
+      run.input,
+      async (node, variables) => {
+        const execution = await executor(node, variables);
+        // 每个节点执行后立刻写一条 run_step：即使后面崩溃，已执行的步骤也在库里
+        await persistStep(tenantId, runId, run.projectId, node, execution);
+        return execution;
       },
-    });
-
-    // 终态才广播事件（awaiting_approval 不是终态，审批后还会继续）
-    if (result.status === 'awaiting_approval') return { deliveryIds: [], totals };
-
-    const event = result.status === 'succeeded' ? 'run.succeeded' : 'run.failed';
-    const broadcast = await broadcastEvent(tx, tenantId, {
-      event,
-      occurredAt: new Date().toISOString(),
-      idempotencyKey: `run:${runId}:${event}`,
-      data: {
-        runId,
-        agentVersionId: run.agentVersionId,
-        status: result.status,
-        inputTokens: totals.inputTokens,
-        outputTokens: totals.outputTokens,
-        costUsd: totals.costUsd,
-        latencyMs: Date.now() - started,
-        ...(result.errorMessage ? { error: result.errorMessage } : {}),
+      {
+        maxSteps,
+        ...(resumeMode && resumeSnapshot && job.data.resumeFromNodeId
+          ? {
+              resume: {
+                fromNodeId: job.data.resumeFromNodeId,
+                steps: resumeSnapshot.steps,
+                vars: resumeSnapshot.vars,
+                input: resumeSnapshot.input,
+              },
+            }
+          : {}),
       },
-    });
-    return { deliveryIds: broadcast.deliveryIds, totals };
-  });
+    );
+  } catch (error) {
+    log.error({ err: error, runId }, '执行图时抛出未预期异常，标记运行失败');
+    await failRun(
+      tenantId,
+      runId,
+      'EXECUTION_CRASHED',
+      error instanceof Error ? error.message : String(error),
+    );
+    return;
+  }
+
+  /**
+   * 落库阶段同样需要兜底：`executeGraph` 成功但写终态失败时，
+   * run 仍停在 RUNNING（因为认领那一步已提交）。
+   */
+  let deliveryIds: string[];
+  let totals: { inputTokens: number; outputTokens: number; costUsd: number };
+  try {
+    ({ deliveryIds, totals } = await withTenant(tenantId, async (tx) => {
+      // 从已落库的步骤汇总，审批前后的调用都计入整次运行。
+      const { _sum } = await tx.runStep.aggregate({
+        where: { tenantId, runId },
+        _sum: { inputTokens: true, outputTokens: true, costUsd: true },
+      });
+      const totals = {
+        inputTokens: _sum.inputTokens ?? 0,
+        outputTokens: _sum.outputTokens ?? 0,
+        costUsd: Number(_sum.costUsd ?? 0),
+      };
+      await tx.run.update({
+        where: { id: runId },
+        data: {
+          status:
+            result.status === 'succeeded'
+              ? 'SUCCEEDED'
+              : result.status === 'awaiting_approval'
+                ? 'AWAITING_APPROVAL'
+                : 'FAILED',
+          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          ...(result.errorMessage ? { errorMessage: result.errorMessage.slice(0, 1000) } : {}),
+          inputTokens: totals.inputTokens,
+          outputTokens: totals.outputTokens,
+          costUsd: totals.costUsd,
+          latencyMs: Date.now() - started,
+          endedAt: new Date(),
+          output: {
+            finalSteps: result.steps.map((s) => s.nodeId),
+            vars: result.variables.vars,
+            // 挂起时保存**完整快照**：恢复执行需要它还原表达式作用域。
+            // 只保存 nextNodeId 不够——没有 steps 的话，
+            // 恢复后所有 `steps.xxx` 引用都是 undefined，条件判断会全错。
+            ...(result.status === 'awaiting_approval'
+              ? {
+                  resume: {
+                    awaitingNodeId: result.awaitingNodeId ?? null,
+                    nextNodeId: result.nextNodeId ?? null,
+                    steps: result.variables.steps,
+                    vars: result.variables.vars,
+                    input: result.variables.input,
+                  },
+                }
+              : {}),
+          } as never,
+        },
+      });
+
+      // 终态才广播事件（awaiting_approval 不是终态，审批后还会继续）
+      if (result.status === 'awaiting_approval') return { deliveryIds: [], totals };
+
+      const event = result.status === 'succeeded' ? 'run.succeeded' : 'run.failed';
+      const broadcast = await broadcastEvent(tx, tenantId, {
+        event,
+        occurredAt: new Date().toISOString(),
+        idempotencyKey: `run:${runId}:${event}`,
+        data: {
+          runId,
+          agentVersionId: run.agentVersionId,
+          status: result.status,
+          inputTokens: totals.inputTokens,
+          outputTokens: totals.outputTokens,
+          costUsd: totals.costUsd,
+          latencyMs: Date.now() - started,
+          ...(result.errorMessage ? { error: result.errorMessage } : {}),
+        },
+      });
+      return { deliveryIds: broadcast.deliveryIds, totals };
+    }));
+  } catch (error) {
+    // 落库失败：run 可能仍是 RUNNING（认领已提交、终态没写进去）。
+    // 尽力把它标成 FAILED —— failRun 自己吞异常，不会二次抛出。
+    log.error({ err: error, runId }, '写运行终态时失败，尝试标记为失败');
+    await failRun(
+      tenantId,
+      runId,
+      'PERSIST_FAILED',
+      error instanceof Error ? error.message : String(error),
+    );
+    return;
+  }
 
   for (const deliveryId of deliveryIds) {
     await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)

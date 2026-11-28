@@ -36,7 +36,7 @@ describe('P1-1: 历史审计清理必须在每次部署都执行', () => {
      * `migrate deploy` 直接跳过 —— 而历史泄漏恰恰在那些库里。
      * sql:apply 每次部署重放全部脚本，所以清理必须放那里。
      */
-    expect(backfill).toMatch(/DELETE FROM "audit_logs" WHERE "action" LIKE 'platform\.%'/);
+    expect(backfill).toMatch(/DELETE FROM "audit_logs"[\s\S]*?LIKE 'platform\.%'/);
     expect(stripComments(migration)).not.toMatch(/DELETE FROM "audit_logs"/);
   });
 

@@ -239,7 +239,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
           });
 
           // 拒绝是终态：必须广播 run.failed（早期完全没发）
-          await broadcastEvent(tx, tenantId, {
+          const rejectedBroadcast = await broadcastEvent(tx, tenantId, {
             event: 'run.failed',
             occurredAt: new Date().toISOString(),
             idempotencyKey: `run:${runId}:run.failed`,
@@ -250,7 +250,12 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
               error: comment ? `审批被拒绝：${comment}` : '审批被拒绝，运行已终止',
             },
           });
-          return { runId, status: 'FAILED' as const, deduplicated: false };
+          return {
+            runId,
+            status: 'FAILED' as const,
+            deduplicated: false,
+            deliveryIds: rejectedBroadcast.deliveryIds,
+          };
         }
 
         // --- 通过：需要知道从哪继续 ---
@@ -281,7 +286,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
            *
            * idempotencyKey 与 Worker 用同一格式，保证两条路径的事件可互相去重。
            */
-          await broadcastEvent(tx, tenantId, {
+          const succeededBroadcast = await broadcastEvent(tx, tenantId, {
             event: 'run.succeeded',
             occurredAt: new Date().toISOString(),
             idempotencyKey: `run:${runId}:run.succeeded`,
@@ -294,8 +299,17 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
            * 上面写库是 SUCCEEDED（审批即终点，运行已结束），
            * 早期却返回 QUEUED —— 前端会显示"排队中"并一直轮询，
            * 而实际上这个 run 永远不会再被任何 worker 处理。
+           *
+           * `deliveryIds` 必须带出事务，由事务外的统一入口入队（P2-3）：
+           * `broadcastEvent` 只写 `webhook_delivery` 行、**不负责投递**，
+           * 在事务内入队会让"事务回滚了但任务已发出"变成可能。
            */
-          return { runId, status: 'SUCCEEDED' as const, deduplicated: false };
+          return {
+            runId,
+            status: 'SUCCEEDED' as const,
+            deduplicated: false,
+            deliveryIds: succeededBroadcast.deliveryIds,
+          };
         }
 
         // 重新置为 QUEUED：worker 会从 resumeFromNodeId 继续
@@ -347,6 +361,42 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
       ) {
         // approvalSeq 让 jobId 稳定（重试幂等）且能区分多次审批
         await enqueueResume(tenantId, runId, result.nextNodeId, result.approvalSeq);
+      }
+
+      /**
+       * ⚠️ **审批终态的 Webhook 必须在这里入队（P2-3）。**
+       *
+       *   `broadcastEvent` 只写 `webhook_delivery`（status=PENDING）并返回 id，
+       *   **它不负责投递** —— 见 `webhook-broadcast.ts` 的模块注释：
+       *   "deliveryIds 必须在事务提交后才入队"。
+       *
+       *   早期两处 `await broadcastEvent(...)` 都丢弃了返回值：
+       *     - 拒绝（run.failed）
+       *     - 审批即终点（run.succeeded）
+       *   于是这两种终态的 delivery 行**永远停在 PENDING**：
+       *   订阅了 run.failed / run.succeeded 的外部系统收不到任何通知，
+       *   而且数据库里有记录、看起来"已经发了" —— 比完全不写还难排查。
+       *
+       *   Worker 侧（`agent-run.ts`）一直是正确的，只有审批路径漏了。
+       */
+      if (!result.deduplicated && 'deliveryIds' in result && Array.isArray(result.deliveryIds)) {
+        for (const deliveryId of result.deliveryIds) {
+          await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
+            .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
+            .catch((error: unknown) => {
+              // 与 agent-run.ts 一致：入队失败不能让整个审批失败
+              // （run 状态已提交、审批已生效），但必须留下可补投的日志。
+              request.log.error(
+                {
+                  err: error instanceof Error ? error.message : String(error),
+                  deliveryId,
+                  tenantId,
+                  runId,
+                },
+                '审批终态 Webhook 入队失败（delivery 已记录，需人工补投）',
+              );
+            });
+        }
       }
 
       return { runId: result.runId, status: result.status, deduplicated: result.deduplicated };

@@ -27,7 +27,7 @@
 Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / SDK）、
 以及企业化能力（审计日志、成员角色）。
 
-**代码规模**：270 个 TS/TSX 文件，46,777 行（其中测试 9,220 行，60 个测试文件）。
+**代码规模**：270 个 TS/TSX 文件，47,361 行（其中测试 9,460 行，61 个测试文件）。
 
 > 数字用 `git ls-files | grep -E '\.(ts|tsx)$'` 与逐文件行数统计得出；
 > 测试数取 `pnpm test` 的实际输出。更新文档时请一并核对这三处，
@@ -39,7 +39,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 
 | 类别                | 状态            | 证据                                          |
 | ------------------- | --------------- | --------------------------------------------- |
-| 单元测试            | ✅ 872 个通过   | `pnpm test`                                   |
+| 单元测试            | ✅ 895 个通过   | `pnpm test`                                   |
 | 类型检查            | ✅ 12/12 包通过 | `pnpm typecheck`（strict 模式）               |
 | Lint                | ✅ 0 error      | `pnpm lint`（biome，只读模式）                |
 | 构建                | ✅ 4/4 产物     | `pnpm build`                                  |
@@ -80,7 +80,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 以上结果在交付时实际跑过一次，命令与输出一一对应：
 
 ```
-单元测试      Test Files 60 passed (60) | Tests 872 passed (872)
+单元测试      Test Files 61 passed (61) | Tests 895 passed (895)
 类型检查      PASS 12/12
 Lint          exit 0
 构建          Tasks: 4 successful, 4 total

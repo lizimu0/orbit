@@ -76,6 +76,28 @@ export function computeEmbeddingCost(
   return roundUsd((inputTokens / 1_000_000) * rate);
 }
 
+/**
+ * 这次 embedding 调用是否**真的**有价格。
+ *
+ * ── 为什么要单独暴露 ──
+ *
+ *   `computeEmbeddingCost` 在两种截然不同的情况下都返回 0：
+ *     1. 价格表里 `embedding_per_mtok = 0`（免费模型，是真的 0）
+ *     2. 价格表里**根本没有这个 embedding 模型的记录**（配置缺失）
+ *
+ *   而 `usage_events.metadata.priced` 的语义是「这条成本是否按真实价目核算」。
+ *   把第 2 种情况也标成 `priced: true` 会让成本核算彻底失真：
+ *     - 看板的模型成本显示 $0，看起来"这个月没花钱"
+ *     - 账单不发超额费，平台白扛 embedding 成本
+ *     - 排查时无从发现，因为数据自己说"已定价"
+ *
+ *   所以调用方必须先问这个问题，再决定 `priced` 的取值。
+ */
+export function isEmbeddingPriced(pricing: ModelPricing | null | undefined): boolean {
+  if (!pricing) return false;
+  return typeof pricing.embeddingPerMtok === 'number' && Number.isFinite(pricing.embeddingPerMtok);
+}
+
 export function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
