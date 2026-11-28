@@ -557,10 +557,30 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
   const started = Date.now();
 
   const run = await withTenant(tenantId, async (tx) => {
-    await tx.run.update({
-      where: { id: runId },
+    /**
+     * ⚠️ **只能认领 QUEUED 的运行（P1-4）。**
+     *
+     * 早期无条件 `update({ data: { status: 'RUNNING' } })`：
+     *   审批被拒绝的 run 已是 FAILED，但队列里仍可能有一个残留 job
+     *   （或重投的 stalled job）→ Worker 把它改回 RUNNING 并继续执行。
+     *   结果：一个"已拒绝"的运行实际跑完了，甚至覆盖掉 FAILED 状态与终态 Webhook。
+     *
+     * 用条件 updateMany + 影响行数判断"是否抢到"。
+     * 抢不到说明它已被别处处理（审批拒绝、用户取消、另一 worker 认领）→ 直接跳过。
+     */
+    const claimed = await tx.run.updateMany({
+      where: { id: runId, tenantId, status: 'QUEUED' },
       data: { status: 'RUNNING', startedAt: new Date() },
     });
+
+    if (claimed.count !== 1) {
+      const current = await tx.run.findFirst({
+        where: { id: runId, tenantId },
+        select: { status: true },
+      });
+      log.warn({ status: current?.status }, '运行不在 QUEUED，跳过执行（可能已被取消/拒绝/认领）');
+      return null;
+    }
 
     return tx.run.findFirst({
       where: { id: runId, tenantId },

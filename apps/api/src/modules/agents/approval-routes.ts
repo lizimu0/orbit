@@ -1,5 +1,5 @@
 import { QUEUE_NAMES } from '@orbit/config';
-import { withTenant } from '@orbit/db';
+import { broadcastEvent, withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -41,7 +41,15 @@ const decisionSchema = z.object({
 
 const approvalResponseSchema = z.object({
   runId: z.string(),
-  status: z.enum(['QUEUED', 'FAILED', 'AWAITING_APPROVAL']),
+  /**
+   * ⚠️ 必须包含 SUCCEEDED。
+   *
+   * 审批节点是终点（没有出边）时，写库状态是 SUCCEEDED，
+   * 而早期 schema 只允许 QUEUED/FAILED/AWAITING_APPROVAL ——
+   * 响应会被 zod 序列化器拦下或者被强行改成 QUEUED（早期就是后者），
+   * 于是**返回给审批人的状态与数据库不一致**。
+   */
+  status: z.enum(['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'AWAITING_APPROVAL']),
   /** true 表示之前已处理过（幂等命中） */
   deduplicated: z.boolean(),
 });
@@ -154,6 +162,20 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
       const { decision, comment } = request.body;
 
       const result = await withTenant(tenantId, async (tx) => {
+        /**
+         * ⚠️ **必须行锁（P1-4）。**
+         *
+         * 早期是 `findFirst` 读状态 → 后面无条件 `update`：
+         *   两个并发的 approve / reject 都读到 AWAITING_APPROVAL
+         *   → 都通过幂等检查 → 后一个覆盖前一个
+         *   → 审批人看到"已通过"，但实际可能是"已拒绝"，
+         *     或者同一 run 被投递两次（重复执行 + 双倍计费）。
+         *
+         * `SELECT ... FOR UPDATE` 让并发的审批请求串行化：
+         * 第二个请求会等第一个提交，然后读到新状态，走幂等分支。
+         */
+        await tx.$queryRaw`SELECT id FROM runs WHERE id = ${runId} AND tenant_id = ${tenantId} FOR UPDATE`;
+
         const run = await tx.run.findFirst({
           where: { id: runId, tenantId },
           select: {
@@ -170,18 +192,26 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
 
         // 幂等：已经不在「等待审批」状态说明处理过了
         if (run.status !== 'AWAITING_APPROVAL') {
-          // 已恢复并排队/已结束 → 返回当前状态，不重复入队
-          if (run.status === 'QUEUED' || run.status === 'RUNNING') {
-            return { runId, status: 'QUEUED' as const, deduplicated: true };
-          }
-          if (run.status === 'FAILED' || run.status === 'CANCELLED') {
-            return { runId, status: 'FAILED' as const, deduplicated: true };
-          }
-          return {
-            runId,
-            status: run.status === 'SUCCEEDED' ? ('FAILED' as const) : ('QUEUED' as const),
-            deduplicated: true,
-          };
+          /**
+           * 返回**数据库里的真实状态**，不要自己发明映射。
+           *
+           * 早期有两处错乱：
+           *   1. 已 SUCCEEDED 的运行再次提交时返回 `FAILED`
+           *      —— 审批人看到"失败"，实际这个运行早已成功完成
+           *   2. 已 RUNNING 的返回 `QUEUED`
+           *      —— 前端会以为还在排队，实际已在执行
+           *
+           * 幂等语义是"再调一次得到同样结论"，那就该原样返回当前状态。
+           */
+          const mapped =
+            run.status === 'RUNNING'
+              ? ('RUNNING' as const)
+              : run.status === 'SUCCEEDED'
+                ? ('SUCCEEDED' as const)
+                : run.status === 'FAILED' || run.status === 'CANCELLED'
+                  ? ('FAILED' as const)
+                  : ('QUEUED' as const);
+          return { runId, status: mapped, deduplicated: true };
         }
 
         const snapshot = readSnapshot(run.output);
@@ -207,6 +237,19 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
               } as never,
             },
           });
+
+          // 拒绝是终态：必须广播 run.failed（早期完全没发）
+          await broadcastEvent(tx, tenantId, {
+            event: 'run.failed',
+            occurredAt: new Date().toISOString(),
+            idempotencyKey: `run:${runId}:run.failed`,
+            data: {
+              runId,
+              agentVersionId: run.agentVersionId,
+              status: 'failed',
+              error: comment ? `审批被拒绝：${comment}` : '审批被拒绝，运行已终止',
+            },
+          });
           return { runId, status: 'FAILED' as const, deduplicated: false };
         }
 
@@ -230,7 +273,29 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
               } as never,
             },
           });
-          return { runId, status: 'QUEUED' as const, deduplicated: false };
+          /**
+           * ⚠️ **终态必须广播 Webhook。**
+           *
+           * 早期终点通过（SUCCEEDED）不发事件：订阅了 run.succeeded 的
+           * 外部系统永远收不到通知，只能靠轮询 —— 而 run 已不会再变化。
+           *
+           * idempotencyKey 与 Worker 用同一格式，保证两条路径的事件可互相去重。
+           */
+          await broadcastEvent(tx, tenantId, {
+            event: 'run.succeeded',
+            occurredAt: new Date().toISOString(),
+            idempotencyKey: `run:${runId}:run.succeeded`,
+            data: { runId, agentVersionId: run.agentVersionId, status: 'succeeded' },
+          });
+
+          /**
+           * ⚠️ 返回 **SUCCEEDED**，不是 QUEUED。
+           *
+           * 上面写库是 SUCCEEDED（审批即终点，运行已结束），
+           * 早期却返回 QUEUED —— 前端会显示"排队中"并一直轮询，
+           * 而实际上这个 run 永远不会再被任何 worker 处理。
+           */
+          return { runId, status: 'SUCCEEDED' as const, deduplicated: false };
         }
 
         // 重新置为 QUEUED：worker 会从 resumeFromNodeId 继续
