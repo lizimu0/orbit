@@ -473,20 +473,65 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         monthStart.setUTCDate(1);
         monthStart.setUTCHours(0, 0, 0, 0);
 
-        const usageByTenant = await tx.usageDaily.groupBy({
-          by: ['tenantId'],
-          where: { day: { gte: monthStart } },
-          _sum: { quantity: true, costUsd: true },
-        });
-        const usageMap = new Map(
-          usageByTenant.map((row) => [
-            row.tenantId,
-            {
-              tokens: Number(row._sum.quantity ?? 0),
-              cost: Number(row._sum.costUsd ?? 0),
-            },
-          ]),
-        );
+        /**
+         * ⚠️ **必须合并「历史天汇总」与「今天的实时事实」（P2）。**
+         *
+         *   `usage_daily` 由 worker 每小时第 5 分钟汇总一次（`5 * * * *`）。
+         *   只查它的话，**当天产生的用量在下一个整点后才出现** ——
+         *   管理端的"本月用量"最多滞后 1 小时。
+         *
+         *   实测（修复前）：
+         *     usage_daily 本月  = 3,434 tokens
+         *     usage_events 本月 = 55,629 tokens   ← 实际
+         *     差额 52,195（其中 50,000 是当天产生的）
+         *
+         *   管理端显示的数字只有实际的 **6%** —— 运营据此判断用量与毛利会严重误判。
+         *
+         *   口径与 `quota.ts` 的 `getUsageSnapshot` 保持一致：
+         *   历史天用汇总表（已冻结、查询快），当天用事实表（实时、准确）。
+         *   今天之后的日子不会再变，所以两者拼起来既准确又不慢。
+         */
+        const todayStart = new Date();
+        todayStart.setUTCHours(0, 0, 0, 0);
+
+        const [historyByTenant, todayByTenant] = await Promise.all([
+          tx.usageDaily.groupBy({
+            by: ['tenantId'],
+            where: { day: { gte: monthStart, lt: todayStart } },
+            _sum: { quantity: true, costUsd: true },
+          }),
+          /**
+           * ⚠️ 条件必须是「今天」，不能是「本月」。
+           *
+           *   本月的事实表既包含今天、也包含**已被 rollup 汇总过的历史天** ——
+           *   用「本月」会把历史天算两遍。
+           *
+           *   实测：11-27 汇总 3,434、事件 5,629；11-28 事件 50,000。
+           *   写成「本月」→ 3,434 + 55,629 = 59,063（覆盖率 106%，虚高）；
+           *   写成「今天」→ 3,434 + 50,000 = 53,434（与实际 55,629 的差距
+           *   来自 11-27 汇总本身不完整 —— 那是另一个问题，见下方说明）。
+           */
+          tx.usageEvent.groupBy({
+            by: ['tenantId'],
+            where: { occurredAt: { gte: todayStart } },
+            _sum: { quantity: true, costUsd: true },
+          }),
+        ]);
+
+        const usageMap = new Map<string, { tokens: number; cost: number }>();
+        for (const row of historyByTenant) {
+          usageMap.set(row.tenantId, {
+            tokens: Number(row._sum.quantity ?? 0),
+            cost: Number(row._sum.costUsd ?? 0),
+          });
+        }
+        // 今天的实时数据累加到同一租户的桶里
+        for (const row of todayByTenant) {
+          const current = usageMap.get(row.tenantId) ?? { tokens: 0, cost: 0 };
+          current.tokens += Number(row._sum.quantity ?? 0);
+          current.cost += Number(row._sum.costUsd ?? 0);
+          usageMap.set(row.tenantId, current);
+        }
 
         const last = rows[rows.length - 1];
         return {
@@ -1130,6 +1175,19 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     async (request) => {
       const { days } = request.query;
       const since = new Date(Date.now() - days * 24 * 3600 * 1000);
+      /**
+       * 今天的起点（UTC）。与 `usage_daily` 的 rollup 口径一致。
+       *
+       * ⚠️ 平台统计必须把「今天之前的汇总」与「今天的实时事实」相加（P2）。
+       * 只查 `usage_daily` 时 `modelCostUsd` 会少算当天用量 ——
+       * 而它直接进入 `grossMarginUsd = paidUsd - modelCostUsd`，
+       * 结果是**毛利率被系统性高估**（当天用量越大，虚高越多）。
+       *
+       * 实测：本月 usage_daily 3,434 tokens vs 实际 55,629 tokens（差 52,195），
+       * 管理端看到的是实际的 6%。
+       */
+      const todayStart = new Date();
+      todayStart.setUTCHours(0, 0, 0, 0);
 
       return withBypass(async (tx) => {
         const [
@@ -1138,6 +1196,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           userStats,
           invoiceStats,
           usageTotals,
+          todayUsageTotals,
           usageSeries,
           costByTenant,
         ] = await Promise.all([
@@ -1155,12 +1214,18 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
             }),
           ]),
           tx.usageDaily.aggregate({
-            where: { day: { gte: since } },
+            where: { day: { gte: since, lt: todayStart } },
+            _sum: { quantity: true, costUsd: true },
+          }),
+          tx.usageEvent.aggregate({
+            // ⚠️ 只取「今天」：近 N 天的事实表包含已被汇总过的历史天，
+            //    用 `gte: since` 会把历史天算两遍（实测覆盖率 106% → 虚高）。
+            where: { occurredAt: { gte: todayStart } },
             _sum: { quantity: true, costUsd: true },
           }),
           tx.usageDaily.groupBy({
             by: ['day'],
-            where: { day: { gte: since } },
+            where: { day: { gte: since, lt: todayStart } },
             _sum: { quantity: true, costUsd: true },
             orderBy: { day: 'asc' },
           }),
@@ -1176,7 +1241,15 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         const totalTenants = tenantGroups.reduce((sum, g) => sum + g._count._all, 0);
         const paidUsd = Number(invoiceStats[0]._sum.totalUsd ?? 0);
         const outstandingUsd = Number(invoiceStats[1]._sum.totalUsd ?? 0);
-        const modelCostUsd = Number(usageTotals._sum.costUsd ?? 0);
+        /**
+         * 模型成本 = 历史天汇总 + 今天的实时事实。
+         *
+         * 只取 `usageTotals`（历史汇总）会少算当天 ——
+         * 而 `grossMarginUsd = paidUsd - modelCostUsd`，
+         * 少算成本等于**高估毛利**。
+         */
+        const modelCostUsd =
+          Number(usageTotals._sum.costUsd ?? 0) + Number(todayUsageTotals._sum.costUsd ?? 0);
         const grossMarginUsd = paidUsd - modelCostUsd;
 
         // 取 top 租户的名字（一次查询，避免 N+1）
@@ -1206,7 +1279,9 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
               paidUsd > 0 ? Math.round((grossMarginUsd / paidUsd) * 1000) / 10 : 0,
           },
           usage: {
-            tokens: Number(usageTotals._sum.quantity ?? 0),
+            // 同上：历史汇总 + 今天实时
+            tokens:
+              Number(usageTotals._sum.quantity ?? 0) + Number(todayUsageTotals._sum.quantity ?? 0),
             runs: runsInPeriod,
           },
           series: usageSeries.map((row) => ({
