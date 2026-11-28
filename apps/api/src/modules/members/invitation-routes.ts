@@ -232,6 +232,23 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
 
       // ── 接受：创建 membership + 标记 acceptedAt（同一事务）──
       const result = await withTenant(invitation.tenantId, async (tx) => {
+        /**
+         * ⚠️ **必须锁住邀请行（P2）。**
+         *
+         *   上面的 `acceptedAt` 检查在事务外（第 103 行），是典型的 TOCTOU：
+         *   两个并发请求同时通过检查 → 都进入这个事务
+         *   → 都 try membership.create。
+         *
+         *   数据库层有 `(tenant_id, user_id)` 唯一约束兜底，所以**不会产生重复成员**
+         *   —— 但第二个请求会拿到原始 Prisma 错误（P2002）→ 500。
+         *   而第 25 行的设计意图明确写着「同一 token 重复提交应返回「已接受」」。
+         *
+         *   `FOR UPDATE` 让并发的接受请求串行化：
+         *   第二个会等第一个提交，然后读到 acceptedAt 已写入、membership 已存在，
+         *   走幂等分支返回 `alreadyMember: true`。
+         */
+        await tx.$queryRaw`SELECT id FROM invitations WHERE id = ${invitation.id} FOR UPDATE`;
+
         // 可能已经是成员（例如通过其他邀请加入过）→ 幂等
         const existing = await tx.membership.findFirst({
           where: { tenantId: invitation.tenantId, userId: user.id },
@@ -246,35 +263,64 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
           return { role: existing.role, alreadyMember: true };
         }
 
-        await tx.membership.create({
-          data: {
-            tenantId: invitation.tenantId,
-            userId: user.id,
-            role: invitation.role,
-            status: 'ACTIVE',
-          },
-        });
+        try {
+          await tx.membership.create({
+            data: {
+              tenantId: invitation.tenantId,
+              userId: user.id,
+              role: invitation.role,
+              status: 'ACTIVE',
+            },
+          });
 
-        await tx.invitation.update({
-          where: { id: invitation.id },
-          data: { acceptedAt: new Date() },
-        });
+          await tx.invitation.update({
+            where: { id: invitation.id },
+            data: { acceptedAt: new Date() },
+          });
 
-        await tx.auditLog.create({
-          data: {
-            tenantId: invitation.tenantId,
-            actorType: 'user',
-            actorUserId: user.id,
-            action: AUDIT_ACTIONS.MEMBER_JOINED,
-            resourceType: 'membership',
-            resourceId: user.id,
-            after: { role: invitation.role, viaInvitation: invitation.id } as never,
-            ip: request.ip,
-            userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
-          },
-        });
+          await tx.auditLog.create({
+            data: {
+              tenantId: invitation.tenantId,
+              actorType: 'user',
+              actorUserId: user.id,
+              action: AUDIT_ACTIONS.MEMBER_JOINED,
+              resourceType: 'membership',
+              resourceId: user.id,
+              after: { role: invitation.role, viaInvitation: invitation.id } as never,
+              ip: request.ip,
+              userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+            },
+          });
 
-        return { role: invitation.role, alreadyMember: false };
+          return { role: invitation.role, alreadyMember: false };
+        } catch (error) {
+          /**
+           * 唯一约束兜底：`(tenant_id, user_id)` 已存在。
+           *
+           * `FOR UPDATE` 只锁住**这一条邀请**，并发来自两个不同 token 时
+           * 互不阻塞，仍可能同时走到 create。
+           *
+           * 此时不是错误 —— 用户已经是成员，正是幂等要的结果。
+           * 不处理会变成 500，与第 25 行「重复提交应返回已接受」的设计意图相悖。
+           */
+          const isUniqueViolation =
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            (error as { code?: string }).code === 'P2002';
+
+          if (!isUniqueViolation) throw error;
+
+          const joined = await tx.membership.findFirst({
+            where: { tenantId: invitation.tenantId, userId: user.id },
+            select: { role: true },
+          });
+          await tx.invitation.update({
+            where: { id: invitation.id },
+            data: { acceptedAt: new Date() },
+          });
+          return { role: joined?.role ?? invitation.role, alreadyMember: true };
+        }
       });
 
       // 自动切到新租户：用户刚加入，99% 的概率是想直接开始用
