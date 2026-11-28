@@ -299,20 +299,37 @@ export class DbRetriever implements Retriever {
 }
 
 /**
- * 便捷工厂：把「原生的 withTenant 事务」适配成 SearchExecutor。
+ * 便捷工厂：把「原生 withTenant 事务」适配成 SearchExecutor。
  *
  * 用法（apps/worker 或 apps/api）：
  * ```ts
  * const retriever = createRetriever({
  *   embedQuery: (q) => gateway.embed('embed', [q]).then(r => r.embeddings[0]!),
  * });
+ *
+ * // ⚠️ 查询向量必须在**事务外**算好，失败就不传 ——
+ * //    并且显式告诉 retriever "没有向量就跳过向量路"。
+ * //    否则它会在事务内再调一次 embedQuery（外部 HTTP，最长 60s），
+ * //    占着数据库连接并撞上事务超时。
+ * let queryVector: number[] | undefined;
+ * try {
+ *   queryVector = await embedQuery(query);
+ * } catch {
+ *   // 降级为纯关键词检索
+ * }
+ *
  * const chunks = await withTenant(tenantId, (tx) =>
  *   retriever.retrieve({
  *     tenantId, knowledgeBaseIds, query,
+ *     ...(queryVector ? { queryVector } : {}),
+ *     skipVectorOnMissingQueryVector: true,
  *     executor: prismaExecutor(tx),
  *   })
  * );
  * ```
+ *
+ * 这两点由 `packages/contracts/src/invariants/retrieval.ts` 自动检查：
+ * 生产代码里任何 `retrieve()` 调用漏了开关都会使 CI 失败。
  */
 export function createRetriever(options: DbRetrieverOptions): DbRetriever {
   return new DbRetriever(options);

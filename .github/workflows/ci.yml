@@ -47,6 +47,11 @@ jobs:
       - name: 类型检查
         run: pnpm typecheck
 
+      # 放在测试之前：规则违反时给出**可读报告**（文件:行号 + 原因），
+      # 而 vitest 只会说"1 failed"，看不出是哪一行违反了哪条规则。
+      - name: 跨文件不变量
+        run: pnpm check:invariants
+
       - name: 单元测试
         run: pnpm test
 

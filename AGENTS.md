@@ -152,21 +152,46 @@ pnpm --filter @orbit/db run sql:apply   # ← 不能省
 ## 四、验证命令
 
 ```bash
-pnpm test              # 653 个单元测试
+pnpm test              # 941 个单元测试
 pnpm typecheck         # 12 个包
 pnpm lint              # 只读，exit 0
+pnpm check:invariants  # 跨文件不变量（11 条规则）
 pnpm build             # 4 个产物
 pnpm verify:browser    # 32 项真实 Chrome E2E
 pnpm smoke             # 部署后自助验证（20 项）
 
 # 集成验证（起真实服务）
-pnpm --filter @orbit/db run verify:db          # 29 项
-pnpm --filter @orbit/api run verify:chat       # 11 项
+pnpm --filter @orbit/db run verify:db          # 33 项
+pnpm --filter @orbit/api run verify:chat       # 13 项
 pnpm --filter @orbit/sdk run verify:sdk        # 17 项
 pnpm --filter @orbit/worker run verify:agent   # 16 项
 pnpm --filter @orbit/worker run verify:approval # 20 项
 pnpm --filter @orbit/worker run verify:tool    # 26 项
 ```
+
+### 跨文件不变量（`pnpm check:invariants`）
+
+**这是对"逐个缺陷写断言"的补充，不是替代。**
+
+逐个缺陷的源码断言能防"某处被改回去"，但防不住两类反复出现的问题：
+
+1. **同一缺陷模式在多处** —— 第十二轮里 `skipVectorOnMissingQueryVector`
+   在 chat 修了、worker 的检索节点漏了，因为断言只盯着自己那一处。
+2. **字段定义处与传递处脱节** —— `embeddingUsage.priced` 字段定义了、
+   记账处读了，但构造点没传 → 恒 false。
+
+不变量反过来做：从**规则**出发扫描全部相关文件，新增调用点自动纳入。
+规则在 `packages/contracts/src/invariants/*.ts`，测试在同级 `invariants.test.ts`。
+
+**新增这类"必须处处一致"的约束时，加一条规则而不是加十条断言。**
+
+框架要点：
+
+- `stripComments()` 先剥注释再检查 —— 本仓库注释里有大量反面示例
+  （"早期是裸的 `prisma.platformAuditLog.create(...)`"），不剥会满屏假违规
+- 每条规则**必须有负向测试**：喂一段故意写错的代码，断言它真的会报。
+  否则规则永远返回"无违规"，看着是绿的、实际什么都没检查
+- 违规报告带 `文件:行号 + 代码片段 + 为什么`，比 vitest 的"1 failed"可读
 
 **干净部署演练**（改迁移后必跑）：
 
