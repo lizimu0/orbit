@@ -232,10 +232,18 @@ export function DashboardShell({ session, children }: DashboardShellProps) {
         </div>
 
         <div className="border-t border-border p-3 space-y-1.5">
-          <a
+          {/*
+            ⚠️ 站内路径不能带 `target="_blank"`。
+
+            `docsUrl` 从假外链（`https://orbit.dev/docs`）改成站内 `/docs` 后，
+            这行的 `target="_blank"` 会**新开一个标签页** ——
+            当前页看起来毫无变化，用户会以为点了没反应。
+
+            E2E 实测就是这么发现的：点击后 URL 仍是 /dashboard。
+          */}
+          <Link
             href={SITE.docsUrl}
-            target="_blank"
-            rel="noreferrer"
+            prefetch={false}
             className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
           >
             <span className="inline-flex items-center gap-2">
@@ -243,7 +251,7 @@ export function DashboardShell({ session, children }: DashboardShellProps) {
               开发文档
             </span>
             <ArrowUpRight className="size-3" aria-hidden="true" />
-          </a>
+          </Link>
           <SidebarUserMenu user={user} />
         </div>
       </aside>

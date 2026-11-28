@@ -242,8 +242,6 @@ export default function HomePage() {
             </a>
             <a
               href={SITE.docsUrl}
-              target="_blank"
-              rel="noreferrer"
               className="inline-flex items-center gap-1 transition-colors hover:text-foreground"
             >
               文档
@@ -449,12 +447,7 @@ export default function HomePage() {
           </div>
           <div className="flex items-center gap-6 text-xs text-muted-foreground">
             <span>© {new Date().getFullYear()} Orbit</span>
-            <a
-              href={SITE.docsUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="transition-colors hover:text-foreground"
-            >
+            <a href={SITE.docsUrl} className="transition-colors hover:text-foreground">
               开发文档
             </a>
             <Link href="/login" className="transition-colors hover:text-foreground">
