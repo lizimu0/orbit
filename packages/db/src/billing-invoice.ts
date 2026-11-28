@@ -50,6 +50,13 @@ interface TenantBillingRow {
   seats: number;
   monthly_usd: string | null;
   overrides: Record<string, unknown> | null;
+  /**
+   * 订阅状态（SubscriptionStatus 的文本形式）。
+   *
+   * ⚠️ 必须读它来决定**是否收月租**（P1-6）。
+   * 早期完全没读：TRIALING / CANCELED / INCOMPLETE 的订阅每月照收全额月费。
+   */
+  subscription_status: string | null;
 }
 
 /** 读取单个租户的计费基础数据 */
@@ -63,7 +70,9 @@ async function loadTenantBillingRow(tenantId: string): Promise<TenantBillingRow 
              COALESCE(s.plan_tier, t.plan_tier)::text AS plan_tier,
              COALESCE(s.seats, 1) AS seats,
              p.monthly_usd::text AS monthly_usd,
-             s.overrides
+             s.overrides,
+             -- ⚠️ 订阅状态必须带出来（P1-6）：决定是否收月租
+             s.status::text AS subscription_status
       FROM tenants t
       LEFT JOIN subscriptions s ON s.tenant_id = t.id
       LEFT JOIN plans p ON p.tier = COALESCE(s.plan_tier, t.plan_tier)
@@ -98,7 +107,8 @@ export async function listBillableTenants(): Promise<TenantBillingRow[]> {
              COALESCE(s.plan_tier, t.plan_tier)::text AS plan_tier,
              COALESCE(s.seats, 1) AS seats,
              p.monthly_usd::text AS monthly_usd,
-             s.overrides
+             s.overrides,
+             s.status::text AS subscription_status
       FROM tenants t
       LEFT JOIN subscriptions s ON s.tenant_id = t.id
       LEFT JOIN plans p ON p.tier = COALESCE(s.plan_tier, t.plan_tier)
@@ -112,8 +122,23 @@ export type { TenantBillingRow };
 
 const invoiceSummary = { id: true, number: true, totalUsd: true, lineItems: true } as const;
 
+/**
+ * 查该周期是否已有**有效**账单。
+ *
+ * ⚠️ **必须排除 VOID（P1-6）。**
+ *
+ *   作废（VOID）的含义是「这张账单算错了，作废重开」。
+ *   早期这里不排除 VOID：一旦误出账后作废，该周期**永远无法重新出账**
+ *   （幂等检查每次都命中那张废单）—— 那一个月的收入就彻底丢了。
+ *
+ *   部分唯一索引也应按 `status <> 'VOID'` 建（见 sql/09_invoice_partial_unique.sql），
+ *   保证同一周期只能有一张**有效**账单，同时允许保留多张作废记录用于审计。
+ */
 function findPeriodInvoice(tx: TenantTx, tenantId: string, periodStart: Date) {
-  return tx.invoice.findFirst({ where: { tenantId, periodStart }, select: invoiceSummary });
+  return tx.invoice.findFirst({
+    where: { tenantId, periodStart, status: { not: 'VOID' } },
+    select: invoiceSummary,
+  });
 }
 
 function existingInvoiceResult(
@@ -206,7 +231,25 @@ export async function generateInvoice(
 
   // --- 4) 计算账单 ---
   const planTier = (tenant.plan_tier as BillingInput['planTier']) ?? 'FREE';
-  const monthlyUsd = tenant.monthly_usd !== null ? Number(tenant.monthly_usd) : 0;
+
+  /**
+   * ⚠️ **只有 ACTIVE 订阅才收月租（P1-6）。**
+   *
+   * 早期无条件按 `plans.monthly_usd` 收：
+   *   - TRIALING（试用期）：**在试用期就收了全额月费**
+   *   - CANCELED（已取消）：取消后每月继续收
+   *   - INCOMPLETE / PAST_DUE：付款未完成仍照收
+   *
+   * 这几类都是"不该收月租"的状态。
+   * 注意：**用量费照收** —— 已经消耗的模型成本与订阅状态无关。
+   *
+   * 没有任何订阅记录（LEFT JOIN 出 NULL）时也按不收月租处理：
+   * 那意味着租户从未订阅，收月费没有依据。
+   */
+  const subscriptionStatus = tenant.subscription_status;
+  const chargesMonthlyFee = subscriptionStatus === 'ACTIVE';
+  const monthlyUsd =
+    chargesMonthlyFee && tenant.monthly_usd !== null ? Number(tenant.monthly_usd) : 0;
 
   const overrides = (tenant.overrides ?? {}) as { overagePerMtokUsd?: number; taxRate?: number };
 

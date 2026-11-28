@@ -147,10 +147,29 @@ export async function getUsageSnapshot(
     // 订阅与其覆盖限额（企业合同可能定制）
     const subscription = await tx.subscription.findUnique({
       where: { tenantId },
-      select: { planTier: true, overrides: true },
+      select: { planTier: true, overrides: true, status: true },
     });
 
-    const tier: PlanTierName = (subscription?.planTier ?? 'FREE') as PlanTierName;
+    /**
+     * ⚠️ **订阅失效时回落到 FREE 配额（P1-6）。**
+     *
+     * 早期只看 `subscription.planTier`，不看 status：
+     *   - CANCELED（已取消）仍享受 PRO 的 1000 万 token 配额
+     *   - INCOMPLETE（付款未完成）同样享受
+     *   - TRIALING 也按全量付费配额算（这个可以接受：试用期就该能用）
+     *
+     * 取消后继续占着付费额度，等于"取消也不影响使用" —— 直接影响付费转化。
+     *
+     * 保留 TRIALING：试用期的配额本来就该是完整套餐。
+     */
+    const subscriptionActive =
+      subscription?.status === 'ACTIVE' || subscription?.status === 'TRIALING';
+
+    const tier: PlanTierName = subscriptionActive
+      ? ((subscription?.planTier ?? 'FREE') as PlanTierName)
+      : // 订阅失效/不存在：用租户自身的 tier 做保底（通常是 FREE）
+        (((await tx.tenant.findUnique({ where: { id: tenantId }, select: { planTier: true } }))
+          ?.planTier ?? 'FREE') as PlanTierName);
 
     // ⚠️ 限额以**数据库的 plans 表**为准，不是代码里的 DEFAULT_LIMITS。
     //
@@ -166,13 +185,25 @@ export async function getUsageSnapshot(
 
     const base = normalizePlanLimits(plan?.limits, DEFAULT_LIMITS[tier] ?? DEFAULT_LIMITS.FREE);
 
-    // overrides 是 JSON，可能只覆盖部分字段
-    const overrides = (subscription?.overrides ?? {}) as Partial<Record<keyof QuotaLimits, number>>;
+    /**
+     * overrides 是 JSON，可能只覆盖部分字段。
+     *
+     * ⚠️ **必须清洗，不能直接 `as`（P1-6）。**
+     *
+     *   overrides 由管理端或 SQL 手工写入，值是任意 JSON：
+     *     {"llmTokensPerMonth": "unlimited"}  → `?? base` 不会触发（字符串非 nullish）
+     *       → limits 变成字符串 → 后续 `used > limit` 比较恒为 false → **配额永久失效**
+     *     {"projects": -5}  → 负数被当作"无限"（isUnlimited 判 < 0）→ 同样失效
+     *
+     *   normalizePlanLimits 只接受有限数字、保留 -1 的无限语义、
+     *   其余负值按 0 处理。非法值则回落到 base。
+     */
+    const overrides = normalizePlanLimits(subscription?.overrides, base);
     const limits: QuotaLimits = {
-      llmTokensPerMonth: overrides.llmTokensPerMonth ?? base.llmTokensPerMonth,
-      runsPerMonth: overrides.runsPerMonth ?? base.runsPerMonth,
-      projects: overrides.projects ?? base.projects,
-      kbBytes: overrides.kbBytes ?? base.kbBytes,
+      llmTokensPerMonth: overrides.llmTokensPerMonth,
+      runsPerMonth: overrides.runsPerMonth,
+      projects: overrides.projects,
+      kbBytes: overrides.kbBytes,
     };
 
     /**
