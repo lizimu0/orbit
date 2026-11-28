@@ -1,4 +1,5 @@
 import { QUEUE_NAMES } from '@orbit/config';
+import { queryBooleanWithDefault } from '@orbit/contracts';
 import { withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
@@ -658,7 +659,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
         summary: '运行详情（含每步用量与成本）',
         security: [{ bearerAuth: [] }, { cookieAuth: [] }],
         params: z.object({ runId: z.string().min(1) }),
-        querystring: z.object({ includeSteps: z.coerce.boolean().default(true) }),
+        querystring: z.object({ includeSteps: queryBooleanWithDefault(true) }),
         response: { 200: runViewSchema },
       },
     },

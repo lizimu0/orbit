@@ -4,6 +4,7 @@ import {
   buildInvoiceNumber,
   calculateInvoice,
   DEFAULT_MARKUP,
+  DEFAULT_OVERAGE_PER_MTOK,
   type InvoiceCalculation,
   previousMonth,
 } from './billing-calc.js';
@@ -57,6 +58,8 @@ interface TenantBillingRow {
    * 早期完全没读：TRIALING / CANCELED / INCOMPLETE 的订阅每月照收全额月费。
    */
   subscription_status: string | null;
+  /** 套餐内含的 token 额度（-1 表示不限，NULL 表示无套餐记录） */
+  plan_token_limit: string | null;
 }
 
 /** 读取单个租户的计费基础数据 */
@@ -72,7 +75,8 @@ async function loadTenantBillingRow(tenantId: string): Promise<TenantBillingRow 
              p.monthly_usd::text AS monthly_usd,
              s.overrides,
              -- ⚠️ 订阅状态必须带出来（P1-6）：决定是否收月租
-             s.status::text AS subscription_status
+             s.status::text AS subscription_status,
+             (p.limits->>'llmTokensPerMonth') AS plan_token_limit
       FROM tenants t
       LEFT JOIN subscriptions s ON s.tenant_id = t.id
       LEFT JOIN plans p ON p.tier = COALESCE(s.plan_tier, t.plan_tier)
@@ -108,7 +112,8 @@ export async function listBillableTenants(): Promise<TenantBillingRow[]> {
              COALESCE(s.seats, 1) AS seats,
              p.monthly_usd::text AS monthly_usd,
              s.overrides,
-             s.status::text AS subscription_status
+             s.status::text AS subscription_status,
+             (p.limits->>'llmTokensPerMonth') AS plan_token_limit
       FROM tenants t
       LEFT JOIN subscriptions s ON s.tenant_id = t.id
       LEFT JOIN plans p ON p.tier = COALESCE(s.plan_tier, t.plan_tier)
@@ -216,10 +221,28 @@ export async function generateInvoice(
 
     const totalCostUsd = platformCostUsd + byoCostUsd;
 
+    /**
+     * 本期 token 总量（用于超额计费）。
+     *
+     * 口径与配额校验一致：输入 + 输出 + 缓存 + 嵌入。
+     * 早期没算这个，导致 `calculateInvoice` 的 `overageTokens` 从未被传入，
+     * **超额费用恒为 0** —— 套餐额度用完后继续免费用模型。
+     */
+    const TOKEN_KINDS = new Set([
+      'LLM_INPUT_TOKENS',
+      'LLM_OUTPUT_TOKENS',
+      'LLM_CACHED_TOKENS',
+      'EMBEDDING_TOKENS',
+    ]);
+    const totalTokens = byKindAndSource
+      .filter((row) => TOKEN_KINDS.has(row.kind))
+      .reduce((sum, row) => sum + Number(row._sum.quantity ?? 0), 0);
+
     return {
       platformCostUsd,
       byoCostUsd,
       totalCostUsd,
+      totalTokens,
       byKind: byKindAndSource.map((row) => ({
         kind: row.kind,
         credentialSource: row.credentialSource,
@@ -253,6 +276,23 @@ export async function generateInvoice(
 
   const overrides = (tenant.overrides ?? {}) as { overagePerMtokUsd?: number; taxRate?: number };
 
+  /**
+   * 超额 token 量 = 本期实际 token − 套餐内含额度。
+   *
+   * ⚠️ 早期完全没接线：`calculateInvoice` 支持 `overageTokens`，
+   *   但**唯一的调用方从未传它**（只有单测传），于是超额费恒为 0 ——
+   *   套餐额度用完后继续免费用模型，平台白扛成本。
+   *
+   *   - 套餐限额从 plans.limits.llmTokensPerMonth 读（与配额校验同源）
+   *   - 限额为 -1（不限）或缺失时不收超额
+   *   - 用量未超则为 0（不产生账单项）
+   */
+  const planTokenLimit = tenant.plan_token_limit === null ? -1 : Number(tenant.plan_token_limit);
+  const overageTokens =
+    planTokenLimit > 0 && usage.totalTokens > planTokenLimit
+      ? usage.totalTokens - planTokenLimit
+      : 0;
+
   // BYO 占比由真实数据算出，而不是猜测。
   // 若该周期完全没有用量，占比无意义（0 即可，账单里也不会有模型费项）。
   const byoUsageRatio = usage.totalCostUsd > 0 ? usage.byoCostUsd / usage.totalCostUsd : 0;
@@ -264,9 +304,15 @@ export async function generateInvoice(
     markupMultiplier: DEFAULT_MARKUP[planTier] ?? 2.2,
     modelCostUsd: usage.totalCostUsd,
     byoUsageRatio,
-    ...(overrides.overagePerMtokUsd !== undefined
-      ? { overagePerMtokUsd: overrides.overagePerMtokUsd }
-      : {}),
+    ...(overageTokens > 0 ? { overageTokens } : {}),
+    /**
+     * 超额单价：订阅覆盖优先，否则用套餐默认。
+     *
+     * ⚠️ 早期只读 `overrides`（手工配置项，默认没有），
+     * 导致 `calculateInvoice` 的第二个必要条件也不满足 ——
+     * 即使 overageTokens 有值，超额费仍然为 0。
+     */
+    overagePerMtokUsd: overrides.overagePerMtokUsd ?? DEFAULT_OVERAGE_PER_MTOK[planTier] ?? 0,
     ...(overrides.taxRate !== undefined ? { taxRate: overrides.taxRate } : {}),
   });
 

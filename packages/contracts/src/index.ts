@@ -79,6 +79,56 @@ export const authTokensSchema = z.object({
 });
 export type AuthTokens = z.infer<typeof authTokensSchema>;
 
+/**
+ * 查询参数里的布尔值解析（严格版）。
+ *
+ * ⚠️ **不能用 `z.coerce.boolean()`。**
+ *
+ *   `boolean` 的强制转换走的是 JS 的 `Boolean(value)`，
+ *   而**非空字符串一律为 true**。实测：
+ *     "true"  → true
+ *     "false" → **true**
+ *     "0"     → **true**
+ *     "no"    → **true**
+ *     ""      → false
+ *
+ *   于是 `?platformOnly=false` 会让过滤**反向生效** ——
+ *   前端以为在看"全部"，实际只看到平台事件（或反之），
+ *   而且接口返回 200，没有任何错误提示。
+ *
+ * 严格语义：只接受明确的肯定/否定词，其余一律拒绝（让请求快速失败，
+ * 而不是静默给出相反的语义）。
+ */
+export const queryBoolean = z.union([z.boolean(), z.string()]).transform((value, ctx) => {
+  if (typeof value === 'boolean') return value;
+  const normalized = value.trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    message: `布尔参数值非法：${value}（接受 true/false、1/0、yes/no、on/off）`,
+  });
+  return z.NEVER;
+});
+
+/** 带默认值的版本，供可选查询参数使用 */
+export const queryBooleanWithDefault = (fallback: boolean) =>
+  z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((value, ctx) => {
+      if (value === undefined || value === '') return fallback;
+      if (typeof value === 'boolean') return value;
+      const normalized = value.trim().toLowerCase();
+      if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+      if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `布尔参数值非法：${value}（接受 true/false、1/0、yes/no、on/off）`,
+      });
+      return z.NEVER;
+    });
+
 export const tenantSummarySchema = z.object({
   id: z.string(),
   slug: z.string(),

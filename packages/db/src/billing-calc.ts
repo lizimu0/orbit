@@ -78,6 +78,29 @@ export const DEFAULT_MARKUP: Record<BillingInput['planTier'], number> = {
 };
 
 /**
+ * 各档位默认的超额单价（USD / 1M tokens，包外）。
+ *
+ * ⚠️ **必须有默认值，否则超额计费永远不生效。**
+ *
+ *   `calculateInvoice` 只有在 `overageTokens > 0` **且** `overagePerMtokUsd > 0`
+ *   时才生成超额项。而早期 `overagePerMtokUsd` 只能从
+ *   `subscription.overrides` 读 —— 那是手工配置项，默认没有值。
+ *
+ *   于是「套餐额度用完」这件事在账单里完全不存在：
+ *   接了 overageTokens 也没用，超额费用恒为 0。
+ *
+ * 定价逻辑：超额单价应**高于**包内均摊价，才有"引导升级"的作用。
+ *   这里按「该档倍率 × 2」估算，即超额部分毛利率约为包内的两倍。
+ *   实际价格由 `subscription.overrides.overagePerMtokUsd` 覆盖。
+ */
+export const DEFAULT_OVERAGE_PER_MTOK: Record<BillingInput['planTier'], number> = {
+  FREE: 4.4,
+  PRO: 3.6,
+  TEAM: 3.0,
+  ENTERPRISE: 0, // 合同价通常按实际用量另议，不自动加超额费
+};
+
+/**
  * 计算账单。
  *
  * 金额精度约定：

@@ -1,3 +1,4 @@
+import { queryBooleanWithDefault } from '@orbit/contracts';
 import { withBypass } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
@@ -69,9 +70,25 @@ type AuditCursor = { at: Date; id: string };
  * id 用下划线分隔可能自带下划线（cuid 里没有，但别依赖这点），
  * 所以只按**最后一个下划线前**的时间部分解析：ISO 时间里没有下划线。
  */
+/**
+ * 解析游标 `<ISO>_<id>`。
+ *
+ * ⚠️ **必须用 `indexOf`（第一个下划线），不能用 `lastIndexOf`。**
+ *
+ *   格式是「ISO 时间 + 下划线 + id」，而 **ISO 时间本身不含下划线** ——
+ *   所以第一个下划线就是分隔符。
+ *
+ *   用 `lastIndexOf` 会从右边找：
+ *     游标 `2026-11-28T06:00:00.000Z_cm_abc_123`
+ *     → 切出时间 `2026-11-28T06:00:00.000Z_cm_abc`（含 id 片段）
+ *     → `new Date()` 失败 → 返回 null → **游标被丢弃，翻页永远返回第 1 页**。
+ *
+ *   当前 cuid 恰好不含下划线所以没暴露，但这是对 ID 生成方案的脆弱假设：
+ *   换成 UUID v7 或以 `_` 分隔的复合 ID 就会立刻坏。
+ */
 function parseAuditCursor(cursor: string | undefined): AuditCursor | null {
   if (!cursor) return null;
-  const sep = cursor.lastIndexOf('_');
+  const sep = cursor.indexOf('_');
   if (sep <= 0) return null;
   const at = new Date(cursor.slice(0, sep));
   const id = cursor.slice(sep + 1);
@@ -762,7 +779,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         querystring: z.object({
           q: z.string().max(100).optional(),
           /** 只看平台管理员 */
-          platformAdminsOnly: z.coerce.boolean().default(false),
+          platformAdminsOnly: queryBooleanWithDefault(false),
           limit: z.coerce.number().int().min(1).max(200).default(50),
           cursor: z.string().optional(),
         }),
@@ -1226,7 +1243,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           tenantId: z.string().optional(),
           action: z.string().max(100).optional(),
           /** 只看平台级操作（platform. 前缀） */
-          platformOnly: z.coerce.boolean().default(false),
+          platformOnly: queryBooleanWithDefault(false),
           limit: z.coerce.number().int().min(1).max(200).default(50),
           cursor: z.string().optional(),
         }),
