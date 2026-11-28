@@ -119,22 +119,40 @@ describe('P1-5: 带 provider 前缀的模型名也能查到价格', () => {
   });
 });
 
-describe('P2-1: 迁移必须清理历史泄漏的平台审计', () => {
-  const sql = read(
+describe('P2-1: 历史泄漏的平台审计必须被清理', () => {
+  const migration = read(
     'packages/db/prisma/migrations/20261128000000_platform_audit_logs/migration.sql',
   );
+  const backfill = read('packages/db/prisma/sql/08_backfill_platform_audit.sql');
 
-  it('把 audit_logs 里的 platform.* 记录迁移并删除', () => {
+  it('清理逻辑必须在 sql:apply 的幂等脚本里，不能在迁移里', () => {
     /**
-     * 建新表后新写入不再进 audit_logs，但**历史记录仍在**，
-     * 泄漏对升级后的部署依然存在。
+     * ⚠️ 这是第四轮审查发现的：迁移只在**首次应用**时执行一次。
+     * 已经跑过该迁移的部署，`_prisma_migrations` 里已有记录，
+     * `migrate deploy` 直接跳过 —— 而历史泄漏恰恰存在于那些库。
+     * 实测：升级场景下迁移被跳过，platform.* 记录仍对租户可见。
+     *
+     * sql:apply 每次都重放，所以清理必须放那里。
      */
-    expect(sql).toMatch(/DELETE FROM "audit_logs" WHERE "action" LIKE 'platform\.%'/);
-    expect(sql).toMatch(/INSERT INTO "platform_audit_logs"/);
-    expect(sql, '删除前必须临时禁用 append-only 触发器').toMatch(
-      /DISABLE TRIGGER "audit_logs_append_only"/,
+    expect(backfill, 'sql/08 必须执行清理').toMatch(
+      /DELETE FROM "audit_logs" WHERE "action" LIKE 'platform\.%'/,
     );
-    expect(sql).toMatch(/ENABLE TRIGGER "audit_logs_append_only"/);
+    expect(backfill).toMatch(/INSERT INTO "platform_audit_logs"/);
+
+    // 迁移里不应再有实际的 DELETE（说明注释可以，语句不行）
+    const migrationStatements = migration
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('--'))
+      .join('\n');
+    expect(migrationStatements, '迁移里不能有 DELETE（升级路径会跳过它）').not.toMatch(
+      /DELETE FROM "audit_logs"/,
+    );
+  });
+
+  it('清理时临时禁用 append-only 触发器，且用守卫避免表不存在', () => {
+    expect(backfill).toMatch(/DISABLE TRIGGER "audit_logs_append_only"/);
+    expect(backfill).toMatch(/ENABLE TRIGGER "audit_logs_append_only"/);
+    expect(backfill).toMatch(/pg_trigger/);
   });
 });
 

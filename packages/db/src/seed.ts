@@ -81,7 +81,18 @@ async function main(): Promise<void> {
   const user = await withBypass(async (tx) =>
     tx.user.upsert({
       where: { email: DEMO.ownerEmail },
-      update: {},
+      /**
+       * ⚠️ **必须主动降权**，不能留空 `update: {}`。
+       *
+       * 早期写 `update: {}` —— 账号已存在就完全不动它。
+       * 后果：上一版 seed 曾把 demo 提升为平台管理员（那是已修复的 bug），
+       * 但**升级时不会撤销**：那个错误的 `is_platform_admin = true` 永久留在库里。
+       * 而 demo 的密码是文档里公开的 `orbit-demo-2026` ——
+       * 等于升级后仍然留着一个公开口令的后门管理员。
+       *
+       * 现在：只要不是明确指定它当管理员，就把权限改回 false。
+       */
+      update: isDemoAccountTargeted ? { isPlatformAdmin: true } : { isPlatformAdmin: false },
       create: {
         email: DEMO.ownerEmail,
         name: 'Demo Owner',
@@ -93,6 +104,20 @@ async function main(): Promise<void> {
       },
     }),
   );
+
+  // 兜底：某些旧库可能因 upsert 的 update 分支未生效而残留权限，这里再确认一次
+  if (!isDemoAccountTargeted && user.isPlatformAdmin) {
+    await withBypass(async (tx) =>
+      tx.user.update({
+        where: { id: user.id },
+        data: { isPlatformAdmin: false },
+      }),
+    );
+    console.warn(
+      '[seed] 已撤销示例账号的平台管理员权限（此前版本的误授予）。\n' +
+        '       如需管理员，请用 PLATFORM_ADMIN_EMAIL 显式指定，或通过管理端授予。',
+    );
+  }
 
   // 旧部署升级：已有 demo 账号且它是指定目标时补设
   if (isDemoAccountTargeted && !user.isPlatformAdmin) {

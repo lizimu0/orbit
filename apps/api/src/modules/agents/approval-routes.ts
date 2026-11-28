@@ -156,7 +156,15 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
       const result = await withTenant(tenantId, async (tx) => {
         const run = await tx.run.findFirst({
           where: { id: runId, tenantId },
-          select: { id: true, status: true, output: true, agentId: true, agentVersionId: true },
+          select: {
+            id: true,
+            status: true,
+            output: true,
+            agentId: true,
+            agentVersionId: true,
+            // 独立列，不会被 worker 的 output 覆盖影响（见下方 approvalSeq 说明）
+            approvalSeq: true,
+          },
         });
         if (!run) throw new NotFoundError('运行不存在');
 
@@ -230,11 +238,17 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
         // approvalSeq：本次是该 run 的第几次审批（从 1 开始）。
         // 用于生成稳定的 jobId —— 同一事件不同时间戳是错的（见 enqueueResume 说明），
         // 但两次不同的审批必须得到不同的 id，否则第二次会被去重丢弃。
-        const previousSeq =
-          typeof (run.output as { approvalSeq?: unknown } | null)?.approvalSeq === 'number'
-            ? ((run.output as { approvalSeq: number }).approvalSeq ?? 0)
-            : 0;
-        const approvalSeq = previousSeq + 1;
+        //
+        // ⚠️ **必须用独立的数据库列，不能从 run.output 里读。**
+        //
+        //   早期从 `run.output.approvalSeq` 取。但 worker 恢复执行时会
+        //   **覆盖 output**（写入新的节点结果与 resume 快照），
+        //   序列号随之丢失 → 第二次审批又算出 1
+        //   → jobId 与第一次相同 → BullMQ 当作重复任务丢弃
+        //   → run 永远停在 QUEUED，且没有任何错误。
+        //
+        //   实测：含多个审批节点的 Agent 无法继续。
+        const approvalSeq = run.approvalSeq + 1;
 
         await tx.run.update({
           where: { id: runId },
@@ -243,9 +257,9 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
             errorCode: null,
             errorMessage: null,
             endedAt: null,
+            approvalSeq,
             output: {
               ...(run.output && typeof run.output === 'object' ? run.output : {}),
-              approvalSeq,
               approval: {
                 decision: 'approve',
                 by: userId,

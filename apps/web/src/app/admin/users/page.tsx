@@ -11,7 +11,7 @@ import {
   useToast,
 } from '@orbit/ui';
 import { AlertCircle, RefreshCw, Search, Shield, ShieldOff, User } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { type AdminUserSummary, listUsers, setPlatformAdmin } from '@/lib/admin-api';
 import { toErrorMessage } from '@/lib/api-client';
 
@@ -34,6 +34,16 @@ export default function AdminUsersPage() {
   const [confirming, setConfirming] = useState<AdminUserSummary | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [cursor, setCursor] = useState<string | null>(null);
+
+  /**
+   * 游标属于哪一组筛选条件。
+   *
+   * 切换筛选时若有 loadMore 在飞，它返回后会把旧条件的结果 append 到新列表、
+   * 并用旧 nextCursor 覆盖新游标 —— 列表混着两种条件的数据，翻页也错位。
+   */
+  const filterKey = JSON.stringify([q.trim(), adminsOnly]);
+  const filterKeyRef = useRef(filterKey);
+  filterKeyRef.current = filterKey;
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
@@ -58,6 +68,8 @@ export default function AdminUsersPage() {
   /** 追加下一页（游标分页，不重载已有数据） */
   const loadMore = async (): Promise<void> => {
     if (!cursor || loadingMore) return;
+    // 记住发起时的筛选条件：返回时若已变化，说明这次结果属于旧条件，丢弃
+    const startedWith = filterKey;
     setLoadingMore(true);
     try {
       const next = await listUsers({
@@ -66,11 +78,13 @@ export default function AdminUsersPage() {
         limit: 100,
         cursor,
       });
+      if (filterKeyRef.current !== startedWith) return;
       setData((prev) =>
         prev ? { items: [...prev.items, ...next.items], total: next.total } : next,
       );
       setCursor(next.nextCursor);
     } catch (cause) {
+      if (filterKeyRef.current !== startedWith) return;
       toast.toast({ title: '加载失败', description: toErrorMessage(cause), variant: 'error' });
     } finally {
       setLoadingMore(false);

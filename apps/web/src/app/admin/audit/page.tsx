@@ -2,7 +2,7 @@
 
 import { Button, Card, CardContent, EmptyState, Skeleton, Spinner, useToast } from '@orbit/ui';
 import { AlertCircle, RefreshCw, ScrollText, ShieldAlert } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { type AdminAuditEntry, listAdminAudit } from '@/lib/admin-api';
 import { toErrorMessage } from '@/lib/api-client';
 
@@ -26,6 +26,16 @@ export default function AdminAuditPage() {
   const [error, setError] = useState<string | null>(null);
   const [platformOnly, setPlatformOnly] = useState(true);
 
+  /**
+   * 游标属于哪一组筛选条件。
+   *
+   * 切换「只看平台操作」时若有 loadMore 在飞，它返回后会把旧条件的结果
+   * append 到新列表、并用旧 nextCursor 覆盖新游标。
+   */
+  const filterKey = JSON.stringify([platformOnly]);
+  const filterKeyRef = useRef(filterKey);
+  filterKeyRef.current = filterKey;
+
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
@@ -45,14 +55,18 @@ export default function AdminAuditPage() {
   /** 追加下一页（游标分页，不重载已有数据） */
   const loadMore = async (): Promise<void> => {
     if (!cursor || loadingMore) return;
+    // 记住发起时的筛选条件：返回时若已变化，说明这次结果属于旧条件，丢弃
+    const startedWith = filterKey;
     setLoadingMore(true);
     try {
       const next = await listAdminAudit({ platformOnly, limit: 100, cursor });
+      if (filterKeyRef.current !== startedWith) return;
       setData((prev) =>
         prev ? { items: [...prev.items, ...next.items], total: next.total } : next,
       );
       setCursor(next.nextCursor);
     } catch (cause) {
+      if (filterKeyRef.current !== startedWith) return;
       toast.toast({ title: '加载失败', description: toErrorMessage(cause), variant: 'error' });
     } finally {
       setLoadingMore(false);

@@ -13,7 +13,7 @@ import {
 } from '@orbit/ui';
 import { AlertCircle, Building2, Pause, Play, RefreshCw, Search } from 'lucide-react';
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   type AdminTenantSummary,
   listTenants,
@@ -50,6 +50,24 @@ export default function AdminTenantsPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [cursor, setCursor] = useState<string | null>(null);
 
+  /**
+   * 游标属于哪一组筛选条件。
+   *
+   * ⚠️ 必须记住，否则切换筛选后会混入旧数据。
+   *
+   * 场景：用户在「全部状态」下点「加载更多」，请求还在飞，
+   * 此时改成「已停用」——`load()` 会重新拉第一页并把 cursor 换成新的，
+   * 但那个在飞的 loadMore 返回后：
+   *   1. 把**旧筛选**的结果 append 到新列表
+   *   2. 用旧结果的 nextCursor 覆盖新 cursor
+   * 结果列表里混着两种筛选条件的数据，翻页也错位。
+   *
+   * 现在：loadMore 返回时校验筛选条件是否仍一致，不一致就丢弃这次结果。
+   */
+  const filterKey = JSON.stringify([status, planTier, q.trim()]);
+  const filterKeyRef = useRef(filterKey);
+  filterKeyRef.current = filterKey;
+
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
@@ -68,12 +86,14 @@ export default function AdminTenantsPage() {
     } catch (cause) {
       setError(toErrorMessage(cause, '加载租户列表失败'));
       setData(null);
+      setCursor(null);
     }
   }, [status, planTier, q]);
 
   /** 追加下一页（游标分页）。租户多了以后，前 100 条之外的就找不到了。 */
   const loadMore = async (): Promise<void> => {
     if (!cursor || loadingMore) return;
+    const startedWith = filterKey;
     setLoadingMore(true);
     try {
       const next = await listTenants({
@@ -83,6 +103,10 @@ export default function AdminTenantsPage() {
         limit: 100,
         cursor,
       });
+
+      // 请求在飞的过程中筛选条件变了：这次结果属于旧条件，丢弃
+      if (filterKeyRef.current !== startedWith) return;
+
       setData((prev) =>
         prev
           ? {
@@ -94,6 +118,7 @@ export default function AdminTenantsPage() {
       );
       setCursor(next.nextCursor);
     } catch (cause) {
+      if (filterKeyRef.current !== startedWith) return;
       toast.toast({ title: '加载失败', description: toErrorMessage(cause), variant: 'error' });
     } finally {
       setLoadingMore(false);

@@ -267,7 +267,27 @@ async function queryMergedAuditLogs(
     })),
   ];
 
-  merged.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  /**
+   * 合并排序：时间倒序，**时间相同再按 id 倒序**。
+   *
+   * ⚠️ 只比时间是不够的。
+   *
+   * 两张表各自按 `(createdAt desc, id desc)` 取 top-N，合并后如果只按时间排，
+   * 同一毫秒的记录顺序**不确定**（比的是 undefined 差值 = 0，稳定排序保留原数组顺序，
+   * 而原顺序是"租户表全部 + 平台表全部"的拼接顺序）。
+   *
+   * 后果：`slice(0, limit)` 会偏向租户表的记录 —— 同毫秒的跨表记录被挤掉。
+   * 而游标是 `(时间, id)` 复合键：下一页从被挤掉的那条之后开始，
+   * 于是那些记录**永远不会出现在任何一页**。审计页静默少几条。
+   *
+   * 排序规则必须与游标比较规则完全一致，否则翻页会漏。
+   */
+  merged.sort((a, b) => {
+    const diff = b.createdAt.getTime() - a.createdAt.getTime();
+    if (diff !== 0) return diff;
+    // id 倒序，与 SQL 的 `ORDER BY created_at DESC, id DESC` 一致
+    return b.id < a.id ? -1 : b.id > a.id ? 1 : 0;
+  });
   const page = merged.slice(0, limit);
 
   // 补齐缺失的租户名（一次查询，避免 N+1）

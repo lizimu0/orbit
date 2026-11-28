@@ -49,9 +49,32 @@ export async function getSessionWithReason(): Promise<SessionResult> {
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join('; ');
 
-  const hasRefreshToken = cookieStore
+  /**
+   * 是否有 refresh token。
+   *
+   * ⚠️ **不能靠读 `orbit_rt` cookie 判断。**
+   *
+   * 那枚 cookie 的 path 是 `/v1/auth`（后端有意限定，缩小暴露面），
+   * 浏览器**只在访问 /v1/auth/* 时才携带它**。
+   * 页面请求（/admin、/dashboard）在服务端根本读不到 —— 判定恒为 false。
+   *
+   * 上一版就是这么判断的，结果 `expired` 分支永远不会触发，
+   * 管理端在 access 过期后仍然直接跳登录页（等于没修）。
+   *
+   * 正确判据：只要**访问凭证曾经存在过**（orbit_at 或 orbit_tid 任一非空），
+   * 就说明这是"可能还能续期的老会话"，而不是"从未登录的游客"。
+   *   - `orbit_at` 存在 → 本次请求就算 401，也是过期而非未登录
+   *   - `orbit_tid` 存在（maxAge 30 天）→ 说明登录过，refresh 可能仍有效
+   *
+   * 真正的存活判断交给客户端：它调 /v1/auth/refresh，
+   * 那时浏览器会带上 orbit_rt，后端能明确回答成功或失败。
+   */
+  const hadSession = cookieStore
     .getAll()
-    .some((cookie) => cookie.name === 'orbit_rt' && cookie.value.length > 0);
+    .some(
+      (cookie) =>
+        (cookie.name === 'orbit_at' || cookie.name === 'orbit_tid') && cookie.value.length > 0,
+    );
 
   if (!cookieHeader) return { session: null, reason: 'unauthorized' };
 
@@ -62,10 +85,10 @@ export async function getSessionWithReason(): Promise<SessionResult> {
     });
 
     if (response.status === 401) {
-      // 401 但还握着 refresh token → 只是 access 过期，可续期
+      // 401 但曾有会话 → 只是 access 过期，客户端可尝试续期
       return {
         session: null,
-        reason: hasRefreshToken ? 'expired' : 'unauthorized',
+        reason: hadSession ? 'expired' : 'unauthorized',
       };
     }
 

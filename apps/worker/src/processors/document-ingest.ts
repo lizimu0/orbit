@@ -144,6 +144,20 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
     // TODO(M1-2): 下面是「有凭据时可直接跑通」的写法，缺凭据会抛错并被外层捕获成 FAILED。
     const embeddings: number[][] = [];
     let embeddingTokens = 0;
+    /**
+     * 实际调用成功返回的模型名（来自网关，不是知识库声明）。
+     *
+     * ⚠️ 计费必须用它，不能用 `knowledgeBase.embeddingModel`。
+     *
+     *   `embeddingModel` 是**建库时声明的**模型（形如 `openai:text-embedding-3-small`），
+     *   而实际调用走的是网关路由里配置的模型（如 `Qwen/Qwen3-Embedding-4B`）。
+     *   两者可能不一致 —— 换了供应商、改了 EMBEDDING_MODEL、或建库时填的是占位值。
+     *
+     *   用声明值计费会按**错误的价目**核算：可能是 0（价格表里没有那个模型名），
+     *   也可能比实际便宜/贵几倍。实测：知识库声明 openai 的模型，
+     *   实际调 SiliconFlow 的模型，账单按 openai 的价格算。
+     */
+    let actualEmbeddingModel: string | null = null;
     for (let i = 0; i < chunks.length; i += EMBED_BATCH_SIZE) {
       const batch = chunks.slice(i, i + EMBED_BATCH_SIZE);
       const result = await getGateway().embed(
@@ -157,6 +171,8 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
       embeddings.push(...result.embeddings);
       // 累积嵌入用量：必须按批次累加，只记最后一批会漏掉绝大部分成本
       embeddingTokens += result.usage.inputTokens;
+      // 记录实际模型（各批次相同，取最后一次即可）
+      if (result.model) actualEmbeddingModel = result.model;
       log.debug({ batch: i / EMBED_BATCH_SIZE, size: batch.length }, '嵌入批次完成');
     }
 
@@ -247,7 +263,9 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             projectId: document.knowledgeBase.projectId,
             kind: 'EMBEDDING_TOKENS',
             quantity: embeddingTokens,
-            model: document.knowledgeBase.embeddingModel,
+            // 用**实际调用的模型**计费，不是知识库声明的模型（见上方说明）。
+            // 网关没回模型名时回落到声明值，至少比完全不记好。
+            model: actualEmbeddingModel ?? document.knowledgeBase.embeddingModel,
             provider: 'openai',
             idempotencyKey: `document:${documentId}:embedding`,
           });

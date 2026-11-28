@@ -670,6 +670,14 @@ model Run {
   startedAt      DateTime? @map("started_at") @db.Timestamptz(3)
   endedAt        DateTime? @map("ended_at") @db.Timestamptz(3)
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// 已通过的审批次数（每次 approve 递增）。
+  ///
+  /// 为什么需要独立列而不是放在 output 里：
+  ///   output 会被 worker 恢复执行时**覆盖**（写入新的节点结果、resume 快照），
+  ///   序列号随之丢失 → 第二次审批又算出 1 → jobId 与第一次相同
+  ///   → 被 BullMQ 当作重复任务丢弃 → run 停在 QUEUED。
+  ///   实测确认：多审批节点的 Agent 无法继续。
+  approvalSeq    Int       @default(0) @map("approval_seq")
 
   tenant       Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   project      Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
