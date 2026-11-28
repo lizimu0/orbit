@@ -18,12 +18,8 @@ import { useState } from 'react';
 import { ErrorState } from '@/components/error-state';
 import { apiClient, setAccessToken, toErrorMessage } from '@/lib/api-client';
 import { normalizeAuthSession } from '@/lib/api-types';
+import { sanitizeNextPath } from '@/lib/safe-redirect';
 import { loginSchema, toFieldErrors } from '@/lib/validation';
-
-function sanitizeNextPath(raw: string | null): string {
-  if (!raw?.startsWith('/') || raw.startsWith('//')) return '/dashboard';
-  return raw;
-}
 
 export function LoginForm() {
   const router = useRouter();

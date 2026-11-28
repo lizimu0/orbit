@@ -74,7 +74,17 @@ const securityPlugin: FastifyPluginAsync = async (fastify) => {
   });
 
   // ---------------------------------------------------------------------------
-  // 限流：全局按 IP，登录态按 userId（在 keyGenerator 里区分）
+  // 限流：全局按 IP
+  //
+  // ⚠️ **这里只能按 IP 限流，不能按 userId。**
+  //
+  //   钩子是 `onRequest`，早于 preHandler 里的 `authenticate` ——
+  //   此刻 `request.auth` 恒为 undefined，`request.auth?.userId` 永远是假值。
+  //   早期写的那段 `if (userId) return 'user:' + userId` 是**死代码**，
+  //   从未生效过（看起来支持按用户限流，实际完全没用）。
+  //
+  //   按用户限流必须在鉴权之后：需要的路由用 `requireScope`/`authenticate`
+  //   之后再加一个路由级 `config.rateLimit.keyGenerator: user:<id>`。
   //
   // **多实例部署的关键**：计数器必须共享，否则 N 个实例各算各的配额，
   // 实际限流放宽 N 倍。生产用 Redis store；开发/测试用内存（无需依赖）。
@@ -87,11 +97,14 @@ const securityPlugin: FastifyPluginAsync = async (fastify) => {
     timeWindow: '1 minute',
     // 标准限流响应头，方便前端做退避
     hook: 'onRequest',
-    keyGenerator: (request) => {
-      const userId = request.auth?.userId;
-      if (userId) return `user:${userId}`;
-      return `ip:${request.ip}`;
-    },
+    /**
+     * keyGenerator 只看 IP。
+     *
+     * `request.ip` 的可信度取决于 trustProxy 配置（见 server.ts 的说明）：
+     * 无条件 `trustProxy: true` 时客户端可伪造 X-Forwarded-For 绕过限流，
+     * 所以那里改成了按可信代理跳数配置。
+     */
+    keyGenerator: (request) => `ip:${request.ip}`,
     // 健康检查不能被限流，否则探针会把实例打挂
     allowList: (request) => request.url === '/healthz' || request.url === '/readyz',
     ...(rateLimitStore ? { store: rateLimitStore } : {}),

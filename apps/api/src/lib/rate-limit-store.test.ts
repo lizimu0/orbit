@@ -60,10 +60,73 @@ describe('MemoryRateLimitStore：窗口语义', () => {
     expect(other.current).toBe(1);
   });
 
-  it('child() 返回自身（不分组时共享 key 空间）', () => {
+  it('child() 返回**独立**实例，不同路由的 key 空间隔离', () => {
+    /**
+     * ⚠️ 这条断言以前是 `expect(child).toBe(store)` —— 它锁定了 bug。
+     *
+     * 所有路由共享同一个计数器时，正常浏览（6~11 个 GET）会把
+     * 建租户（max 5）/ 登录（max 10）的配额耗尽 → 用户点"创建租户"直接 429。
+     * 这是自伤 DoS，且只在生产（Redis store）暴露，开发用内置 LocalStore 测不出。
+     */
     const store = new MemoryRateLimitStore();
-    const child = store.child({ path: '/x', prefix: '' } as never);
-    expect(child).toBe(store);
+    const a = store.child({ path: '/v1/tenants', method: 'POST', prefix: '' } as never);
+    const b = store.child({ path: '/v1/auth/login', method: 'POST', prefix: '' } as never);
+
+    expect(a).not.toBe(store);
+    expect(b).not.toBe(store);
+    expect(a).not.toBe(b);
+  });
+
+  it('不同路由的计数互不影响', () => {
+    const store = new MemoryRateLimitStore();
+    const tenants = store.child({ path: '/v1/tenants', method: 'POST', prefix: '' } as never);
+    const login = store.child({ path: '/v1/auth/login', method: 'POST', prefix: '' } as never);
+
+    // 在 login 上打满 3 次
+    for (let i = 0; i < 3; i += 1) {
+      login.incr('ip:1.2.3.4', () => undefined, 60_000);
+    }
+
+    // tenants 的计数必须仍从 1 开始
+    let tenantsCount = 0;
+    tenants.incr(
+      'ip:1.2.3.4',
+      (_e, r) => {
+        tenantsCount = r?.current ?? 0;
+      },
+      60_000,
+    );
+    expect(tenantsCount).toBe(1);
+  });
+
+  it('incr 使用传入的 timeWindow，不写死 60 秒', () => {
+    /**
+     * 早期写死 ttlMs = 60_000，把登录（5m）压成 1m（宽松 5 倍）、
+     * 建租户（1h）压成 1m（宽松 60 倍）。
+     */
+    const store = new MemoryRateLimitStore();
+    let ttl = 0;
+    store.incr(
+      'k',
+      (_e, r) => {
+        ttl = r?.ttl ?? 0;
+      },
+      3_600_000, // 1 小时
+    );
+    expect(ttl).toBe(3_600_000);
+  });
+
+  it('timeWindow 支持字符串形式（插件默认传 "1 minute"）', () => {
+    const store = new MemoryRateLimitStore();
+    let ttl = 0;
+    store.incr(
+      'k2',
+      (_e, r) => {
+        ttl = r?.ttl ?? 0;
+      },
+      '5 minutes' as never,
+    );
+    expect(ttl).toBe(300_000);
   });
 
   it('回调错误参数为 null（成功路径）', async () => {
@@ -128,10 +191,22 @@ describe('RedisRateLimitStore：原子计数', () => {
     expect(evalCalls[0]?.key).toBe('orbit:rl:user:1');
   });
 
-  it('child() 返回自身（共享同一 Redis key 空间）', () => {
+  it('child() 返回带路由前缀的独立实例（不能 return this）', () => {
+    /**
+     * ⚠️ 这条断言以前是 `toBe(store)` —— 它锁定了 bug。
+     *
+     * `return this` 让所有路由共用一个 Redis key：正常浏览 6~11 个 GET
+     * 就会把建租户（max 5）/ 登录（max 10）的配额耗尽 → 自伤 DoS。
+     * 开发环境用 LocalStore 测不出，只有生产（Redis store）才暴露。
+     */
     const { redis } = makeFakeRedis({});
     const store = configureStore(redis);
-    expect(store.child({ path: '/x', prefix: '' } as never)).toBe(store);
+    const child = store.child({ path: '/v1/auth/login', method: 'POST', prefix: '' } as never);
+
+    expect(child).not.toBe(store);
+    // 不同路由的子实例彼此也不同
+    const other = store.child({ path: '/v1/tenants', method: 'POST', prefix: '' } as never);
+    expect(child).not.toBe(other);
   });
 
   it('PTTL 返回 -1（无过期）时归一化为 0', async () => {

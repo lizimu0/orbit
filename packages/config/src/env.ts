@@ -102,6 +102,25 @@ export const envSchema = z.object({
 
   RATE_LIMIT_GLOBAL_PER_MIN: z.coerce.number().int().positive().default(600),
   RATE_LIMIT_AUTH_PER_MIN: z.coerce.number().int().positive().default(20),
+  /**
+   * 可信反向代理跳数。
+   *
+   * ⚠️ **不能无条件 `trustProxy: true`。**
+   *
+   *   Fastify 开启 trustProxy 后会直接采信 X-Forwarded-For 的最后一跳作为
+   *   `request.ip`。若前面没有受控代理（或跳数配多了），客户端可以任意伪造
+   *   这个头 —— 每次换个 IP 就绕过全部 IP 限流，并污染审计日志里的 ip 字段。
+   *
+   * 取值含义（与 Fastify 的 trustProxy 语义一致）：
+   *   0 = 前面没有代理，直接用 socket 地址（**默认，最安全**）
+   *   1 = 前面有一层代理（最常见的 nginx / ALB）
+   *   2 = 两层（CDN + nginx）
+   *
+   * 部署在代理后面时按实际层数设置；设错只会导致 IP 不准，
+   * 不会像 true 那样让任何人都能伪造 —— 设少了是"取到代理 IP"，
+   * 设多了才是"可被伪造"，所以宁可少设。
+   */
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
 });
 
 export type Env = z.infer<typeof envSchema>;

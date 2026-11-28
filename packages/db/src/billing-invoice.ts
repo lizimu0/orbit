@@ -141,6 +141,27 @@ export async function generateInvoice(
   const period = billingPeriod(params.periodStart);
   const { tenantId } = params;
 
+  /**
+   * ⚠️ **未结束的周期不允许正式出账（只能 dryRun）。**
+   *
+   * 这是收入漏洞的根本防线，必须在函数层强制，不能只靠路由权限：
+   *   账单一旦生成就是**不可变**的（幂等：同周期再有请求会返回已存在的那张）。
+   *   若允许给「当月」或「未来月」出账，先开一张模型费为 $0 的账单，
+   *   当月后续产生的全部平台模型费用在月结时都会命中 findPeriodInvoice
+   *   而被永久跳过 —— 等于免费用模型，且没有任何报错。
+   *
+   * 实测路径：PRO 租户月初调用 POST /v1/billing/invoices 即可锁定当月。
+   */
+  if (!params.dryRun && period.end.getTime() > Date.now()) {
+    return {
+      created: false,
+      reason:
+        `计费周期尚未结束（${period.start.toISOString().slice(0, 10)} ~ ` +
+        `${period.end.toISOString().slice(0, 10)}），不能正式出账。` +
+        '可用 dryRun=true 预览金额。',
+    };
+  }
+
   // --- 1) 幂等检查 ---
   const existing = await withTenant(tenantId, async (tx) =>
     findPeriodInvoice(tx, tenantId, period.start),

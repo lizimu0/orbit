@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { AUDIT_ACTIONS, recordAudit } from '../../lib/audit.js';
 import {
   clearAuthCookies,
+  clearTenantCookie,
   readRefreshToken,
   setAuthCookies,
   setTenantCookie,
@@ -205,16 +206,43 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     async (request, reply) => {
       const userId = requireUserId(request);
 
-      const refreshToken = readRefreshToken(request, request.body.refreshToken) ?? undefined;
+      /**
+       * 容错空 body。
+       *
+       * 路由声明了 `body: logoutInputSchema`，Fastify 对这类 POST 强制校验：
+       * 客户端不带 body 时 `request.body` 可能是 null/undefined，
+       * 直接读 `request.body.refreshToken` 会在校验阶段就 422 失败。
+       *
+       * 前端已改为传 `{}`，这里再做一层容错 —— 让"退出登录"这种
+       * 用户主动的、应该永远成功的操作，不因为请求体格式而失败。
+       */
+      const body = (request.body ?? {}) as {
+        refreshToken?: string;
+        allDevices?: boolean;
+      };
+
+      const refreshToken = readRefreshToken(request, body.refreshToken) ?? undefined;
 
       await authService.logout({
         userId,
         ...(request.auth?.sessionId ? { sessionId: request.auth.sessionId } : {}),
         ...(refreshToken ? { refreshToken } : {}),
-        allDevices: request.body.allDevices,
+        allDevices: body.allDevices ?? false,
       });
 
       clearAuthCookies(reply);
+      /**
+       * ⚠️ 必须同时清 `orbit_tid`。
+       *
+       * 那枚 cookie 的 maxAge 是 30 天（与 refresh token 同期），
+       * 如果退出时不清：
+       *   1. 它会残留一个月，泄露"这台机器属于哪个租户"
+       *   2. 而它正是 middleware / session-reason 判断"曾有会话"的依据 ——
+       *      残留会让下次访问被当成"access 过期"，走一遍无谓的续期尝试
+       *
+       * 早期 `clearTenantCookie` 全仓从未被调用过（定义了没用）。
+       */
+      clearTenantCookie(reply);
       // 响应 schema 是 z.null()，Fastify 的 zod serializer 要求显式传 null
       // （直接 send() 无参会触发「Expected 1 arguments, but got 0」）。
       return reply.status(204).send(null);

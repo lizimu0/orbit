@@ -2,7 +2,7 @@ import { generateInvoice, lastMonthStart, withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { NotFoundError } from '../../lib/errors.js';
+import { ForbiddenError, NotFoundError } from '../../lib/errors.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requireRole, requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 
@@ -152,7 +152,8 @@ export const billingRoutes: FastifyPluginAsync = async (app) => {
         body: z.object({
           /** 周期所属月份（ISO 日期，取该月 1 日）；缺省为上一个月 */
           periodStart: z.string().datetime().optional(),
-          dryRun: z.boolean().default(false),
+          /** 租户侧只能预览：正式出账由系统按月执行 */
+          dryRun: z.boolean().default(true),
         }),
         response: {
           201: invoiceSchema,
@@ -173,6 +174,24 @@ export const billingRoutes: FastifyPluginAsync = async (app) => {
     async (request, reply) => {
       const tenantId = requireTenantId(request);
       const { periodStart, dryRun } = request.body;
+
+      /**
+       * ⚠️ 租户侧**只能 dryRun**。
+       *
+       * 正式出账必须由月结任务（或平台管理员）触发。理由：
+       *   - 账单不可变：先开一张 $0 账单就能把当月后续用量永久锁死
+       *     （月结时命中幂等检查直接跳过），等于免费使用模型。
+       *   - 月份边界由服务端决定更可靠：允许客户端传任意 periodStart
+       *     会引入"提前给未来月出账"这类越权。
+       *
+       * 函数层（generateInvoice）也有「周期未结束不许正式出账」的兜底，
+       * 这里是权限层的纵深防御。
+       */
+      if (!dryRun) {
+        throw new ForbiddenError('正式出账由系统按月自动执行，租户侧只能使用 dryRun 预览金额。', {
+          reason: 'manual_invoice_forbidden',
+        });
+      }
 
       // 账单生成逻辑在 @orbit/db：与月结任务共用同一实现，
       // 避免 api 依赖 worker 的源码树（会造成构建耦合）
