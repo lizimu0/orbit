@@ -403,6 +403,38 @@ async function level3Database() {
     return;
   }
 
+  /**
+   * ⚠️ **RLS 必须用「运行时连接」验证，不能用 DATABASE_URL。**
+   *
+   *   `DATABASE_URL` 是迁移账号（表 owner，甚至是超级用户），
+   *   而 PostgreSQL 的 RLS **对 owner 与超级用户不生效**。
+   *   用它跑 `row_security_active()` 永远是 false ——
+   *   于是这个检查会**恒定失败**，哪怕生产配置完全正确。
+   *
+   *   早期就是这样：脚本提示"请把 DATABASE_URL 换成 RUNTIME_DATABASE_URL"，
+   *   但那是让人手工换，而结构检查（扩展、索引、RLS 开关）又需要 owner 权限。
+   *   两者不可兼得，所以必须**分别连接**。
+   *
+   *   给了 RUNTIME_DATABASE_URL 就用它验角色与隔离；没给则跳过并说明原因。
+   */
+  const runtimeClient = process.env.RUNTIME_DATABASE_URL
+    ? new pg.Client({ connectionString: process.env.RUNTIME_DATABASE_URL })
+    : null;
+  let runtimeReady = false;
+  if (runtimeClient) {
+    try {
+      await runtimeClient.connect();
+      runtimeReady = true;
+    } catch (error) {
+      record(
+        '运行时连接可用',
+        false,
+        String(error).slice(0, 100),
+        '检查 RUNTIME_DATABASE_URL；该角色由 sql:apply 自动创建',
+      );
+    }
+  }
+
   try {
     // 1. pgvector 版本
     const vector = await client.query(
@@ -447,27 +479,48 @@ async function level3Database() {
     //    这是本项目最严重的一类配置错误：用超级用户或表 owner 连接时，
     //    RLS 完全失效，所有租户数据对应用可见，且不会有任何报错。
     //    文档里写了，但只有自动化检查能保证它真的被执行。
-    const roleCheck = await client.query(
-      `SELECT current_user AS name,
-              (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS is_super,
-              (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass_rls,
-              row_security_active('public.projects') AS rls_active`,
-    );
+    const roleCheck = runtimeReady
+      ? await runtimeClient.query(
+          `SELECT current_user AS name,
+                  (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS is_super,
+                  (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass_rls,
+                  row_security_active('public.projects') AS rls_active`,
+        )
+      : await client.query(
+          `SELECT current_user AS name,
+                  (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS is_super,
+                  (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass_rls,
+                  row_security_active('public.projects') AS rls_active`,
+        );
     const role = roleCheck.rows[0] ?? {};
     const isPrivileged = role.is_super === true || role.bypass_rls === true;
-    record(
-      '数据库角色非特权（RLS 才能生效）',
-      !isPrivileged,
-      `user=${role.name} super=${role.is_super} bypass_rls=${role.bypass_rls}`,
-      '当前连接用的是超级用户或 BYPASSRLS 角色 —— RLS 完全失效！' +
-        '请把 DATABASE_URL 换成 RUNTIME_DATABASE_URL 指向的非特权角色',
-    );
-    record(
-      'RLS 对当前连接已激活',
-      role.rls_active === true,
-      String(role.rls_active),
-      'row_security_active 返回 false 说明 RLS 未生效，多租户隔离形同虚设',
-    );
+
+    if (!runtimeReady) {
+      /**
+       * 没有 RUNTIME_DATABASE_URL 时，这里连的是 owner ——
+       * 报"失败"没有意义（owner 天生 bypass），只会误导。
+       * 明确标为跳过并给出正确的操作指引。
+       */
+      skip(
+        '数据库角色非特权（RLS 才能生效）',
+        '未提供 RUNTIME_DATABASE_URL —— 无法验证运行时角色（owner 与超级用户天然绕过 RLS）',
+      );
+      skip('RLS 对当前连接已激活', '同上');
+    } else {
+      record(
+        '数据库角色非特权（RLS 才能生效）',
+        !isPrivileged,
+        `user=${role.name} super=${role.is_super} bypass_rls=${role.bypass_rls}`,
+        '运行时角色竟是超级用户或 BYPASSRLS —— RLS 完全失效！' +
+          '检查 sql:apply 是否真的把它建成了 NOSUPERUSER NOBYPASSRLS',
+      );
+      record(
+        'RLS 对当前连接已激活',
+        role.rls_active === true,
+        String(role.rls_active),
+        'row_security_active 返回 false 说明 RLS 未生效，多租户隔离形同虚设',
+      );
+    }
 
     // 4. 关键索引
     const indexes = await client.query(
@@ -508,6 +561,7 @@ async function level3Database() {
     record('数据库结构检查', false, String(error).slice(0, 100));
   } finally {
     await client.end().catch(() => undefined);
+    await runtimeClient?.end().catch(() => undefined);
   }
 }
 
