@@ -32,6 +32,7 @@ const REFRESH_COOKIE = 'orbit_rt';
 /** 需要登录才能访问的路径前缀 */
 const PROTECTED_PREFIXES = [
   '/dashboard',
+  '/playground',
   '/projects',
   '/knowledge',
   '/agents',
@@ -68,7 +69,7 @@ function hasSessionCookie(request: NextRequest): boolean {
 }
 
 export function middleware(request: NextRequest) {
-  const { pathname, search } = request.nextUrl;
+  const { pathname, search, searchParams } = request.nextUrl;
   const authenticated = hasSessionCookie(request);
 
   const isProtected = PROTECTED_PREFIXES.some(
@@ -80,6 +81,29 @@ export function middleware(request: NextRequest) {
     // 登录后跳回原页面
     loginUrl.searchParams.set('next', `${pathname}${search}`);
     return NextResponse.redirect(loginUrl);
+  }
+
+  /**
+   * ⚠️ `?force=1`：强制清理无效会话（P1-11）。
+   *
+   *   死锁场景：`orbit_at` 存在但永久无效（token 被撤销、密钥轮换、
+   *   refresh 也失效）。浏览器 JS 删不掉 httpOnly cookie，于是：
+   *     访问 /login → middleware 见 orbit_at → 弹回 /dashboard
+   *     → SSR 401 → SessionRefreshing → 刷新失败 → 跳 /login → 又被弹回 …
+   *   用户被彻底锁死，既进不了控制台也进不了登录页。
+   *
+   *   SessionRefreshing 失败时会跳 `/login?force=1&next=...`，
+   *   这里识别到 force 就清掉三个认证 cookie 并继续放行到登录页。
+   *
+   * 为什么用查询参数而不是直接让客户端删：
+   *   httpOnly cookie 只能由服务端（Route Handler / middleware）改写。
+   */
+  if (searchParams.get('force') === '1' && AUTH_ONLY_PATHS.some((path) => pathname === path)) {
+    const response = NextResponse.next();
+    for (const name of [ACCESS_COOKIE, REFRESH_COOKIE, SESSION_HINT_COOKIE]) {
+      response.cookies.delete(name);
+    }
+    return response;
   }
 
   // ⚠️ 已登录用户访问 /login 时跳回控制台 —— 但**判据必须是 orbit_at**
@@ -120,6 +144,8 @@ export const config = {
     //    所以每个前缀都要**同时列出**裸路径与通配形式。
     '/dashboard',
     '/dashboard/:path*',
+    '/playground',
+    '/playground/:path*',
     '/projects',
     '/projects/:path*',
     '/knowledge',

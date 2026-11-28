@@ -1,4 +1,4 @@
-import { tenantHeaders } from './api-client';
+import { getAccessToken, refreshSession, tenantHeaders } from './api-client';
 import { API_BASE_URL } from './env';
 
 /**
@@ -43,19 +43,44 @@ export interface SseRequest {
 export async function streamSse(request: SseRequest, handlers: SseHandlers): Promise<void> {
   const url = `${API_BASE_URL}/v1${request.path}`;
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
+  /**
+   * ⚠️ **SSE 也必须带 Bearer token 并在 401 时续期（P1-11）。**
+   *
+   *   早期这里裸 `fetch`：
+   *     - 没有 `authorization` 头（只靠 cookie）→ 与 api-client 的行为不一致
+   *     - 没有 401 续期 → access token 15 分钟过期后，对话流直接失败，
+   *       而其他请求都正常（它们走 api-client 会自动刷新）
+   *
+   *   用户表现为"聊到一半突然不能用了，刷新页面又好了"。
+   *
+   *   这里先尝试一次；401 时调 refreshSession() 换新 token 再重试一次。
+   *   SSE 是长连接，不能用 api-client 的统一重试（那会读不到流）。
+   */
+  const buildRequest = () =>
+    fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         accept: 'text/event-stream',
         ...tenantHeaders(),
+        ...(getAccessToken() ? { authorization: `Bearer ${getAccessToken()}` } : {}),
       },
       body: JSON.stringify(request.body),
       credentials: 'include',
       ...(request.signal ? { signal: request.signal } : {}),
     });
+
+  let response: Response;
+  try {
+    response = await buildRequest();
+
+    // 401 = access 过期（或从未带 token）：刷新后重试一次
+    if (response.status === 401) {
+      const refreshed = await refreshSession();
+      if (refreshed) {
+        response = await buildRequest();
+      }
+    }
   } catch (error) {
     // 用户主动中止不算错误
     if (error instanceof DOMException && error.name === 'AbortError') return;

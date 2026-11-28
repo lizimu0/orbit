@@ -166,12 +166,11 @@ describe('P1-2: 残留 cookie 不能把用户锁在登录页外', () => {
   it('/login 的跳转判据必须是 orbit_at，而不是"曾登录"信号', () => {
     // 若用 hasSessionCookie（含 orbit_tid），退出后残留的 tid 会让
     // /login 立刻弹回 /dashboard，而 SSR 又拿不到用户 → 彻底锁死。
-    const idx = mw.indexOf('AUTH_ONLY_PATHS.some');
-    expect(idx).toBeGreaterThan(0);
-    const window = mw.slice(Math.max(0, idx - 400), idx + 200);
-    expect(window, '/login 跳转必须检查 ACCESS_COOKIE（orbit_at）').toMatch(
-      /readCookie\(request, ACCESS_COOKIE\)/,
-    );
+    //
+    // 注意：middleware 里有多处 `AUTH_ONLY_PATHS.some`（force 清理分支也用了），
+    // 所以要锚定到**真正读取 ACCESS_COOKIE 的那一处**，而不是第一个匹配位置。
+    const idx = mw.indexOf('readCookie(request, ACCESS_COOKIE) && AUTH_ONLY_PATHS.some');
+    expect(idx, '/login 跳转必须检查 orbit_at').toBeGreaterThan(0);
   });
 
   it('无可访问凭证时会清理残留的提示 cookie', () => {

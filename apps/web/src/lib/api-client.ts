@@ -12,6 +12,19 @@ import { API_BASE_URL } from './env';
 
 const API_PREFIX = '/v1';
 
+/**
+ * 认证端点：这些路径返回的 401 表示"凭据不正确"，**不是"会话过期"**。
+ *
+ * 它们不能走 refresh 重放逻辑（见 execute 里 401 分支的说明）。
+ */
+const AUTH_ENDPOINTS = [
+  '/auth/login',
+  '/auth/register',
+  '/auth/refresh',
+  '/auth/logout',
+  '/auth/me',
+] as const;
+
 /** 网络层错误码：后端未启动 / DNS 失败 / 跨域被拦 / 请求被中断 */
 export const NETWORK_ERROR_CODE = 'NETWORK_ERROR';
 export const UNAUTHORIZED_CODE = 'UNAUTHORIZED';
@@ -321,8 +334,26 @@ async function execute<T>(
     );
   }
 
-  // 401：先刷新一次再重放；刷新失败则抛 UNAUTHORIZED，由页面引导重新登录
-  if (response.status === 401 && allowRefresh && !path.startsWith('/auth/refresh')) {
+  /**
+   * 401：先刷新一次再重放；刷新失败则抛 UNAUTHORIZED，由页面引导重新登录。
+   *
+   * ⚠️ **必须豁免所有认证端点，不只是 /auth/refresh（P1-11）。**
+   *
+   *   早期只豁免 `/auth/refresh`。后果：
+   *     1. 登录输错密码 → 后端返回 401（`INVALID_CREDENTIALS`）
+   *        → 这里误判为"access token 过期" → 调 `refreshSession()`
+   *        → 若浏览器还残留旧账号的 refresh cookie，**会静默续期上一个账号**
+   *          并重放登录请求，最终把"邮箱或密码不正确"覆盖成"登录状态已失效"
+   *     2. 注册时邮箱已存在返回 401/409 同样被误处理
+   *
+   *   这些端点的 401 语义是"凭据不对"，与"会话过期"是两回事，
+   *   不能走续期逻辑。
+   */
+  if (
+    response.status === 401 &&
+    allowRefresh &&
+    !AUTH_ENDPOINTS.some((authPath) => path.startsWith(authPath))
+  ) {
     const refreshed = await refreshSession();
     if (refreshed) return execute<T>(path, options, false);
     throw new ApiError(401, UNAUTHORIZED_CODE, '登录状态已失效，请重新登录');
