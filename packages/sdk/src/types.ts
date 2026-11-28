@@ -1,14 +1,71 @@
-import type { KnowledgeBase, Project, SseEvent } from '@orbit/contracts';
-
 /**
  * SDK 的对外类型。
  *
- * 大部分直接复用 @orbit/contracts 的推断结果；
- * 这里只定义 contracts 里没有的「SDK 特有形态」
- * （流句柄、上传结果、命令结果）。
+ * ── 为什么这些类型在 SDK 内**本地定义**，而不是从 @orbit/contracts re-export ──
+ *
+ *   SDK 要发布给外部使用，产物的 `.d.ts` 必须**自包含**。
+ *   而 tarball 里 `@orbit/contracts` 声明为 `workspace:*`，
+ *   外部 npm 无法解析（`EUNSUPPORTEDPROTOCOL`），消费方装不上它。
+ *
+ *   于是只要 d.ts 里出现 `from '@orbit/contracts'`，消费方的 tsc 就会
+ *   `TS2307: Cannot find module` —— **TypeScript 用户完全拿不到类型**。
+ *
+ *   试过但无效的方案（都只影响 JS 产物，不改 d.ts 的 import 语句）：
+ *     - `external: ['@orbit/contracts']`
+ *     - `external: []` / `noExternal: ['@orbit/contracts']`
+ *     - `dts: { resolve: true }`（需要额外安装 api-extractor，且会静默不产出 d.ts）
+ *
+ *   所以改为本地定义结构相同的类型。
+ *   一致性由 `types.test.ts` 的类型级断言保证：
+ *   如果 contracts 里加了字段而这里忘了同步，tsc 会直接报错。
+ *
+ * 运行时仍然**零依赖**：SDK 源码里对 contracts 的引用全是 `import type`，
+ * 编译后完全擦除。
  */
 
-export type { KnowledgeBase, Project, SseEvent };
+/** 与 contracts 的 `Project` 结构一致（见 types.test.ts 的类型断言） */
+export interface Project {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  status: 'ACTIVE' | 'ARCHIVED';
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 与 contracts 的 `KnowledgeBase` 结构一致 */
+export interface KnowledgeBase {
+  id: string;
+  name: string;
+  description: string | null;
+  embeddingModel: string;
+  dimensions: number;
+  chunkSize: number;
+  chunkOverlap: number;
+  documentCount?: number;
+  chunkCount?: number;
+  createdAt: string;
+}
+
+/** 与 contracts 的 `SseEvent` 结构一致（discriminated union） */
+export type SseEvent =
+  | { type: 'start'; runId: string; messageId: string }
+  | { type: 'token'; delta: string }
+  | {
+      type: 'citations';
+      citations: Array<{
+        chunkId: string;
+        documentId: string;
+        documentName: string;
+        page: number | null;
+        score: number;
+        snippet: string;
+      }>;
+    }
+  | { type: 'usage'; inputTokens: number; outputTokens: number }
+  | { type: 'error'; code: string; message: string }
+  | { type: 'done' };
 
 export interface DocumentDto {
   id: string;

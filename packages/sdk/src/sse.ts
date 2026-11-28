@@ -1,4 +1,4 @@
-import type { SseEvent } from '@orbit/contracts';
+import type { SseEvent } from './types.js';
 
 /**
  * SSE 解析器。

@@ -33,10 +33,10 @@ describe('P1-6: 月租只在 ACTIVE 订阅时收取', () => {
      * 实测：tA 改成 TRIALING 仍然出 $49 账单。
      */
     const code = stripComments(billing);
-    expect(code).toMatch(
-      /chargesMonthlyFee = subscriptionStatus === 'ACTIVE'|subscription_status === 'ACTIVE'/,
-    );
-    expect(code).toMatch(/monthlyUsd = chargesMonthlyFee/);
+    expect(code).toMatch(/chargesMonthlyFee = subscriptionStatus === 'ACTIVE'/);
+    // 月费依赖这个布尔判断。格式化可能把它拆成两行，所以只锚定变量名与判断名。
+    expect(code).toMatch(/const monthlyUsd =/);
+    expect(code).toMatch(/chargesMonthlyFee && tenant\.monthly_usd !== null/);
   });
 });
 

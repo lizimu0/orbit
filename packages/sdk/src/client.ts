@@ -1,4 +1,3 @@
-import type { SseEvent } from '@orbit/contracts';
 import { HttpClient, OrbitApiError, type OrbitClientOptions } from './http.js';
 import { findBoundary, parseFrame } from './sse.js';
 import type {
@@ -9,6 +8,7 @@ import type {
   DocumentDto,
   KnowledgeBase,
   Project,
+  SseEvent,
   UploadResult,
 } from './types.js';
 

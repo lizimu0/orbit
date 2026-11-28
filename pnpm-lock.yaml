@@ -393,11 +393,10 @@ importers:
         version: 5.9.3
 
   packages/sdk:
-    dependencies:
+    devDependencies:
       '@orbit/contracts':
         specifier: workspace:*
         version: link:../contracts
-    devDependencies:
       '@types/node':
         specifier: ^22.18.0
         version: 22.20.6
