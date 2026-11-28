@@ -5,7 +5,22 @@
  *   - 平台级数据（plans / model_prices）由 prisma/sql/04_plans.sql 负责，这里不重复。
  *   - 演示租户用固定 slug `demo`，重复执行不会重复创建。
  *   - 所有跨租户写入走 withBypass，租户内写入走 withTenant。
+ *
+ * ⚠️ **生产环境默认拒绝执行（P2）。**
+ *
+ *   这个脚本会创建一个**已知密码**的账号（`demo@orbit.local` / `orbit-demo-2026`）
+ *   并授予它 OWNER。在 production 上误跑一次，就等于在公网留下一个
+ *   "用户名密码写在文档里"的入口 —— 而它看起来完全像一个正常租户。
+ *
+ *   这类事故的常见触发方式：
+ *     - 部署脚本里 `pnpm bootstrap` 没区分环境，生产也跑了
+ *     - 新同事按 README 的"初始化"步骤在线上执行了一遍
+ *     - CI 的某个 job 复用了本地 .env
+ *
+ *   所以默认拒绝，必须显式设置 `ALLOW_SEED_IN_PRODUCTION=yes` 才能继续。
+ *   这个变量名刻意写得"难受"一些 —— 它应该是需要停下来想一秒的操作。
  */
+
 import argon2 from 'argon2';
 import { prisma, withBypass, withTenant } from './index.js';
 
@@ -19,6 +34,21 @@ const DEMO = {
 };
 
 async function main(): Promise<void> {
+  /**
+   * ⚠️ 生产环境护栏（放在 main 开头，而不是模块顶层）。
+   *
+   *   写在模块顶层也能生效，但 import 会被提升 ——
+   *   读起来容易误以为"env 还没加载就检查了"。放在真正执行的位置最清晰。
+   */
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_SEED_IN_PRODUCTION !== 'yes') {
+    console.error(
+      '[seed] 拒绝在生产环境执行。\n' +
+        '       这会创建一个密码已知（orbit-demo-2026）的 OWNER 账号。\n' +
+        '       如果确实需要（例如搭建演示环境），设置 ALLOW_SEED_IN_PRODUCTION=yes 后重试。',
+    );
+    process.exit(1);
+  }
+
   console.log('[seed] start');
 
   const passwordHash = await argon2.hash(DEMO.ownerPassword, { type: argon2.argon2id });
