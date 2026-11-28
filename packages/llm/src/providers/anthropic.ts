@@ -22,6 +22,7 @@ import {
   type StreamChunk,
   type ToolCall,
 } from '../types.js';
+import { findSseBoundary, flushSseRemainder } from './sse.js';
 
 export interface AnthropicConfig {
   baseUrl?: string;
@@ -319,6 +320,96 @@ export class AnthropicProvider implements Provider {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    /**
+     * 从 `message_start` 捕获的输入 token。
+     *
+     * ⚠️ Anthropic 只在 **message_start** 事件里给 input_tokens，
+     * 后面的 message_delta 只有 output_tokens。
+     *
+     * 早期没处理 message_start，message_delta 里直接写死 `inputTokens: 0` ——
+     * **流式请求永久漏计全部输入 token**（含 RAG 上下文，往往是最贵的部分）。
+     * 非流式路径能拿到 usage，所以这个缺陷只在流式下存在，很容易漏测。
+     */
+    let inputTokens = 0;
+    let cachedInputTokens: number | undefined;
+
+    /**
+     * 解析一帧原始 SSE 文本，返回要向上游发出的增量（可能为空）。
+     *
+     * 抽成函数是为了让**主循环**与**EOF 残留帧**共用同一套解析逻辑：
+     * 之前 EOF 那段是单独写的，容易与主循环行为漂移。
+     */
+    type Emitted =
+      | { type: 'text'; delta: string }
+      | {
+          type: 'usage';
+          usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number };
+        }
+      | { type: 'finish'; reason: ReturnType<typeof normalizeStopReason> };
+
+    const parseFrame = (rawEvent: string): Emitted | null => {
+      let eventName = '';
+      let dataLine = '';
+      for (const line of rawEvent.split(/\r?\n/)) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        if (line.startsWith('data:')) dataLine = line.slice(5).trim();
+      }
+      if (!dataLine) return null;
+
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(dataLine) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+
+      if (eventName === 'message_start') {
+        // 输入 token 只在这里出现
+        const usage = (parsed.message as { usage?: Record<string, number> } | undefined)?.usage;
+        if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
+        if (typeof usage?.cache_read_input_tokens === 'number') {
+          cachedInputTokens = usage.cache_read_input_tokens;
+        }
+        return null;
+      }
+
+      if (eventName === 'content_block_delta') {
+        const delta = parsed.delta as { type?: string; text?: string } | undefined;
+        if (delta?.type === 'text_delta' && delta.text) {
+          return { type: 'text', delta: delta.text };
+        }
+        return null;
+      }
+
+      if (eventName === 'message_delta') {
+        const usage = parsed.usage as { output_tokens?: number } | undefined;
+        if (usage?.output_tokens !== undefined) {
+          return {
+            type: 'usage',
+            usage: {
+              inputTokens,
+              outputTokens: usage.output_tokens,
+              ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+            },
+          };
+        }
+        const stop = (parsed.delta as { stop_reason?: string } | undefined)?.stop_reason;
+        if (stop) return { type: 'finish', reason: normalizeStopReason(stop) };
+        return null;
+      }
+
+      if (eventName === 'error') {
+        const err = parsed.error as { message?: string } | undefined;
+        throw new ProviderError({
+          message: err?.message ?? 'Anthropic 流式错误',
+          kind: 'server',
+          provider: 'anthropic',
+          retryable: true,
+        });
+      }
+
+      return null;
+    };
 
     try {
       while (true) {
@@ -326,51 +417,36 @@ export class AnthropicProvider implements Provider {
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        let boundary = buffer.indexOf('\n\n');
-        while (boundary !== -1) {
-          const rawEvent = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          boundary = buffer.indexOf('\n\n');
+        /**
+         * ⚠️ 分隔符可能是 `\n\n` 也可能是 `\r\n\r\n`。
+         *
+         * Azure / ALB / Cloudflare / FastAPI 等中间层常把行尾改成 CRLF。
+         * 只找 `\n\n` 会一直缓冲到 EOF，然后**静默丢弃全部内容** ——
+         * 客户端看到空回答，却没有任何错误。
+         */
+        let boundary = findSseBoundary(buffer);
+        while (boundary) {
+          const rawEvent = buffer.slice(0, boundary.index);
+          buffer = buffer.slice(boundary.index + boundary.length);
+          boundary = findSseBoundary(buffer);
 
-          let eventName = '';
-          let dataLine = '';
-          for (const line of rawEvent.split('\n')) {
-            if (line.startsWith('event:')) eventName = line.slice(6).trim();
-            if (line.startsWith('data:')) dataLine = line.slice(5).trim();
-          }
-          if (!dataLine) continue;
-
-          let parsed: Record<string, unknown>;
-          try {
-            parsed = JSON.parse(dataLine) as Record<string, unknown>;
-          } catch {
-            continue;
-          }
-
-          if (eventName === 'content_block_delta') {
-            const delta = parsed.delta as { type?: string; text?: string } | undefined;
-            if (delta?.type === 'text_delta' && delta.text) {
-              yield { type: 'text', delta: delta.text };
-            }
-          } else if (eventName === 'message_delta') {
-            const usage = parsed.usage as { output_tokens?: number } | undefined;
-            if (usage?.output_tokens !== undefined) {
-              yield { type: 'usage', usage: { inputTokens: 0, outputTokens: usage.output_tokens } };
-            }
-            const stop = (parsed.delta as { stop_reason?: string } | undefined)?.stop_reason;
-            if (stop) yield { type: 'finish', reason: normalizeStopReason(stop) };
-          } else if (eventName === 'error') {
-            const err = parsed.error as { message?: string } | undefined;
-            throw new ProviderError({
-              message: err?.message ?? 'Anthropic 流式错误',
-              kind: 'server',
-              provider: 'anthropic',
-              retryable: true,
-            });
-          }
+          const emitted = parseFrame(rawEvent);
+          if (emitted) yield emitted;
         }
       }
     } finally {
+      /**
+       * ⚠️ EOF 时必须处理残留缓冲区。
+       *
+       * 有些代理不会在最后一帧后补空行，分隔符永远等不到 ——
+       * 剩余内容（往往就是最后一帧，含 usage）会被静默丢弃。
+       */
+      const remainder = flushSseRemainder(buffer);
+      if (remainder) {
+        const emitted = parseFrame(remainder);
+        if (emitted) yield emitted;
+      }
+      buffer = '';
       reader.releaseLock();
     }
   }

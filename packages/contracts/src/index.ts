@@ -321,6 +321,30 @@ export const API_KEY_SCOPES = [
   'documents:read',
   'documents:write',
   'knowledge-bases:read',
+  /**
+   * 知识库的写权限。
+   *
+   * ⚠️ 补这两个 scope 是因为 SDK 暴露了 create/delete：
+   *   `orbit.knowledgeBases.create()` / `.delete()`
+   * 早期只有 `knowledge-bases:read`，SDK 这两个方法**永远 403** ——
+   * 文档说能用，实际调不通。
+   *
+   * 创建/删除知识库是破坏性操作，单独成 scope 便于最小授权：
+   * 只需要读的 Key 不会被误授予写能力。
+   */
+  'knowledge-bases:write',
+  /**
+   * 项目的读写权限。
+   *
+   * 同理：SDK 的 `projects.list()` / `projects.create()` 早期 403。
+   *
+   * ⚠️ 注意与「项目级 Key」的区别：
+   *   项目级 Key（带 projectId）即使有 `projects:read`，
+   *   也只能看到自己那个项目；`projects:write` 不允许它创建新项目
+   *   （见 projects/routes.ts 的 handler）。
+   */
+  'projects:read',
+  'projects:write',
   'runs:read',
   'runs:write',
 ] as const;
@@ -337,6 +361,12 @@ export const API_KEY_SCOPE_DESCRIPTIONS: Record<
   'documents:read': { label: '读文档', description: '查看知识库内的文档列表' },
   'documents:write': { label: '写文档', description: '上传与删除文档' },
   'knowledge-bases:read': { label: '读知识库', description: '查看知识库列表与详情' },
+  'knowledge-bases:write': {
+    label: '写知识库',
+    description: '创建与删除知识库（破坏性，谨慎授予）',
+  },
+  'projects:read': { label: '读项目', description: '查看项目列表与详情' },
+  'projects:write': { label: '写项目', description: '创建与修改项目' },
   'runs:read': { label: '读运行', description: '查询 Agent 运行记录' },
   'runs:write': { label: '写运行', description: '发起 Agent 运行' },
 };

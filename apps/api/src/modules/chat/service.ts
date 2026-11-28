@@ -534,6 +534,40 @@ export async function* runChat(
   }
 
   // 无论成功失败都落库：已发生的成本必须记录
+  /**
+   * ⚠️ **断连/中断时 token 统计为 0，但不代表没消耗。**
+   *
+   *   供应商只在流的最后一帧（`[DONE]` 之前）上报 usage。
+   *   客户端在收到回答后立刻断开 → controller.abort() → 那一帧永远读不到
+   *   → inputTokens = outputTokens = 0。
+   *
+   *   早期直接拿 0 去记账：`if (inputTokens > 0)` 判断失败 → **完全不记账**，
+   *   也不扣配额。用户可以无限免费调用（拿到回答就断连）。
+   *
+   * 现在：发了内容但 usage 为 0 时，按已发出的文本估算并计费。
+   * 估算偏高比漏计安全 —— 漏计是收入损失，偏高只是多收一点。
+   */
+  const hasOutput = text.trim().length > 0;
+  const usageMissing = inputTokens === 0 && outputTokens === 0;
+  if (hasOutput && usageMissing) {
+    // 输出 token 按实际发出的文本估算
+    outputTokens = estimateTokens(text);
+    /**
+     * 输入侧按**已知的提示词与检索上下文**估算。
+     *
+     * PreparedContext 只暴露 systemPrompt + citations，没有原始 user 文本，
+     * 所以这里估算的是「系统提示 + 引用片段」——
+     * 会略低于真实输入（少了用户消息本身），但足以避免"完全不记账"。
+     * 宁可低估也不漏计：后续若能拿到 usage，真实值会覆盖估算。
+     */
+    const citationsText = prepared.citations.map((c) => c.snippet).join('\n');
+    inputTokens = estimateTokens(prepared.systemPrompt) + estimateTokens(citationsText);
+    logger.warn(
+      { runId, inputTokens, outputTokens, aborted },
+      '供应商未上报 usage（流被中断），已按估算计费',
+    );
+  }
+
   try {
     await persistAssistantTurn({
       tenantId: ctx.tenantId,

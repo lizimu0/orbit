@@ -131,7 +131,29 @@ function isBlockedIpv6(ip: string): string | null {
   if (/^f[cd][0-9a-f]{2}:/.test(normalized)) return 'IPv6 唯一本地地址 (fc00::/7)';
   // fe80::/10
   if (/^fe[89ab][0-9a-f]:/.test(normalized)) return 'IPv6 链路本地 (fe80::/10)';
-  if (!/^[23][a-f\d]{3}:/.test(normalized) || /^2002:|^2001:(?:db8:|:)/.test(normalized)) {
+
+  /**
+   * 特殊用途的 2001::/32 段（含 Teredo）必须拦截。
+   *
+   * ⚠️ Teredo 地址的**压缩形式**是 `2001:0:...`（注意 `0` 不是 `:`）。
+   *
+   *   早期正则只写 `^2001:(?:db8:|:)`，漏掉了压缩后中间的 `0`：
+   *     2001:0:4136:e378:8000:63bf:3fff:fdd2  →  实测被放行
+   *   而 Teredo 地址的后 32 位是**混淆过的 IPv4**，
+   *   攻击者可借此指向 169.254.169.254 或内网地址。
+   *
+   * 拦截范围：
+   *   - `2001:0:`  → Teredo（2001::/32）
+   *   - `2001:db8:` → 文档示例段
+   *   - `2001:2:` / `2001:10:` / `2001:20:` → 基准测试 / ORCHID
+   *   - `2001::`    → 直接写成双冒号的形式
+   */
+  if (/^2002:/.test(normalized)) return 'IPv6 6to4 地址 (2002::/16)';
+  if (/^2001:(?:0|2|10|20|db8|:)/.test(normalized)) {
+    return 'IPv6 特殊用途段 (2001::/32 等，含 Teredo)';
+  }
+
+  if (!/^[23][a-f\d]{3}:/.test(normalized)) {
     return 'IPv6 非公网地址';
   }
 

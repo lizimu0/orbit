@@ -25,11 +25,18 @@ describe('API_KEY_SCOPES：单一来源', () => {
   it('枚举值符合预期（变更须有意识）', () => {
     // 这个断言的作用是「变更可见」：如果有人新增 scope，
     // 必须同时更新这里，从而在 code review 中被注意到。
+    //
+    // 2026-11-28 新增三项（P0-7）：SDK 暴露了 projects.create / projects.list /
+    // knowledgeBases.create / knowledgeBases.delete，但枚举里没有对应 scope，
+    // 导致这 4 个方法**永远 403** —— 文档说能用，实际调不通。
     expect([...API_KEY_SCOPES]).toEqual([
       'chat:write',
       'documents:read',
       'documents:write',
       'knowledge-bases:read',
+      'knowledge-bases:write',
+      'projects:read',
+      'projects:write',
       'runs:read',
       'runs:write',
     ]);

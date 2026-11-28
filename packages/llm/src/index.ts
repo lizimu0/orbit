@@ -26,6 +26,7 @@ export {
   layeredCredentialResolver,
 } from './providers/index.js';
 export { OpenAiCompatProvider } from './providers/openai-compat.js';
+export { findSseBoundary, flushSseRemainder, type SseBoundary } from './providers/sse.js';
 export { DEFAULT_ROUTES } from './routes.js';
 export type {
   CallTelemetry,

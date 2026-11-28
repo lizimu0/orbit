@@ -112,7 +112,8 @@ export async function executeHttpTool(
 ): Promise<ToolExecutionResult> {
   const startedAt = Date.now();
   const fetchImpl = options.fetchImpl ?? fetch;
-  const method = config.method ?? 'GET';
+  // let：跨源 301/302/303 重定向需要按 RFC 降级为 GET
+  let method = config.method ?? 'GET';
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   const scope: Record<string, unknown> = { ...input.context, ...input.args };
@@ -224,6 +225,54 @@ export async function executeHttpTool(
         ...options,
         allowPrivateNetwork: false,
       });
+
+      /**
+       * ⚠️ **跨源重定向必须剥离凭证与 body。**
+       *
+       * 原始实现把 `headers` 原样带到下一跳：
+       *   - `Authorization` / `Cookie` / 自定义 API Key 头 → **泄露给第三方站点**
+       *   - POST 的 body 继续发给重定向目标 → 内部数据外泄
+       *
+       * 这与浏览器行为不一致，也是 OWASP 明确列出的风险：
+       * 攻击者只需让一个合法 URL 302 到自己的服务器，就能拿到调用方的全部凭据。
+       *
+       * 规则（按 Fetch 规范简化）：
+       *   1. 跨源 → 删除所有凭证类头
+       *   2. 301/302 且原方法为 POST → 降级为 GET（浏览器同款行为）
+       *      303 → 一律 GET
+       *      307/308 → 保持方法与 body
+       */
+      const prevOrigin = new URL(currentUrl).origin;
+      const nextOrigin = nextVetted.url.origin;
+      if (prevOrigin !== nextOrigin) {
+        for (const key of Object.keys(headers)) {
+          const lower = key.toLowerCase();
+          if (
+            lower === 'authorization' ||
+            lower === 'cookie' ||
+            lower === 'proxy-authorization' ||
+            lower.startsWith('x-api-key') ||
+            lower.includes('token') ||
+            lower.includes('secret')
+          ) {
+            delete headers[key];
+          }
+        }
+      }
+
+      // 方法/body 转换（无 3xx 时不变）
+      const status = hopResponse.status;
+      const shouldDowngradeToGet =
+        status === 303 || ((status === 301 || status === 302) && method.toUpperCase() === 'POST');
+      if (shouldDowngradeToGet) {
+        method = 'GET';
+        body = undefined;
+        // GET 不应再带 content-type（会让某些服务端困惑）
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === 'content-type') delete headers[key];
+        }
+      }
+
       currentUrl = nextVetted.url.toString();
       resolvedIps = [...resolvedIps, ...nextVetted.resolvedIps];
     } catch (error) {
@@ -239,6 +288,14 @@ export async function executeHttpTool(
             ? `重定向目标被拒绝：${error.message}（${error.code}）`
             : `重定向目标非法：${String(error)}`,
       };
+    } finally {
+      /**
+       * ⚠️ 必须关闭上一跳的响应体。
+       *
+       * `redirect: 'manual'` 下 3xx 响应也带 body（通常是错误页），
+       * 不 cancel 会一直占着连接/socket —— 重定向链一长就可能耗尽连接池。
+       */
+      await hopResponse.body?.cancel().catch(() => undefined);
     }
   }
 

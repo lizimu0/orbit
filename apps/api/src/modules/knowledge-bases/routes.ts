@@ -14,7 +14,7 @@ import {
   resolveApiKeyProject,
   skipIfApiKey,
 } from '../../middleware/auth.js';
-import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
+import { requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 
 /**
  * 知识库 CRUD。
@@ -139,7 +139,11 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
   router.post(
     '/knowledge-bases',
     {
-      preHandler: [authenticate, resolveTenant, requireTenantWrite],
+      preHandler: [
+        authenticate,
+        skipIfApiKey(resolveTenant),
+        requireScope('knowledge-bases:write'),
+      ],
       schema: {
         tags: ['knowledge-bases'],
         summary: '创建知识库',
@@ -279,7 +283,17 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
   router.delete(
     '/knowledge-bases/:knowledgeBaseId',
     {
-      preHandler: [authenticate, resolveTenant, requireTenantWrite],
+      /**
+       * API Key 也允许删除（SDK 的 `knowledgeBases.delete()` 走这条）。
+       *
+       * 删除是破坏性操作，所以单独用 `knowledge-bases:write` scope ——
+       * 只有 read 的 Key 无法删除。
+       */
+      preHandler: [
+        authenticate,
+        skipIfApiKey(resolveTenant),
+        requireScope('knowledge-bases:write'),
+      ],
       schema: {
         tags: ['knowledge-bases'],
         summary: '删除知识库',
