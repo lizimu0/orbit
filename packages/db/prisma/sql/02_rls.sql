@@ -109,3 +109,23 @@ DROP TRIGGER IF EXISTS usage_events_append_only ON usage_events;
 CREATE TRIGGER usage_events_append_only
   BEFORE UPDATE OR DELETE ON usage_events
   FOR EACH ROW EXECUTE FUNCTION app.reject_mutation();
+
+-- 平台审计同样必须只追加。
+--
+-- 这张表记录的是**跨租户的管理操作**（停用租户、授予管理员、改套餐），
+-- 是绕过 RLS 之后唯一的追责依据。如果管理员能篡改或删除自己的操作记录，
+-- 审计就失去了意义 —— 而这恰恰是权限最高的人最想抹掉的痕迹。
+--
+-- ⚠️ 用 DO 块包住：platform_audit_logs 是后来新增的表，
+--    更早的部署在跑本文件时可能还没有它（sql:apply 是幂等重放，
+--    顺序上 02 早于迁移）。表不存在时跳过，不让整个脚本失败。
+DO $$
+BEGIN
+  IF to_regclass('public.platform_audit_logs') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS platform_audit_logs_append_only ON platform_audit_logs;
+    CREATE TRIGGER platform_audit_logs_append_only
+      BEFORE UPDATE OR DELETE ON platform_audit_logs
+      FOR EACH ROW EXECUTE FUNCTION app.reject_mutation();
+  END IF;
+END
+$$;

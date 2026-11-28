@@ -148,11 +148,21 @@ LIMIT $4
  * 剩下的就是实词，交给 ILIKE 做子串匹配（中文里「密钥」能命中「API 密钥管理」）。
  */
 export function extractKeywords(query: string, maxKeywords = 8): string[] {
-  // 疑问词与语气词：去掉后剩下的才是检索意图
-  const STOP_WORDS = [
+  /**
+   * 可安全剥离的疑问短语。
+   *
+   * ⚠️ **只收多字短语，不收单字。**
+   *
+   * 单字（「是」「能」「否」「有」「会」）在中文里既是疑问成分也是实词成分：
+   *   - "是否可以退款" 剥掉「是」→ "否可以退款"（还把语义弄反了）
+   *   - "能否退款" 剥掉「能」→ "否退款"
+   * 无法靠规则可靠区分，所以一律保留 —— 留着只是多一个词，
+   * 剥错却会查到完全无关的内容。
+   */
+  const STOP_PHRASES = [
     '多长时间',
-    '多久',
     '什么时候',
+    '多久',
     '什么',
     '怎么',
     '如何',
@@ -160,39 +170,60 @@ export function extractKeywords(query: string, maxKeywords = 8): string[] {
     '为什么',
     '哪些',
     '哪个',
-    '是否',
-    '可以',
-    '能不能',
-    '能',
     '请问',
     '我想',
     '想知道',
     '知道',
     '帮我',
     '查询',
-    '吗',
-    '呢',
-    '吧',
   ];
+
+  /** 语气词：只在**末尾**剥（"…吗/呢/吧"），剥掉不影响语义 */
+  const TRAILING_PARTICLES = ['吗', '呢', '吧', '啊', '呀'];
 
   const normalized = query
     .replace(/[，。？！、；：""''（）【】《》,.?!;:()[\]<>]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
-  const segments = normalized
-    .split(' ')
-    .flatMap((part) => part.split(/(?:的|了|着|过|和|与|及|或|是|有|会|要|在|对|从|把|被)/))
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 2);
+  /**
+   * 切分：只按**空白与标点**切，不按虚词切。
+   *
+   * 早期按 `的|了|是|有|会|…` 二次切分，会把
+   * "是否可以退款" 切成 "是否" + "可以" + "退款"（还算合理），
+   * 但也会把 "所有权限" 切成 "所"+"权限"、把 "会员" 之外的东西切坏。
+   * 中文虚词做分隔符太容易误伤，交给 ILIKE 子串匹配即可。
+   */
+  const segments = normalized.split(' ').filter((s) => s.trim().length >= 2);
 
   const words: string[] = [];
   for (const seg of segments) {
-    let cleaned = seg;
-    for (const stop of STOP_WORDS) {
-      cleaned = cleaned.replaceAll(stop, '');
+    let cleaned = seg.trim();
+
+    // 1) 末尾语气词
+    for (const p of TRAILING_PARTICLES) {
+      if (cleaned.length > p.length && cleaned.endsWith(p)) {
+        cleaned = cleaned.slice(0, -p.length).trim();
+      }
     }
-    cleaned = cleaned.trim();
+
+    // 2) 首尾的多字疑问短语（循环，处理 "请问…多久" 这类首尾都有）
+    let changed = true;
+    while (changed && cleaned.length >= 2) {
+      changed = false;
+      for (const stop of STOP_PHRASES) {
+        // 只有剥掉后仍剩 ≥2 字才剥，避免把整词剥空
+        if (cleaned.length > stop.length + 1 && cleaned.startsWith(stop)) {
+          cleaned = cleaned.slice(stop.length).trim();
+          changed = true;
+        }
+        if (cleaned.length > stop.length + 1 && cleaned.endsWith(stop)) {
+          cleaned = cleaned.slice(0, -stop.length).trim();
+          changed = true;
+        }
+      }
+    }
+
     if (cleaned.length < 2) continue;
 
     words.push(cleaned);
@@ -201,18 +232,19 @@ export function extractKeywords(query: string, maxKeywords = 8): string[] {
      * 长片段额外拆出**前缀片段**（不做滑动窗口）。
      *
      * 例：「密钥最多创建几个」整体在文档里不存在，但前缀
-     *     「密钥最多创建」「密钥最多」也不存在，
-     *     而「密钥」存在 —— 所以按 4/3/2 字逐步缩短前缀，保留能命中的最短有效片段。
+     *     「密钥最多创建」「密钥最多」也不存在，而「密钥」存在 ——
+     *     所以逐步缩短前缀，保留能在文档里命中的片段。
      *
      * 为什么只取前缀不取中间/后缀：
      *   「密钥最多创建几个」的语义重心在开头（密钥），中文问句通常「主题在前、疑问在后」。
      *   取中间会切出「最多创建」这类无意义的组合（实测毫无召回）。
      *
-     * 代价：会多几个词，但每个都是文档中可能真实存在的实词开头，
-     * 比早期滑动窗口的生造词可靠得多。
+     * ⚠️ **最短前缀仍要求 ≥3 字**。
+     *   2 字前缀太短，会切出「是否」「两步」「情况」这类泛词 ——
+     *   它们在几乎每个块里都出现，命中等于没命中，反而稀释排序权重。
      */
     if (cleaned.length > 4) {
-      for (const len of [6, 4, 3, 2]) {
+      for (const len of [6, 4, 3]) {
         if (len < cleaned.length) words.push(cleaned.slice(0, len));
       }
     }

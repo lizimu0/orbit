@@ -50,6 +50,32 @@ export function __clearPriceCache(): void {
 }
 
 /**
+ * 去掉模型标识里的 provider 前缀，得到价格表用的裸模型名。
+ *
+ * ── 为什么需要 ──
+ *
+ * `KnowledgeBase.embeddingModel` 存的是 `openai:text-embedding-3-small`
+ * 这种「provider:model」形式（建库时生成，便于展示"用了哪家的哪个模型"）。
+ * 而 `model_prices.model` 存的是裸名 `text-embedding-3-small`。
+ *
+ * 直接拿去查价格必然查不到 → `priced: false` → **成本记 0**。
+ * 实测：3361 个 embedding token 全部按零成本入账，平台白干。
+ *
+ * 兼容裸名（没有冒号时原样返回），所以历史数据与新建库都能定价。
+ */
+export function stripProviderPrefix(model: string): string {
+  const trimmed = model.trim();
+  const idx = trimmed.indexOf(':');
+  if (idx <= 0) return trimmed;
+  const prefix = trimmed.slice(0, idx);
+  // 只处理「合法 provider 名」形式的前缀，避免误伤模型名自带的冒号
+  // （如 "qwen:7b:latest" —— 前缀 qwen 合法但这里只切一层，结果 "7b:latest"
+  //  仍查不到价格，属于可接受的退化：宁可查不到，也不要错误匹配到别的模型）
+  if (!/^[a-z0-9_-]{1,20}$/i.test(prefix)) return trimmed;
+  return trimmed.slice(idx + 1);
+}
+
+/**
  * 查询某模型在指定时刻的价格。
  *
  * @param provider 供应商（如 'openai'）
@@ -71,7 +97,18 @@ export async function lookupPrice(
     return cached.value;
   }
 
-  const price = await queryPrice(String(provider).toUpperCase(), model, at);
+  /**
+   * 先按**原名**查（兼容历史上直接存裸名、或价格表里确实配了带前缀的名字），
+   * 查不到再去掉 provider 前缀重试。
+   *
+   * 顺序不能反：如果先剥前缀，而价格表里恰好存在一个同名的其他供应商模型，
+   * 就会把成本算到错误的模型上。先精确匹配更安全。
+   */
+  const bareModel = stripProviderPrefix(model);
+  let price = await queryPrice(String(provider).toUpperCase(), model, at);
+  if (!price && bareModel !== model) {
+    price = await queryPrice(String(provider).toUpperCase(), bareModel, at);
+  }
 
   cache.set(key, { value: price, expiresAt: Date.now() + CACHE_TTL_MS });
 

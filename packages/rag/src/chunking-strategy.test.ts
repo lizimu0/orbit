@@ -56,11 +56,35 @@ describe('resolveChunkStrategy', () => {
 });
 
 describe('extractKeywords', () => {
-  it('拆出实词，去掉疑问词', () => {
+  it('拆出实词；首尾疑问词被剥离', () => {
+    const kw = extractKeywords('请问怎么申请退款');
+    // 首「请问」+ 首「怎么」都被剥掉，剩下实词
+    expect(kw).toContain('申请退款');
+  });
+
+  it('⚠️ 不能删掉词中间的疑问词', () => {
+    // 「两步验证的动态码多久刷新」里「多久」在中间，
+    // 删掉会切断语义（"两步验证的动态码刷新" 已不是原意）。
+    // 早期用 replaceAll 会连中间一起删 —— 那是错的。
     const kw = extractKeywords('两步验证的动态码多久刷新');
-    expect(kw).toContain('两步验证');
-    // 「多久」是疑问词，不该作为检索词
-    expect(kw.join()).not.toContain('多久');
+    expect(kw.some((w) => w.includes('两步验证'))).toBe(true);
+  });
+
+  it('⚠️ 停用词剥离不能把语义反转', () => {
+    // 这是真实 bug：早期 replaceAll('是','') 把
+    // "是否可以退款" 变成 "否退款" —— 语义完全相反。
+    // 单字（是/能/否/有/会）一律不剥。
+    for (const q of ['是否可以退款', '能否退款']) {
+      const kw = extractKeywords(q);
+      expect(kw.join(), `「${q}」不能被改成含「否退款」的形式`).not.toMatch(/^否退款$/);
+      expect(kw.some((w) => w.includes('退款'))).toBe(true);
+    }
+  });
+
+  it('语气词只在末尾剥离', () => {
+    expect(extractKeywords('能退款吗')).toContain('能退款');
+    // 「吗」在中间时不动（虽然中文里少见，但规则要一致）
+    expect(extractKeywords('吗啡类药物')).toContain('吗啡类药物');
   });
 
   it('不做滑动窗口（不产生文档里不存在的生造词）', () => {

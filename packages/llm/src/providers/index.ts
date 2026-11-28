@@ -70,11 +70,42 @@ export function envCredentialResolver(source: NodeJS.ProcessEnv = process.env): 
           return t ? t : undefined;
         };
 
-        const apiKey = trim(source.EMBEDDING_API_KEY) ?? trim(source.OPENAI_API_KEY);
-        if (!apiKey) return null;
-        const baseUrl = trim(source.EMBEDDING_BASE_URL) ?? trim(source.OPENAI_BASE_URL);
-        if (!baseUrl) return null;
-        return { apiKey, baseUrl, label: 'platform:openai-embed' };
+        /**
+         * ⚠️ **key 与 baseUrl 必须成对回退，不能各自独立回退。**
+         *
+         * 反例（早期实现）：
+         *   apiKey  = EMBEDDING_API_KEY ?? OPENAI_API_KEY
+         *   baseUrl = EMBEDDING_BASE_URL ?? OPENAI_BASE_URL
+         *
+         * 如果只配了 `EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1`
+         * 而没配 `EMBEDDING_API_KEY`，就会把 **OpenAI 的密钥发给 SiliconFlow**。
+         * 这是一次真实的凭据泄露：对方拿到了能用的第三方 key，
+         * 而本方日志里看不出任何异常。
+         *
+         * 正确规则：
+         *   - 配了 EMBEDDING_BASE_URL → 必须同时配 EMBEDDING_API_KEY（否则直接失败）
+         *   - 完全没配 embedding 专用端点 → 才回退到 OPENAI_* 这一对
+         *
+         * 宁可明确报错，也不要把一家供应商的密钥发给另一家。
+         */
+        const embeddingBaseUrl = trim(source.EMBEDDING_BASE_URL);
+        const embeddingApiKey = trim(source.EMBEDDING_API_KEY);
+        const openaiBaseUrl = trim(source.OPENAI_BASE_URL);
+        const openaiApiKey = trim(source.OPENAI_API_KEY);
+
+        if (embeddingBaseUrl) {
+          // 用了专用端点：只接受专用 key，绝不回落
+          if (!embeddingApiKey) return null;
+          return {
+            apiKey: embeddingApiKey,
+            baseUrl: embeddingBaseUrl,
+            label: 'platform:openai-embed',
+          };
+        }
+
+        // 没配专用端点：整体回退到 OPENAI 这一对（key 与 url 同源）
+        if (!openaiApiKey || !openaiBaseUrl) return null;
+        return { apiKey: openaiApiKey, baseUrl: openaiBaseUrl, label: 'platform:openai-embed' };
       }
       case 'anthropic': {
         const apiKey = source.ANTHROPIC_API_KEY;

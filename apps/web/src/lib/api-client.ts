@@ -193,7 +193,13 @@ async function parseErrorResponse(response: Response): Promise<ApiError> {
 /** 并发请求共享同一次刷新，避免刷新风暴 */
 let refreshPromise: Promise<boolean> | null = null;
 
-async function refreshSession(): Promise<boolean> {
+/**
+ * 用 refresh cookie 换新的 access token。
+ *
+ * 导出供**服务端渲染失败后的客户端补救**使用：
+ * layout 的 getMe() 拿到 401 时，客户端组件会调它续期。
+ */
+export async function refreshSession(): Promise<boolean> {
   if (refreshPromise) return refreshPromise;
 
   const pending = (async () => {

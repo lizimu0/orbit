@@ -60,6 +60,41 @@ async function loadActorEmail(
   });
   return user?.email ?? null;
 }
+/** 审计游标：时间 + id，保证同一毫秒内多条记录也能正确翻页 */
+type AuditCursor = { at: Date; id: string };
+
+/**
+ * 解析游标 `<ISO>_<id>`。
+ *
+ * id 用下划线分隔可能自带下划线（cuid 里没有，但别依赖这点），
+ * 所以只按**最后一个下划线前**的时间部分解析：ISO 时间里没有下划线。
+ */
+function parseAuditCursor(cursor: string | undefined): AuditCursor | null {
+  if (!cursor) return null;
+  const sep = cursor.lastIndexOf('_');
+  if (sep <= 0) return null;
+  const at = new Date(cursor.slice(0, sep));
+  const id = cursor.slice(sep + 1);
+  if (Number.isNaN(at.getTime()) || !id) return null;
+  return { at, id };
+}
+
+/** 构造游标字符串 */
+function buildAuditCursor(at: Date, id: string): string {
+  return `${at.toISOString()}_${id}`;
+}
+
+/**
+ * 生成「严格早于游标」的 Prisma 条件。
+ *
+ * 与 `orderBy: [{ createdAt: 'desc' }, { id: 'desc' }]` 严格对应：
+ *   时间更早 → 全部要
+ *   时间相同但 id 更小 → 也要（同毫秒的剩余记录）
+ */
+function buildBeforeClause(cursor: AuditCursor): Array<Record<string, unknown>> {
+  return [{ createdAt: { lt: cursor.at } }, { createdAt: cursor.at, id: { lt: cursor.id } }];
+}
+
 /**
  * 跨租户审计的合并查询。
  *
@@ -116,19 +151,32 @@ async function queryMergedAuditLogs(
 }> {
   const { tenantId, action, platformOnly, limit, cursor } = params;
 
-  const cursorTime = cursor ? new Date(cursor) : null;
-  const before = cursorTime && !Number.isNaN(cursorTime.getTime()) ? cursorTime : null;
+  /**
+   * 游标：`<ISO时间>_<id>` 的复合键。
+   *
+   * ⚠️ **不能只用时间**。
+   *
+   * 早期用 `createdAt: { lt: before }`：同一毫秒内有多条记录时
+   * （批量操作、脚本循环、同一请求写多条），翻页会用最后一条的时间
+   * 再往前找，**同一毫秒的其余记录全部被跳过**。
+   * 表现是审计页"少了几条"，而且是静默丢失 —— 排查越权事件时最不能容忍。
+   *
+   * 复合游标的比较规则必须与排序规则一致：
+   *   排序 `createdAt DESC, id DESC`
+   *   翻页条件 `createdAt < t OR (createdAt = t AND id < id)`
+   */
+  const parsedCursor = parseAuditCursor(cursor);
 
   const tenantWhere = {
     ...(tenantId ? { tenantId } : {}),
     ...(action ? { action } : {}),
-    ...(before ? { createdAt: { lt: before } } : {}),
+    ...(parsedCursor ? { OR: buildBeforeClause(parsedCursor) } : {}),
   };
 
   const platformWhere = {
     ...(tenantId ? { targetTenantId: tenantId } : {}),
     ...(action ? { action } : {}),
-    ...(before ? { createdAt: { lt: before } } : {}),
+    ...(parsedCursor ? { OR: buildBeforeClause(parsedCursor) } : {}),
   };
 
   const [tenantTotal, platformTotal] = await Promise.all([
@@ -255,7 +303,8 @@ async function queryMergedAuditLogs(
       ip: row.ip,
       createdAt: row.createdAt.toISOString(),
     })),
-    nextCursor: page.length === limit && last ? last.createdAt.toISOString() : null,
+    // 复合游标：时间 + id。只用时间会漏掉同一毫秒的其余记录。
+    nextCursor: page.length === limit && last ? buildAuditCursor(last.createdAt, last.id) : null,
     total: tenantTotal + platformTotal,
   };
 }

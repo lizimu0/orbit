@@ -3,7 +3,8 @@ import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { AdminNav } from '@/components/admin/admin-nav';
-import { getMe } from '@/lib/session';
+import { SessionRefreshing } from '@/components/admin/session-refreshing';
+import { getSessionWithReason } from '@/lib/session-reason';
 
 export const metadata: Metadata = {
   title: {
@@ -31,7 +32,22 @@ export const metadata: Metadata = {
  * 前端校验可以被绕过，后端不能。
  */
 export default async function AdminLayout({ children }: { children: ReactNode }) {
-  const session = await getMe();
+  const { session, reason } = await getSessionWithReason();
+
+  /**
+   * ⚠️ **区分「未登录」与「只是 access token 过期」。**
+   *
+   * 早期一律 `redirect('/login')` —— 但 getMe 把三种情况都压成 null：
+   *   1. 真没登录
+   *   2. access 过期（refresh 还有效，本可静默续期）
+   *   3. 后端不可达
+   *
+   * 第 2 种被当成第 1 种处理，用户明明还能续期却被要求重新登录。
+   * 现在：只有 `unauthorized` 才跳登录；`expired` 交给客户端去换 token。
+   */
+  if (!session && reason === 'expired') {
+    return <SessionRefreshing />;
+  }
 
   if (!session) {
     redirect('/login?next=/admin');

@@ -47,23 +47,58 @@ export default function AdminTenantsPage() {
   const [q, setQ] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<AdminTenantSummary | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cursor, setCursor] = useState<string | null>(null);
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      setData(
-        await listTenants({
-          ...(status ? { status } : {}),
-          ...(planTier ? { planTier } : {}),
-          ...(q.trim() ? { q: q.trim() } : {}),
-          limit: 100,
-        }),
-      );
+      const result = await listTenants({
+        ...(status ? { status } : {}),
+        ...(planTier ? { planTier } : {}),
+        ...(q.trim() ? { q: q.trim() } : {}),
+        limit: 100,
+      });
+      setData({
+        items: result.items,
+        total: result.total,
+        summary: result.summary,
+      });
+      setCursor(result.nextCursor);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载租户列表失败'));
       setData(null);
     }
   }, [status, planTier, q]);
+
+  /** 追加下一页（游标分页）。租户多了以后，前 100 条之外的就找不到了。 */
+  const loadMore = async (): Promise<void> => {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const next = await listTenants({
+        ...(status ? { status } : {}),
+        ...(planTier ? { planTier } : {}),
+        ...(q.trim() ? { q: q.trim() } : {}),
+        limit: 100,
+        cursor,
+      });
+      setData((prev) =>
+        prev
+          ? {
+              items: [...prev.items, ...next.items],
+              total: next.total,
+              summary: next.summary,
+            }
+          : { items: next.items, total: next.total, summary: next.summary },
+      );
+      setCursor(next.nextCursor);
+    } catch (cause) {
+      toast.toast({ title: '加载失败', description: toErrorMessage(cause), variant: 'error' });
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -226,6 +261,21 @@ export default function AdminTenantsPage() {
             </li>
           ))}
         </ul>
+      )}
+
+      {/* 分页：租户超过 100 个时，后面的不能被静默隐藏 */}
+      {cursor && (
+        <div className="flex justify-center pt-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loadingMore}
+            onClick={() => void loadMore()}
+          >
+            {loadingMore ? <Spinner className="mr-2 size-4" /> : null}
+            加载更多
+          </Button>
+        </div>
       )}
 
       {/* 停用确认 */}

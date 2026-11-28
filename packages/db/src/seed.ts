@@ -63,7 +63,20 @@ async function main(): Promise<void> {
    * —— 宁可多一步操作，也不能默认留一个公开口令的后门。
    */
   const platformAdminEmail = process.env.PLATFORM_ADMIN_EMAIL?.trim().toLowerCase();
-  const isFirstPlatformAdmin = Boolean(platformAdminEmail);
+
+  /**
+   * ⚠️ 只有**指定的就是 demo 账号**时才提升它。
+   *
+   * 早期写成 `Boolean(platformAdminEmail)` —— 只要有值就提升 demo。
+   * 后果：运维填 `PLATFORM_ADMIN_EMAIL=ceo@company.com` 时，
+   * 被提升的却是密码公开的 `demo@orbit.local`，而真正的 ceo 账号
+   * 什么也没发生。这比"不提升"更危险：运维以为配好了，
+   * 实际留下一个公开口令的后门管理员。
+   *
+   * 现在：邮箱不等于 demo 时不提升 demo，改为提示手工授予。
+   */
+  const isDemoAccountTargeted =
+    platformAdminEmail !== undefined && platformAdminEmail === DEMO.ownerEmail.toLowerCase();
 
   const user = await withBypass(async (tx) =>
     tx.user.upsert({
@@ -75,14 +88,14 @@ async function main(): Promise<void> {
         passwordHash,
         emailVerifiedAt: new Date(),
         locale: 'zh-CN',
-        // 只有显式指定 PLATFORM_ADMIN_EMAIL 时才提升
-        isPlatformAdmin: isFirstPlatformAdmin,
+        // 只有明确把 demo 账号指定为管理员时才提升
+        isPlatformAdmin: isDemoAccountTargeted,
       },
     }),
   );
 
-  // 旧部署升级：已存在但不是管理员时补设
-  if (isFirstPlatformAdmin && !user.isPlatformAdmin) {
+  // 旧部署升级：已有 demo 账号且它是指定目标时补设
+  if (isDemoAccountTargeted && !user.isPlatformAdmin) {
     await withBypass(async (tx) =>
       tx.user.update({
         where: { id: user.id },
@@ -91,11 +104,12 @@ async function main(): Promise<void> {
     );
   }
 
-  // 若指定了别的账号作为管理员，显式告知（不自动改别人的账号）
-  if (platformAdminEmail && platformAdminEmail !== DEMO.ownerEmail.toLowerCase()) {
+  // 指定的不是 demo 账号：**不碰 demo 的权限**，只提示如何授予真正的账号
+  if (platformAdminEmail && !isDemoAccountTargeted) {
     console.warn(
-      `[seed] PLATFORM_ADMIN_EMAIL=${platformAdminEmail}，但 seed 只创建 demo 账号。\n` +
-        `       请手工授予：UPDATE users SET is_platform_admin = true WHERE email = '${platformAdminEmail}';`,
+      `[seed] PLATFORM_ADMIN_EMAIL=${platformAdminEmail} 不是示例账号，seed 不会提升 demo 账号。\n` +
+        `       请先确保该用户已注册，然后执行：\n` +
+        `       UPDATE users SET is_platform_admin = true WHERE email = '${platformAdminEmail}';`,
     );
   }
 

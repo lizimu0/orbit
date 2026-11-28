@@ -174,6 +174,34 @@ export function chunkDocument(text: string, options: ChunkOptions = {}): Chunk[]
     }
     for (const section of sections) {
       const pieces = splitBySentences(section.body, chunkSize);
+
+      /**
+       * ⚠️ 只有标题、没有正文的 section 也必须产出 chunk。
+       *
+       * 早期只在 `pieces` 上循环 —— 空 body 得到空数组，整节被丢弃。
+       * 后果：一份**只有标题的 Markdown 大纲**（如目录页）会切出 0 个 chunk，
+       * 而入库流程要求 chunks.length > 0，于是上传直接失败：
+       *   「切分后没有得到任何片段」。
+       *
+       * 用户看到的是"上传失败"，很难联想到"因为我的文档只有标题"。
+       * 现在退化为「标题即内容」，至少能索引、能搜到。
+       */
+      if (pieces.length === 0) {
+        const fallback = section.headingMarkdownChain || section.heading;
+        if (fallback.trim().length > 0) {
+          raw.push({
+            content: fallback,
+            metadata: {
+              heading: section.heading,
+              ...(section.headingMarkdown ? { headingMarkdown: section.headingMarkdown } : {}),
+              ...(section.level ? { headingLevel: section.level } : {}),
+              headingOnly: true,
+            },
+          });
+        }
+        continue;
+      }
+
       for (const piece of pieces) {
         if (piece.trim().length === 0) continue;
         raw.push({

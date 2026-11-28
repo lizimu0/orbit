@@ -72,15 +72,38 @@ function readSnapshot(output: unknown): ResumeSnapshotShape | null {
  * 排查时还会因为 API 返回 200 而找不到任何错误线索。
  *
  * 抽成独立函数（而非内联在 handler 里）是为了控制路由的认知复杂度。
+ *
+ * ── jobId 为什么不能带 Date.now() ──
+ *
+ * 早期用 `run_${runId}_resume_${Date.now()}`，想避开「同一 run 多次挂起
+ * 会被固定 jobId 去重」的问题。但它引入了两个更糟的缺陷：
+ *
+ *   1. **同一毫秒内的两次请求会互相去重**：两次审批（或一次重试）
+ *      时间戳相同 → 第二个 job 被 BullMQ 当作重复任务丢弃。
+ *      而 run 状态已经是 QUEUED，于是永远卡住，没有任何错误。
+ *
+ *   2. **重试会重复执行**：如果第一次入队成功但响应超时，
+ *      客户端重试拿到新的时间戳 → 两个 job 都会执行 → 同一审批节点跑两遍
+ *      （重复计费、重复副作用）。
+ *
+ * 正确的 jobId 必须满足：
+ *   - 同一逻辑事件 → 同一个 id（重试幂等）
+ *   - 不同逻辑事件 → 不同 id（多次审批不互相覆盖）
+ *
+ * `approvalSeq` 由调用方从 run.output 里取（每次审批递增），
+ * 因此 `run_${runId}_resume_${approvalSeq}` 天然满足这两条。
  */
-async function enqueueResume(tenantId: string, runId: string, nextNodeId: string): Promise<void> {
+async function enqueueResume(
+  tenantId: string,
+  runId: string,
+  nextNodeId: string,
+  approvalSeq: number,
+): Promise<void> {
   try {
     await getQueue(QUEUE_NAMES.AGENT_RUN).add(
       'resume',
       { runId, tenantId, resumeFromNodeId: nextNodeId },
-      // jobId 带上时间戳：同一 run 可能多次挂起（多个 approval 节点），
-      // 用固定 jobId 会被 BullMQ 当作重复任务丢弃。
-      { jobId: `run_${runId}_resume_${Date.now()}` },
+      { jobId: `run_${runId}_resume_${approvalSeq}` },
     );
   } catch (error) {
     await withTenant(tenantId, async (tx) => {
@@ -203,6 +226,16 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
         }
 
         // 重新置为 QUEUED：worker 会从 resumeFromNodeId 继续
+        //
+        // approvalSeq：本次是该 run 的第几次审批（从 1 开始）。
+        // 用于生成稳定的 jobId —— 同一事件不同时间戳是错的（见 enqueueResume 说明），
+        // 但两次不同的审批必须得到不同的 id，否则第二次会被去重丢弃。
+        const previousSeq =
+          typeof (run.output as { approvalSeq?: unknown } | null)?.approvalSeq === 'number'
+            ? ((run.output as { approvalSeq: number }).approvalSeq ?? 0)
+            : 0;
+        const approvalSeq = previousSeq + 1;
+
         await tx.run.update({
           where: { id: runId },
           data: {
@@ -212,6 +245,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
             endedAt: null,
             output: {
               ...(run.output && typeof run.output === 'object' ? run.output : {}),
+              approvalSeq,
               approval: {
                 decision: 'approve',
                 by: userId,
@@ -222,7 +256,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
           },
         });
 
-        return { runId, status: 'QUEUED' as const, deduplicated: false, nextNodeId };
+        return { runId, status: 'QUEUED' as const, deduplicated: false, nextNodeId, approvalSeq };
       });
 
       // 入队在事务外：事务回滚时不该有任务发出
@@ -232,7 +266,8 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
         'nextNodeId' in result &&
         result.nextNodeId
       ) {
-        await enqueueResume(tenantId, runId, result.nextNodeId);
+        // approvalSeq 让 jobId 稳定（重试幂等）且能区分多次审批
+        await enqueueResume(tenantId, runId, result.nextNodeId, result.approvalSeq);
       }
 
       return { runId: result.runId, status: result.status, deduplicated: result.deduplicated };
