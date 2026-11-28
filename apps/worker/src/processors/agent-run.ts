@@ -174,6 +174,30 @@ async function executeRetrieve(
   const topK = typeof node.config?.topK === 'number' ? node.config.topK : 6;
   const r = getRetriever();
 
+  /**
+   * ⚠️ **查询向量必须在事务外算好（P1-7）。**
+   *
+   *   `embed` 是外部 HTTP 调用（最长 60s）。早期它在 withTenant 内部执行：
+   *     1. 等待期间占着一条数据库连接
+   *     2. 会撞上 withTenant 的 15s 事务超时
+   *     3. 并发几个节点就能占满连接池
+   *
+   *   放到事务外后，事务里只剩纯 SQL。
+   */
+  let queryVector: number[] | undefined;
+  try {
+    const embedResult = await getGateway().embed('embed', [query], {
+      dimensions: PLATFORM_EMBEDDING_DIMENSIONS,
+    });
+    queryVector = embedResult.embeddings[0];
+  } catch (error) {
+    // 向量算不出来不阻断：关键词路仍可返回结果
+    logger.warn(
+      { err: error instanceof Error ? error.message : String(error) },
+      '检索节点：查询向量计算失败，降级为关键词路',
+    );
+  }
+
   try {
     const chunks = await withTenant(context.tenantId, async (tx) =>
       r.retrieve({
@@ -181,6 +205,7 @@ async function executeRetrieve(
         knowledgeBaseIds: [knowledgeBaseId],
         query,
         topK,
+        ...(queryVector ? { queryVector } : {}),
         executor: prismaExecutor(tx as unknown as Parameters<typeof prismaExecutor>[0]),
       }),
     );

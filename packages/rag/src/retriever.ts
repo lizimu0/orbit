@@ -36,6 +36,26 @@ export interface RetrieveOptions {
   minScore?: number;
   /** 是否启用关键词路，默认 true */
   enableKeyword?: boolean;
+  /**
+   * 预先算好的查询向量。
+   *
+   * ⚠️ **强烈建议传入（P1-7）。**
+   *
+   *   不给的话 retriever 会在**事务内**调 `embedQuery` —— 那是一次外部 HTTP
+   *   调用（最长 60s），期间一直占着数据库连接，且会撞上 15s 的事务超时。
+   *   并发几个检索就能把连接池占满。
+   *
+   *   传入后，向量检索变成纯 SQL（无网络），事务时间可忽略。
+   */
+  queryVector?: number[];
+  /**
+   * 期望的查询向量维度（默认 1536，对应 ADR-013）。
+   *
+   * 允许覆盖的原因：
+   *   - 单测用 3 维假向量即可，不必构造 1536 个数字
+   *   - 将来换维度时这里跟着改，而不是在库里硬编码
+   */
+  expectedDimensions?: number;
   /** RRF 常数，默认 60（经验值，越大越平滑） */
   rrfK?: number;
 }

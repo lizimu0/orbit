@@ -48,6 +48,18 @@ function fakeExecutor(opts: ExecutorOptions): SearchExecutor & { calls: string[]
   return {
     calls,
     async query<T>(sql: string, params: unknown[]): Promise<T[]> {
+      /**
+       * SAVEPOINT 语句必须显式识别并返回空。
+       *
+       * 否则会落入下面的 `else` 被当成 keyword 查询，
+       * 把 keywordRows 当成 SAVEPOINT 的结果返回 —— 测试全乱。
+       * 真实 PostgreSQL 里这些都是控制语句，不返回行。
+       */
+      if (/^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT)/i.test(sql)) {
+        calls.push('savepoint');
+        return [] as unknown as T[];
+      }
+
       if (sql.includes('<=>')) {
         calls.push('vector');
         if (opts.vectorThrows) throw new Error('vector down');
@@ -71,8 +83,11 @@ function fakeExecutor(opts: ExecutorOptions): SearchExecutor & { calls: string[]
 
 const embed = async (): Promise<number[]> => [1, 0, 0];
 
+/** 测试用 3 维假向量：显式声明期望维度，避免构造 1536 个数字 */
+const TEST_DIMS = 3;
+
 function retriever(): DbRetriever {
-  return new DbRetriever({ embedQuery: embed });
+  return new DbRetriever({ embedQuery: embed, expectedDimensions: TEST_DIMS });
 }
 
 const base = {

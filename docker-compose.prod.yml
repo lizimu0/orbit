@@ -15,16 +15,30 @@ name: orbit-prod
 
 x-app-env: &app-env
   NODE_ENV: production
-  # ⚠️ 两个连接变量的语义必须分清（曾因写反导致生产无法启动）：
+  # ⚠️ 两个连接变量（与 .env.production.example 严格一致）：
   #
-  #   MIGRATION_DATABASE_URL  迁移账号：建表 / 装扩展 / 写 RLS 策略
-  #   DATABASE_URL            运行时账号：非特权角色（NOSUPERUSER NOBYPASSRLS）
+  #   MIGRATION_DATABASE_URL  迁移账号（owner，可 DDL）—— **只有 migrator 用**
+  #   DATABASE_URL            运行时账号（NOSUPERUSER NOBYPASSRLS）—— api/worker 用
   #
-  # api/worker 把 DATABASE_URL 用作 RUNTIME_DATABASE_URL 的值 ——
-  # 因为 Prisma 客户端只认 DATABASE_URL，代码在 packages/db/src/index.ts
-  # 会优先读 RUNTIME_DATABASE_URL，缺失时生产环境直接抛错。
-  DATABASE_URL: ${DATABASE_URL:?Set the runtime database URL}
-  RUNTIME_DATABASE_URL: ${DATABASE_URL:?Set the runtime database URL}
+  # ── 为什么必须分开 ──
+  #
+  #   PostgreSQL 的 RLS 对**表 owner 与超级用户不生效**。
+  #   api 若用 owner 连接，所有租户数据对它完全可见 ——
+  #   多租户隔离只剩应用层"自觉"过滤，一个查询写漏就是数据泄露。
+  #
+  # ── 早期版本的错误 ──
+  #
+  #   docs/08 曾把 DATABASE_URL 描述成"迁移账号"，而 compose 把它当运行时用 ——
+  #   两边**定义相反**。按文档填 .env.production 的人会把 owner 账号交给 api，
+  #   RLS 静默失效，且没有任何报错。
+  #
+  #   现在三处（文档 / compose / example）统一为：
+  #     DATABASE_URL = 运行时（非特权），MIGRATION_DATABASE_URL = 迁移
+  #
+  #   RUNTIME_DATABASE_URL 是代码读取的变量名（packages/db/src/index.ts），
+  #   它的值就是 DATABASE_URL —— 显式传一份是为了避开 Prisma 只认 DATABASE_URL 的限制。
+  DATABASE_URL: ${DATABASE_URL:?Set the runtime (non-privileged) database URL}
+  RUNTIME_DATABASE_URL: ${DATABASE_URL:?Set the runtime (non-privileged) database URL}
   REDIS_URL: ${REDIS_URL:-redis://redis:6379}
   API_URL: ${API_URL:?Set the public API URL}
   APP_URL: ${APP_URL:?Set the browser app URL}
@@ -79,8 +93,10 @@ services:
       dockerfile: Dockerfile
       target: migrator
     environment:
-      DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set the database migration URL}
-      RUNTIME_DATABASE_URL: ${DATABASE_URL:?Set the runtime database URL}
+      # 迁移服务用**迁移账号**（owner，需要 DDL 权限）
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set the migration (owner) database URL}
+      # sql:apply 会创建运行时角色并授权，需要知道运行时的连接串
+      RUNTIME_DATABASE_URL: ${DATABASE_URL:?Set the runtime (non-privileged) database URL}
     depends_on:
       postgres:
         condition: service_healthy

@@ -107,7 +107,7 @@ e2e/         浏览器 E2E 脚本
 **逻辑层面覆盖充分（573 单测 + 119 集成 + 32 浏览器 E2E），
 但运行时环境未验证。**
 
-首次部署前必读 → [`docs/09-delivery-status.md`](09-delivery-status.md)
+首次部署前必读 → [`docs/09-delivery-status.md`](docs/09-delivery-status.md)
 
 未验证项：
 
@@ -118,18 +118,18 @@ e2e/         浏览器 E2E 脚本
 
 ## 文档索引
 
-| 文档                                                        | 内容                                 |
-| ----------------------------------------------------------- | ------------------------------------ |
-| [01-vision](01-vision.md)                                   | 产品定位与目标用户                   |
-| [02-architecture](02-architecture.md)                       | 系统架构与关键流程                   |
-| [02b-adr](02b-adr.md)                                       | 13 条技术选型决策记录                |
-| [03-roadmap](03-roadmap.md)                                 | 里程碑规划                           |
-| [04-llm-gateway-and-rag](04-llm-gateway-and-rag.md)         | 模型网关与检索实现细节               |
-| [05-billing-and-metering](05-billing-and-metering.md)       | 计费模型与已知缺陷                   |
-| [06-security-and-compliance](06-security-and-compliance.md) | 威胁模型与防护                       |
-| [07-engineering-standards](07-engineering-standards.md)     | 代码规范与已知技术债                 |
-| [08-deployment](08-deployment.md)                           | 生产部署指南                         |
-| [09-delivery-status](09-delivery-status.md)                 | **交付状态：验证了什么、没验证什么** |
+| 文档                                                             | 内容                                 |
+| ---------------------------------------------------------------- | ------------------------------------ |
+| [01-vision](docs/01-vision.md)                                   | 产品定位与目标用户                   |
+| [02-architecture](docs/02-architecture.md)                       | 系统架构与关键流程                   |
+| [02b-adr](docs/02b-adr.md)                                       | 13 条技术选型决策记录                |
+| [03-roadmap](docs/03-roadmap.md)                                 | 里程碑规划                           |
+| [04-llm-gateway-and-rag](docs/04-llm-gateway-and-rag.md)         | 模型网关与检索实现细节               |
+| [05-billing-and-metering](docs/05-billing-and-metering.md)       | 计费模型与已知缺陷                   |
+| [06-security-and-compliance](docs/06-security-and-compliance.md) | 威胁模型与防护                       |
+| [07-engineering-standards](docs/07-engineering-standards.md)     | 代码规范与已知技术债                 |
+| [08-deployment](docs/08-deployment.md)                           | 生产部署指南                         |
+| [09-delivery-status](docs/09-delivery-status.md)                 | **交付状态：验证了什么、没验证什么** |
 
 ## 项目取舍
 

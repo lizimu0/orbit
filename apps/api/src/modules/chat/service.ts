@@ -180,6 +180,13 @@ async function prepareContext(params: {
   query: string;
   knowledgeBaseIds: string[];
   retriever: DbRetriever;
+  /**
+   * 查询向量的计算函数。
+   *
+   * ⚠️ 它是外部 HTTP 调用，必须由**事务外**的调用方执行（P1-7）。
+   * 不给则不走向量路（只剩关键词路），而不是把 HTTP 拉进事务。
+   */
+  embedQuery?: (text: string) => Promise<number[]>;
 }): Promise<PreparedContext> {
   const basePrompt = RAG_SYSTEM_PROMPT;
 
@@ -189,6 +196,30 @@ async function prepareContext(params: {
   }
 
   try {
+    /**
+     * ⚠️ **先在事务外算好查询向量（P1-7）。**
+     *
+     *   `embedQuery` 是外部 HTTP 调用（最长 60s）。早期它在租户事务**内部**执行：
+     *     1. 整个等待期间占着一条数据库连接
+     *     2. 会撞上 withTenant 的 15s 事务超时 → 检索直接失败
+     *     3. 并发几个检索就能占满连接池（容器内常见 5~9 条）
+     *
+     *   提到事务外后，事务里只剩纯 SQL（毫秒级）。
+     *   失败也不影响关键词路（向量是可选增强）。
+     */
+    let queryVector: number[] | undefined;
+    if (params.knowledgeBaseIds.length > 0 && params.query.trim().length > 0 && params.embedQuery) {
+      try {
+        queryVector = await params.embedQuery(params.query);
+      } catch (error) {
+        // 向量算不出来不阻断检索：关键词路仍可工作
+        logger.warn(
+          { err: error instanceof Error ? error.message : String(error) },
+          '查询向量计算失败，本次检索降级为关键词路',
+        );
+      }
+    }
+
     // 检索必须包在租户事务里：RLS 才会放行，且 set_config 的 hnsw.ef_search 才生效
     const chunks = await getTenantRunner()(params.tenantId, async (tx) => {
       const executor = prismaExecutor(tx as unknown as Parameters<typeof prismaExecutor>[0]);
@@ -197,6 +228,7 @@ async function prepareContext(params: {
         knowledgeBaseIds: params.knowledgeBaseIds,
         query: params.query,
         topK: RETRIEVAL_TOP_K,
+        ...(queryVector ? { queryVector } : {}),
         executor,
       });
     });
@@ -445,6 +477,20 @@ export async function* runChat(
     query: lastUserMessage.content,
     knowledgeBaseIds: input.knowledgeBaseIds,
     retriever,
+    /**
+     * 在**事务外**算查询向量（P1-7）。
+     * 这里已经是 prepareContext 内部，而它会在上面先 await 这个函数、
+     * 之后才进入 getTenantRunner() —— 顺序正确。
+     */
+    embedQuery: async (text: string) => {
+      const gw = gateway;
+      const result = await gw.embed('embed', [text], {
+        dimensions: PLATFORM_EMBEDDING_DIMENSIONS,
+      });
+      const vector = result.embeddings[0];
+      if (!vector) throw new Error('嵌入服务未返回向量');
+      return vector;
+    },
   });
 
   // 先建 run 记录，才能把 message 与 usage 关联起来

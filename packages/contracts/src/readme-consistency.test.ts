@@ -111,14 +111,31 @@ describe('README：数字与实际情况一致', () => {
 describe('README：文档链接有效性', () => {
   it('引用的所有 docs/*.md 文件都存在', () => {
     const { existsSync } = require('node:fs') as typeof import('node:fs');
-    const links = [...readme.matchAll(/\]\((\d+[a-z]?-[a-z-]+\.md)\)/g)]
+
+    /**
+     * ⚠️ **链接必须自己带 `docs/` 前缀。**
+     *
+     * 早期这里用 `/\]\((\d+[a-z]?-[a-z-]+\.md)\)/` 匹配，然后拼上 `docs/` 再检查
+     *（`existsSync(join(repoRoot, 'docs', link))`）—— 等于**测试自己替 README 补了前缀**，
+     * 于是 README 里 11 个缺 `docs/` 的坏链接全部"通过"。
+     *
+     * GitHub 上点击那些链接是 404 —— 测试却报绿，这比没有测试更糟。
+     *
+     * 现在：先断言链接字面包含 `docs/`，再检查文件真实存在。
+     */
+    const links = [...readme.matchAll(/\]\((docs\/[a-z0-9-]+\.md)\)/g)]
       .map((m) => m[1])
       .filter((link): link is string => typeof link === 'string');
 
-    expect(links.length, 'README 应有文档索引链接').toBeGreaterThanOrEqual(8);
+    expect(links.length, 'README 应有带 docs/ 前缀的文档索引链接').toBeGreaterThanOrEqual(8);
 
     for (const link of links) {
-      expect(existsSync(join(repoRoot, 'docs', link)), `引用的文档不存在：docs/${link}`).toBe(true);
+      // link 形如 docs/01-vision.md，相对仓库根解析
+      expect(existsSync(join(repoRoot, link)), `引用的文档不存在：${link}`).toBe(true);
     }
+
+    // 反向检查：不能有"看起来是文档索引但缺 docs/ 前缀"的链接
+    const naked = [...readme.matchAll(/\]\((\d+[a-z]?-[a-z-]+\.md)\)/g)].map((m) => m[1]);
+    expect(naked, `这些链接缺 docs/ 前缀（GitHub 上是 404）：${naked.join(', ')}`).toHaveLength(0);
   });
 });

@@ -58,6 +58,13 @@ export interface DbRetrieverOptions {
   enableTrigram?: boolean;
   /** 向量相似度下限，低于此值丢弃，默认 0 */
   minVectorScore?: number;
+  /**
+   * 期望的查询向量维度（默认 1536，对应 ADR-013）。
+   *
+   * 允许覆盖的原因：单测用 3 维假向量就够，不必构造 1536 个数字；
+   * 将来换维度时改这里，而不是在 rag 包里硬编码业务常量。
+   */
+  expectedDimensions?: number;
 }
 
 const DEFAULT_PER_ROUTE = 30;
@@ -115,10 +122,69 @@ export class DbRetriever implements Retriever {
 
     const routes: Array<{ chunks: RetrievedChunk[]; weight?: number }> = [];
 
+    /**
+     * ⚠️ **每条路必须用 SAVEPOINT 隔离（P1-7）。**
+     *
+     *   JavaScript 的 try/catch 救不了 PostgreSQL 事务：
+     *   一条 SQL 报错后事务立即进入 `25P02 (current transaction is aborted)`，
+     *   **后续所有语句都会被拒** —— 包括本应降级生效的关键词路与 trigram 路。
+     *
+     *   实测场景：向量维度不匹配 → 向量路报错 → 事务中毒
+     *   → 关键词路与 trigram 路全部失败 → 检索返回空
+     *   → 用户看到"知识库没有相关内容"，而实际是三条路全废了。
+     *
+     *   SAVEPOINT 让失败的子事务可以回滚到该点，连接仍可用。
+     */
+    const runIsolated = async <T>(
+      label: string,
+      fn: () => Promise<T>,
+    ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> => {
+      const savepoint = `sp_${label}`;
+      try {
+        await executor.query(`SAVEPOINT ${savepoint}`, []);
+      } catch {
+        // executor 不支持 SAVEPOINT（如内存实现）：退化为直接执行
+        try {
+          return { ok: true, value: await fn() };
+        } catch (error) {
+          return { ok: false, error };
+        }
+      }
+      try {
+        const value = await fn();
+        await executor.query(`RELEASE SAVEPOINT ${savepoint}`, []).catch(() => undefined);
+        return { ok: true, value };
+      } catch (error) {
+        // 回滚到保存点：连接恢复可用，后续路仍能执行
+        await executor.query(`ROLLBACK TO SAVEPOINT ${savepoint}`, []).catch(() => undefined);
+        return { ok: false, error };
+      }
+    };
+
     // --- 向量路 ---
     if (shouldVectorSearch(query)) {
-      try {
-        const vector = await this.options.embedQuery(query);
+      const result = await runIsolated('vector', async () => {
+        /**
+         * 优先用调用方预计算的向量（见 RetrieveOptions.queryVector 的说明）。
+         * 只有在没传时才在这里调 embedQuery —— 那会把外部 HTTP 拉进事务。
+         */
+        const vector = options.queryVector ?? (await this.options.embedQuery(query));
+
+        /**
+         * 维度校验：与数据库 CHECK 约束同源（ADR-013 的 1536）。
+         *
+         * 可通过 `expectedDimensions` 覆盖（测试与未来换模型时用）。
+         * 默认值来自平台常量，**不在 rag 包里硬编码** —— 那会让
+         * 这个纯函数包依赖具体业务配置。
+         */
+        const expected = options.expectedDimensions ?? this.options.expectedDimensions ?? 1536;
+        if (vector.length !== expected) {
+          throw new Error(
+            `查询向量维度错误：期望 ${expected}，实际 ${vector.length}。` +
+              '检查 EMBEDDING_MODEL 是否与平台向量列一致。',
+          );
+        }
+
         const rows = await executor.query<SearchRow>(VECTOR_SEARCH_SQL, [
           tenantId,
           knowledgeBaseIds,
@@ -126,14 +192,17 @@ export class DbRetriever implements Retriever {
           perRouteLimit,
         ]);
         const minScore = options.minScore ?? this.options.minVectorScore ?? 0;
-        const chunks = rows.map(toChunk).filter((c) => (c.vectorScore ?? 0) >= minScore);
-        routes.push({ chunks });
-      } catch (error) {
+        return rows.map(toChunk).filter((c) => (c.vectorScore ?? 0) >= minScore);
+      });
+
+      if (result.ok) {
+        routes.push({ chunks: result.value });
+      } else {
         // 向量路失败不应该让整个检索崩掉：关键词路仍可返回结果。
         // 但要记录下来，否则会静默变成「只有关键词」的低质量检索。
         console.warn(
           '[rag] 向量检索失败，降级为纯关键词检索:',
-          error instanceof Error ? error.message : error,
+          result.error instanceof Error ? result.error.message : result.error,
         );
       }
     }
@@ -147,19 +216,23 @@ export class DbRetriever implements Retriever {
     // 结论：中文场景下 tsvector 路几乎只对「完整词条完全一致」有效，
     //       真正起作用的是下面的 trigram 兜底。英文则 tsvector 效果正常。
     if (options.enableKeyword !== false) {
-      try {
+      const keywordResult = await runIsolated('keyword', async () => {
         const rows = await executor.query<SearchRow>(KEYWORD_SEARCH_SQL, [
           tenantId,
           knowledgeBaseIds,
           query,
           perRouteLimit,
         ]);
-        if (rows.length > 0) routes.push({ chunks: rows.map(toChunk) });
-      } catch (error) {
+        return rows.map(toChunk);
+      });
+
+      if (keywordResult.ok) {
+        if (keywordResult.value.length > 0) routes.push({ chunks: keywordResult.value });
+      } else {
         // 记录而非静默：tsvector 路失败说明索引或 SQL 有问题，需要排查
         console.warn(
           '[rag] 关键词(tsvector)检索失败:',
-          error instanceof Error ? error.message : error,
+          keywordResult.error instanceof Error ? keywordResult.error.message : keywordResult.error,
         );
       }
 
@@ -171,21 +244,29 @@ export class DbRetriever implements Retriever {
       //   实测会导致中文检索静默退化为纯向量，而纯向量排序可能是错的。
       const keywords = extractKeywords(query);
       if (this.options.enableTrigram !== false && keywords.length > 0) {
-        try {
+        const trigramResult = await runIsolated('trigram', async () => {
           const rows = await executor.query<SearchRow>(TRIGRAM_SEARCH_SQL, [
             tenantId,
             knowledgeBaseIds,
             keywords,
             perRouteLimit,
           ]);
+          return rows.map(toChunk);
+        });
+
+        if (trigramResult.ok) {
           // 与 tsvector 路区分权重：子串匹配更粗，权重略低
-          if (rows.length > 0) routes.push({ chunks: rows.map(toChunk), weight: 0.8 });
-        } catch (error) {
+          if (trigramResult.value.length > 0) {
+            routes.push({ chunks: trigramResult.value, weight: 0.8 });
+          }
+        } else {
           // pg_trgm 扩展未安装时这里会失败。**必须记录**：
           // 一旦 trigram 不可用，中文检索会静默退化为纯向量检索，质量明显下降而不自知。
           console.warn(
             '[rag] trigram 检索不可用（可能缺少 pg_trgm 扩展），中文关键词召回将缺失:',
-            error instanceof Error ? error.message : error,
+            trigramResult.error instanceof Error
+              ? trigramResult.error.message
+              : trigramResult.error,
           );
         }
       }

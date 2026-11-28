@@ -39,15 +39,48 @@ function getConnection(): Redis {
 
 const queues = new Map<QueueName, Queue>();
 
+/**
+ * 各队列的重试策略。
+ *
+ * ⚠️ **不能一律 attempts: 3。**
+ *
+ *   `agent-run` 没有步骤检查点：重试会从图的开头重新执行，
+ *   前面已完成的 LLM / HTTP 调用**再扣一次费**，而且 persistStep
+ *   每次都用新的随机 id 生成 idempotencyKey，去重完全失效。
+ *
+ *   实测后果：一次 stalled 或落库瞬时失败 → 同一批步骤跑两遍 → 双倍账单。
+ *
+ *   在引入步骤检查点之前，agent-run 必须 attempts: 1（失败即 FAILED，
+ *   由用户决定是否重试）。
+ *
+ * 其他队列可以安全重试：
+ *   - document-ingest：先删旧 chunk 再写，幂等（代价是重新付 embedding 费，
+ *     但比"文档永远 FAILED"好）
+ *   - webhook-deliver：接收方按 idempotencyKey 去重（我们自己发的签名里没有，
+ *     但重投同一个 payload 是 webhook 的标准语义）
+ *   - usage-rollup / billing-run：聚合与出账都按自然月幂等
+ */
+const RETRY_POLICY: Record<QueueName, { attempts: number; backoffMs: number }> = {
+  'agent-run': { attempts: 1, backoffMs: 0 },
+  'document-ingest': { attempts: 3, backoffMs: 2_000 },
+  'webhook-deliver': { attempts: 5, backoffMs: 1_000 },
+  'usage-rollup': { attempts: 3, backoffMs: 5_000 },
+  'billing-run': { attempts: 3, backoffMs: 10_000 },
+};
+
 export function getQueue(name: QueueName): Queue {
   const existing = queues.get(name);
   if (existing) return existing;
 
+  const policy = RETRY_POLICY[name] ?? { attempts: 1, backoffMs: 0 };
+
   const created = new Queue(name, {
     connection: getConnection(),
     defaultJobOptions: {
-      attempts: 3,
-      backoff: { type: 'exponential', delay: 2_000 },
+      attempts: policy.attempts,
+      ...(policy.attempts > 1
+        ? { backoff: { type: 'exponential' as const, delay: policy.backoffMs } }
+        : {}),
       removeOnComplete: { count: 1_000, age: 24 * 3600 },
       removeOnFail: { count: 5_000, age: 7 * 24 * 3600 },
     },

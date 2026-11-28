@@ -62,16 +62,28 @@ cp .env.production.example .env.production
 
 填写两条指向**同一数据库、不同角色**的连接地址：
 
-| 变量                   | 使用的角色                                  | 用途                          |
-| ---------------------- | ------------------------------------------- | ----------------------------- |
-| `DATABASE_URL`         | 表 owner / 迁移账号（可建表、改 schema）    | `migrate deploy`、`sql:apply` |
-| `RUNTIME_DATABASE_URL` | **非特权角色**（`NOSUPERUSER NOBYPASSRLS`） | API 与 Worker 的运行时连接    |
+| 变量                     | 使用的角色                                  | 用途                          |
+| ------------------------ | ------------------------------------------- | ----------------------------- |
+| `MIGRATION_DATABASE_URL` | 表 owner / 迁移账号（可建表、改 schema）    | `migrate deploy`、`sql:apply` |
+| `DATABASE_URL`           | **非特权角色**（`NOSUPERUSER NOBYPASSRLS`） | API 与 Worker 的运行时连接    |
+
+> ⚠️ **这两个变量的语义曾经在文档与 `docker-compose.prod.yml` 里完全相反。**
+>
+> 早期文档把 `DATABASE_URL` 描述成「迁移账号」，而 compose 把它当运行时用。
+> 按文档填写 `.env.production` 的人，会把 **owner 账号交给 API** ——
+> RLS 静默失效，多租户隔离形同虚设，且**没有任何报错**。
+>
+> 现在三处（本文档 / `docker-compose.prod.yml` / `.env.production.example`）
+> 统一为上表的语义。改动这三个文件时必须同步检查彼此。
+
+代码侧：`packages/db/src/index.ts` 读 `RUNTIME_DATABASE_URL`（compose 里它的值等于
+`DATABASE_URL`），这样既能用非特权连接，又不受 Prisma 只认 `DATABASE_URL` 的限制。
 
 迁移账号负责建表、装扩展、写 RLS 策略，并在首次 `sql:apply` 时**自动创建运行时角色**并授权（见 `packages/db/src/runtime-role.ts`）。
 
-> ⚠️ **`RUNTIME_DATABASE_URL` 不是可选项。**
+> ⚠️ **`DATABASE_URL` 必须是非特权角色，这不是可选项。**
 >
-> PostgreSQL 的 RLS 对**表 owner 和超级用户不生效**。如果 API 直接用 `DATABASE_URL` 连接，
+> PostgreSQL 的 RLS 对**表 owner 和超级用户不生效**。如果 API 用 owner 连接，
 > 所有租户数据对应用完全可见——多租户隔离只剩应用层「自觉」加 `tenant_id` 过滤，
 > 一个查询写漏就是数据泄露。
 >
@@ -149,12 +161,17 @@ node scripts/smoke-test.mjs --api https://api.orbit.example.com
 # 完整检查（推荐：验证认证、业务链路、数据库结构）
 SMOKE_EMAIL=admin@yourcompany.com \
 SMOKE_PASSWORD='your-password' \
-DATABASE_URL='postgresql://orbit:xxx@postgres:5432/orbit' \
+# L3 要查 pg_class / pg_indexes 等系统表，用**迁移账号**（owner 有足够权限）
+DATABASE_URL='postgresql://orbit_admin:xxx@postgres:5432/orbit' \
 node scripts/smoke-test.mjs --api https://api.orbit.example.com
 ```
 
 > `SMOKE_EMAIL` 需要是**已注册**的账号。首次部署请先调 `/v1/auth/register` 创建。
 > L3 检查需要 `pg` 客户端（`pnpm add -D pg`）。
+>
+> 注意这里的 `DATABASE_URL` 与 compose 里的含义不同：compose 里它是**运行时**账号，
+> 而冒烟测试要读系统表与 RLS 属性，用**迁移账号**更合适。
+> 两者都指向同一个数据库，只是角色权限不同。
 
 ### 它检查什么
 

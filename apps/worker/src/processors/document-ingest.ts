@@ -75,6 +75,17 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
 
   log.info('document-ingest 开始');
 
+  /**
+   * 事务提交后的投递 ID 与外层日志字段。
+   *
+   * 必须在 try 外声明：投递发生在 try 之外（见下），
+   * 这样"通知入队失败"就不会被主 catch 当成"文档处理失败"
+   * 而把已 READY 的文档改成 FAILED（P1-8）。
+   */
+  let deliveryIds: string[] = [];
+  let chunkCountForLog = 0;
+  let totalTokensForLog = 0;
+
   // 1) 标记处理中（放在 withTenant 里，RLS 才会放行）
   const document = await withTenant(tenantId, async (tx) => {
     await tx.document.update({
@@ -210,8 +221,10 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
 
     // 5) 事务内替换 chunks（先删后写 = 幂等）
     const totalTokens = chunks.reduce((sum, chunk) => sum + chunk.tokenCount, 0);
+    chunkCountForLog = chunks.length;
+    totalTokensForLog = totalTokens;
 
-    const deliveryIds = await withTenant<string[]>(
+    const innerDeliveryIds = await withTenant<string[]>(
       tenantId,
       async (tx) => {
         await tx.documentChunk.deleteMany({ where: { documentId, tenantId } });
@@ -293,27 +306,48 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
       { timeoutMs: 300_000 },
     );
 
+    // 事务已提交：把投递 ID 交给 try 之外的代码
+    deliveryIds = innerDeliveryIds;
+
     // ⚠️ 入队必须在事务**提交之后**：
     // 在事务内入队会导致「事务回滚了但任务已发出」→ 投递一个不存在的事件。
-    for (const deliveryId of deliveryIds) {
-      await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
-        'deliver',
-        { deliveryId, tenantId },
-        { jobId: `wh_${deliveryId}` },
-      );
-    }
-    if (deliveryIds.length > 0) {
-      log.info({ deliveries: deliveryIds.length }, 'document.indexed 事件已入队投递');
-    }
-
-    log.info({ chunkCount: chunks.length, totalTokens }, 'document-ingest 完成');
+    //
+    // ⚠️⚠️ **但入队失败不能再触发 markFailed（P1-8）。**
+    //
+    //   早期这段在同一个 try 里：Redis 短暂抖动 → 抛错 → 外层 catch
+    //   把**已经成功索引（READY）的文档改成 FAILED**，
+    //   而且 BullMQ 重试会让整篇文档重新走一遍付费 embedding。
+    //
+    //   文档本身是成功的 —— 失败只是"通知没发出去"。
+    //   正确处理：记录并告警，不回滚文档状态，也不重试整个入库任务。
   } catch (error) {
+    // 只有真正影响文档可用性的错误才标记 FAILED
     const message = error instanceof Error ? error.message : String(error);
     log.error({ err: message }, 'document-ingest 失败');
     await markFailed(tenantId, documentId, message);
     // 重新抛出让 BullMQ 走重试；三次都失败后进入失败集合，控制台可手工重试
     throw error;
   }
+
+  // 到这里的文档已经是 READY：后续通知失败不影响它
+  for (const deliveryId of deliveryIds) {
+    await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
+      .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
+      .catch((error: unknown) => {
+        log.warn(
+          { deliveryId, err: error instanceof Error ? error.message : String(error) },
+          'document.indexed 投递入队失败（文档已 READY，不影响其可用性）',
+        );
+      });
+  }
+  if (deliveryIds.length > 0) {
+    log.info({ deliveries: deliveryIds.length }, 'document.indexed 事件已入队投递');
+  }
+
+  log.info(
+    { chunkCount: chunkCountForLog, totalTokens: totalTokensForLog },
+    'document-ingest 完成',
+  );
 }
 
 async function markFailed(tenantId: string, documentId: string, message: string): Promise<void> {
