@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { ForbiddenError } from '../../lib/errors.js';
+import { assertResourceQuota } from '../../lib/quota.js';
 import { authenticate, requireScope, skipIfApiKey } from '../../middleware/auth.js';
 import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 import {
@@ -92,6 +93,14 @@ export const projectRoutes: FastifyPluginAsync = async (app) => {
           reason: 'project_scoped_key',
         });
       }
+
+      /**
+       * ⚠️ 项目数校验（P0-3）。
+       *
+       * `Plan.limits.projects`（FREE 1 个 / PRO 10 个）此前从未被执行 ——
+       * 免费版可以建无限项目。这里在创建前拦。
+       */
+      await assertResourceQuota(tenantId, 'projects', 1);
 
       const project = await projects.createProject(tenantId, request.body);
       return reply.status(201).send(project);

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { AUDIT_ACTIONS } from '../../lib/audit.js';
 import { setTenantCookie } from '../../lib/cookies.js';
 import { AppError, NotFoundError } from '../../lib/errors.js';
+import { assertResourceQuota } from '../../lib/quota.js';
 import { authenticate, requireUserId } from '../../middleware/auth.js';
 
 /**
@@ -152,13 +153,30 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
             role: true,
             expiresAt: true,
             acceptedAt: true,
-            tenant: { select: { id: true, name: true, slug: true } },
+            tenant: { select: { id: true, name: true, slug: true, status: true } },
           },
         }),
       );
 
       if (!invitation) {
         throw new NotFoundError('邀请链接无效或已被撤销');
+      }
+
+      /**
+       * ⚠️ 租户必须处于 ACTIVE。
+       *
+       * 否则会出现荒谬场景：租户被平台停用（欠费/违规）后，
+       * 管理员之前发出去的邀请仍然可以接受 —— 新成员加入一个
+       * 已经不能使用的工作区，登录后才看到"已停用"。
+       *
+       * 这既是安全问题（停用应立即生效），也是体验问题。
+       */
+      if (invitation.tenant.status !== 'ACTIVE') {
+        throw new AppError(
+          'TENANT_INACTIVE',
+          '该工作区已停用，无法接受邀请。请联系工作区管理员或平台支持。',
+          403,
+        );
       }
 
       // ── 安全边界：邮箱必须匹配 ──
@@ -190,6 +208,26 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
       // 过期检查
       if (invitation.expiresAt.getTime() <= Date.now()) {
         throw new AppError('INVITATION_EXPIRED', '邀请已过期，请联系管理员重新发送', 410);
+      }
+
+      /**
+       * ⚠️ 席位校验（P0-3）：`Plan.limits.seats` 此前从未被执行 ——
+       * 一个 2 席位的免费套餐可以拉进无限成员。
+       *
+       * **必须在事务外调用**：assertResourceQuota 内部会开自己的 withTenant，
+       * 在已打开的事务里嵌套调用会**另占一条连接** ——
+       * 高并发下连接池耗尽即成死锁（与 P1-3 是同一类缺陷）。
+       *
+       * 只在"确实要新增成员"时检查：幂等分支（已是成员）不占新席位。
+       */
+      const alreadyMember = await withTenant(invitation.tenantId, async (tx) =>
+        tx.membership.findFirst({
+          where: { tenantId: invitation.tenantId, userId: user.id },
+          select: { id: true },
+        }),
+      );
+      if (!alreadyMember) {
+        await assertResourceQuota(invitation.tenantId, 'seats', 1);
       }
 
       // ── 接受：创建 membership + 标记 acceptedAt（同一事务）──

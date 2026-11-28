@@ -5,6 +5,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { getQueue } from '../../lib/queue.js';
+import { assertQuota } from '../../lib/quota.js';
 import {
   authenticate,
   requireScope,
@@ -12,6 +13,9 @@ import {
   skipIfApiKey,
 } from '../../middleware/auth.js';
 import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
+
+/** 一次 Agent 运行的保守 token 估算下限（用于配额前置校验） */
+const RUN_ESTIMATED_TOKENS = 2_000;
 
 /**
  * Agent 与运行管理。
@@ -423,6 +427,22 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
       const tenantId = requireTenantId(request);
       const input = request.body;
       const projectId = resolveApiKeyProject(request);
+
+      /**
+       * ⚠️ **Agent 链路必须自己校验配额。**
+       *
+       * 早期 `assertQuota` 只在 `POST /v1/chat` 调用 —— Agent 运行完全绕过配额：
+       *   - `runsPerMonth` 不检查 → 免费版可以无限发起运行
+       *   - `llmTokensPerMonth` 不检查 → 运行内部的 LLM 调用全部免费
+       *   - 单次运行可执行最多 100 步 LLM 调用，成本远超一次对话
+       *
+       * 限流代码把配额称作"第二道防线"，但 Agent 这条链路是第一道防线
+       * 都需要的地方 —— 这里不拦，后面没有任何地方会拦。
+       *
+       * 估算：一次运行至少消耗一次完整的提示词 + 预期输出，
+       * 用 2000 tokens 作为保守下限（实际通常更多，但宁可先放过小请求）。
+       */
+      await assertQuota(tenantId, RUN_ESTIMATED_TOKENS);
 
       const result = await withTenant(tenantId, async (tx) => {
         const agent = await tx.agent.findFirst({

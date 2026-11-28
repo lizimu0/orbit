@@ -87,14 +87,22 @@ function normalizePlanLimits(raw: unknown, fallback: QuotaLimits): QuotaLimits {
 export interface UsageSnapshot {
   periodStart: Date;
   periodEnd: Date;
-  /** 本期已用的 LLM token（输入 + 输出） */
+  /** 本期已用的 token（输入 + 输出 + 缓存 + 嵌入） */
   tokensUsed: number;
   /** 本期已用的运行次数 */
   runsUsed: number;
+  /** 当前持有的项目数（不含已删除） */
+  projectsUsed: number;
+  /** 知识库占用的字节数 */
+  kbBytesUsed: number;
+  /** 已用席位（ACTIVE 成员数） */
+  seatsUsed: number;
   limits: QuotaLimits;
-  /** 已用百分比（tokens），无限制时为 0 */
+  /** 已用百分比，无限制时为 0 */
   tokensPercent: number;
   runsPercent: number;
+  projectsPercent: number;
+  kbBytesPercent: number;
 }
 
 function isUnlimited(value: number): boolean {
@@ -167,19 +175,60 @@ export async function getUsageSnapshot(
       kbBytes: overrides.kbBytes ?? base.kbBytes,
     };
 
-    // 本月按类型聚合
-    const rows = await tx.usageDaily.groupBy({
-      by: ['kind'],
-      where: {
-        tenantId,
-        day: { gte: start, lt: end },
-      },
-      _sum: { quantity: true },
-    });
+    /**
+     * 用量聚合：**历史天用汇总表 + 当日用事实表**。
+     *
+     * ⚠️ 只查 `usage_daily` 会有 **1 小时的免费盲窗**。
+     *
+     *   `usage_daily` 由小时级 rollup 任务写入（每小时第 5 分钟跑）。
+     *   刚产生的用量在汇总前查不到 → 配额判断看到的是"更少的使用量"
+     *   → 用户在每小时的前 5 分钟（以及汇总延迟期间）可以超额使用而不被拦。
+     *
+     *   这不只是"晚一点扣费"：配额是硬限制，越过之后整月的额度就失效了。
+     *
+     * 做法：
+     *   - `day < 今天`：用 usage_daily（已汇总，便宜）
+     *   - `day = 今天`：用 usage_events（实时，准确）
+     *   两者相加即为本月真实用量。
+     */
+    const todayStart = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+
+    const [dailyRows, todayRows] = await Promise.all([
+      // 历史天：取汇总表（严格早于今天）
+      tx.usageDaily.groupBy({
+        by: ['kind'],
+        where: { tenantId, day: { gte: start, lt: todayStart } },
+        _sum: { quantity: true },
+      }),
+      // 今天：取事实表，避免等待 rollup
+      tx.usageEvent.groupBy({
+        by: ['kind'],
+        where: { tenantId, occurredAt: { gte: todayStart, lt: end } },
+        _sum: { quantity: true },
+      }),
+    ]);
+
+    /**
+     * token 口径包含三类：
+     *   - LLM_INPUT_TOKENS / LLM_OUTPUT_TOKENS：对话
+     *   - LLM_CACHED_TOKENS：命中缓存的输入（**占额度**，否则可刷缓存绕配额）
+     *   - EMBEDDING_TOKENS：向量化（同样消耗成本，必须计入）
+     *
+     * 早期只算前两类 —— 文档入库的 embedding 完全不占配额，
+     * 租户可以无限上传文档而不触发任何限制。
+     */
+    const TOKEN_KINDS = new Set([
+      'LLM_INPUT_TOKENS',
+      'LLM_OUTPUT_TOKENS',
+      'LLM_CACHED_TOKENS',
+      'EMBEDDING_TOKENS',
+    ]);
 
     let tokensUsed = 0;
-    for (const row of rows) {
-      if (row.kind === 'LLM_INPUT_TOKENS' || row.kind === 'LLM_OUTPUT_TOKENS') {
+    for (const row of [...dailyRows, ...todayRows]) {
+      if (TOKEN_KINDS.has(row.kind)) {
         tokensUsed += Number(row._sum.quantity ?? 0);
       }
     }
@@ -188,6 +237,37 @@ export async function getUsageSnapshot(
     const runsUsed = await tx.run.count({
       where: { tenantId, createdAt: { gte: start, lt: end } },
     });
+
+    /**
+     * 客观资源占用（不是"用量"，而是"当前持有量"）。
+     *
+     * 这三项此前**从未被执行**：`Plan.limits` 里配了 projects / kbBytes，
+     * 但没有任何代码读它们做校验 —— 免费版可以建无限项目、无限上传。
+     */
+    const [projectsUsed, kbBytesRows, membersUsed] = await Promise.all([
+      /**
+       * 项目数：ARCHIVED 也计入。
+       *
+       * 归档项目的数据仍然存在（可以恢复），所以它确实占用额度 ——
+       * 不计入的话，用户可以"归档"来无限绕过项目数上限。
+       */
+      tx.project.count({ where: { tenantId } }),
+      /**
+       * 知识库占用字节数。
+       *
+       * 用文档表的 size_bytes 求和，而不是查对象存储 ——
+       * 存储是外部依赖，配额校验不能依赖它可用；
+       * 且文档记录的 size_bytes 就是入库时写入的真实大小。
+       */
+      tx.document.aggregate({
+        where: { tenantId, status: { not: 'FAILED' } },
+        _sum: { sizeBytes: true },
+      }),
+      // 成员数（seats）：只数 ACTIVE 的成员
+      tx.membership.count({ where: { tenantId, status: 'ACTIVE' } }),
+    ]);
+
+    const kbBytesUsed = Number(kbBytesRows._sum.sizeBytes ?? 0);
 
     // ⚠️ 限额为 0 时必须特殊处理：`used / 0` 得到 Infinity 或 NaN。
     //    后者会让 JSON 序列化为 null，前端读 number 会崩；
@@ -204,9 +284,17 @@ export async function getUsageSnapshot(
       periodEnd: end,
       tokensUsed,
       runsUsed,
+      /** 当前持有的项目数（不含 DELETED） */
+      projectsUsed,
+      /** 知识库占用字节（所有未 FAILED 文档的 size_bytes 之和） */
+      kbBytesUsed,
+      /** ACTIVE 成员数 == 已用席位 */
+      seatsUsed: membersUsed,
       limits,
       tokensPercent,
       runsPercent,
+      projectsPercent: computePercent(projectsUsed, limits.projects),
+      kbBytesPercent: computePercent(kbBytesUsed, limits.kbBytes),
     };
   });
 }
@@ -266,6 +354,93 @@ export async function assertQuota(
       },
     );
   }
+}
+
+/**
+ * 资源限额守卫：项目数 / 知识库字节数 / 席位。
+ *
+ * ── 为什么必须单独实现 ──
+ *
+ *   `Plan.limits` 里早就配了 `projects` 与 `kbBytes`（FREE 1 个 / 50 MB），
+ *   但**没有任何代码读它们做校验** —— 免费版可以建无限项目、无限上传文档。
+ *   配额文档写着有上限，实际不执行，这比没有限额更糟（误导用户）。
+ *
+ * ── 为什么按"增量"而不是"绝对量"判断 ──
+ *
+ *   这是**持有的资源**，不是"本期用量"：删掉项目后额度立刻恢复。
+ *   所以传入的是"这次操作会新增多少"，与当前占用相加后比较。
+ */
+export async function assertResourceQuota(
+  tenantId: string,
+  dimension: 'projects' | 'kbBytes' | 'seats',
+  delta: number,
+  now: Date = new Date(),
+): Promise<void> {
+  const snapshot = await getUsageSnapshot(tenantId, now);
+
+  if (dimension === 'projects') {
+    const limit = snapshot.limits.projects;
+    if (!isUnlimited(limit) && snapshot.projectsUsed + delta > limit) {
+      throw new AppError(
+        QUOTA_EXCEEDED_CODE,
+        `项目数已达上限：${snapshot.projectsUsed} / ${limit}。请删除不再使用的项目，或升级套餐。`,
+        402,
+        { dimension: 'projects', used: snapshot.projectsUsed, limit, requested: delta },
+      );
+    }
+    return;
+  }
+
+  if (dimension === 'kbBytes') {
+    const limit = snapshot.limits.kbBytes;
+    if (!isUnlimited(limit) && snapshot.kbBytesUsed + delta > limit) {
+      throw new AppError(
+        QUOTA_EXCEEDED_CODE,
+        `知识库容量已满：${formatBytes(snapshot.kbBytesUsed)} / ${formatBytes(limit)}。` +
+          `本次上传需要 ${formatBytes(delta)}。请删除旧文档，或升级套餐。`,
+        402,
+        { dimension: 'kbBytes', used: snapshot.kbBytesUsed, limit, requested: delta },
+      );
+    }
+    return;
+  }
+
+  // seats：席位上限来自套餐 limits.seats（不是 QuotaLimits 的字段，单独读）
+  const seatsLimit = await withTenant(tenantId, async (tx) => {
+    const sub = await tx.subscription.findUnique({
+      where: { tenantId },
+      select: { planTier: true },
+    });
+    const tier = (sub?.planTier ?? 'FREE') as PlanTierName;
+    const plan = await tx.plan.findUnique({ where: { tier }, select: { limits: true } });
+    const raw = (plan?.limits as { seats?: unknown } | null)?.seats;
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_SEATS[tier] ?? 2;
+    return raw === -1 ? -1 : Math.max(0, raw);
+  });
+
+  if (seatsLimit >= 0 && snapshot.seatsUsed + delta > seatsLimit) {
+    throw new AppError(
+      QUOTA_EXCEEDED_CODE,
+      `席位已满：${snapshot.seatsUsed} / ${seatsLimit}。请移除成员，或升级套餐。`,
+      402,
+      { dimension: 'seats', used: snapshot.seatsUsed, limit: seatsLimit, requested: delta },
+    );
+  }
+}
+
+/** limits 里没有 seats 时的兜底（与 04_plans.sql 的基线一致） */
+const DEFAULT_SEATS: Record<PlanTierName, number> = {
+  FREE: 2,
+  PRO: 10,
+  TEAM: 50,
+  ENTERPRISE: -1,
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
 function formatNumber(value: number): string {

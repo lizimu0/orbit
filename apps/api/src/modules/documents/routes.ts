@@ -4,6 +4,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError } from '../../lib/errors.js';
+import { assertResourceQuota } from '../../lib/quota.js';
 import { MAX_UPLOAD_BYTES } from '../../lib/storage.js';
 import {
   authenticate,
@@ -84,6 +85,17 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
           413,
         );
       }
+
+      /**
+       * ⚠️ 知识库容量校验（P0-3）。
+       *
+       * `Plan.limits.kbBytes` 早就配好了（FREE 50 MB / PRO 5 GB），
+       * 但此前**没有任何代码执行它** —— 免费版可以无限上传。
+       * 上限只写在文档里，实际不生效，比没有上限更误导。
+       *
+       * 用 body.byteLength 预检：文件已经读进内存了，不需要再查存储。
+       */
+      await assertResourceQuota(tenantId, 'kbBytes', body.byteLength);
 
       const result = await uploadDocument({
         tenantId,
