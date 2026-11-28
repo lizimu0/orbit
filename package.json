@@ -15,6 +15,7 @@
     "lint:fix": "biome check --write .",
     "typecheck": "turbo run typecheck",
     "test": "vitest run",
+    "check:doc-numbers": "node scripts/check-doc-numbers.mjs",
     "test:e2e": "turbo run test:e2e",
     "verify:browser": "node e2e/browser-check.cjs",
     "smoke": "node scripts/smoke-test.mjs",

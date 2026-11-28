@@ -16,7 +16,11 @@
 Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / SDK）、
 以及企业化能力（审计日志、成员角色）。
 
-**代码规模**：208 个 TS/TSX 文件，33,367 行（其中测试 5,733 行，33 个测试文件）。
+**代码规模**：264 个 TS/TSX 文件，45,573 行（其中测试 8,823 行，56 个测试文件）。
+
+> 数字用 `git ls-files | grep -E '\.(ts|tsx)$'` 与逐文件行数统计得出；
+> 测试数取 `pnpm test` 的实际输出。更新文档时请一并核对这三处，
+> 它们没有自动化校验（原因见第 7 节「已知限制」）。
 
 ---
 
@@ -24,7 +28,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 
 | 类别                | 状态            | 证据                                          |
 | ------------------- | --------------- | --------------------------------------------- |
-| 单元测试            | ✅ 599 个通过   | `pnpm test`                                   |
+| 单元测试            | ✅ 834 个通过   | `pnpm test`                                   |
 | 类型检查            | ✅ 12/12 包通过 | `pnpm typecheck`（strict 模式）               |
 | Lint                | ✅ 0 error      | `pnpm lint`（biome，只读模式）                |
 | 构建                | ✅ 4/4 产物     | `pnpm build`                                  |
@@ -62,21 +66,21 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 
 ## 2.1 最终验证快照
 
-以上结果在交付时（提交 `335b16f`）实际跑过一次，命令与输出一一对应：
+以上结果在交付时（提交 `9855c30`）实际跑过一次，命令与输出一一对应：
 
 ```
-单元测试      Test Files 33 passed (33) | Tests 599 passed (599)
+单元测试      Test Files 56 passed (56) | Tests 834 passed (834)
 类型检查      PASS 12/12
 Lint          exit 0
 构建          Tasks: 4 successful, 4 total
 浏览器 E2E    总计 32 项，通过 32，失败 0
 ```
 
-六个集成验证脚本：
+六个集成验证脚本（项数取自各自的实际输出）：
 
 ```
-verify:db        29 / 29
-verify:chat      11 / 11
+verify:db        33 / 33
+verify:chat      13 / 13
 verify:sdk       17 / 17
 verify:agent     16 / 16
 verify:approval  20 / 20

@@ -50,6 +50,9 @@ jobs:
       - name: 单元测试
         run: pnpm test
 
+      - name: 文档数字与实际一致
+        run: pnpm check:doc-numbers
+
       - name: 构建
         run: pnpm build
 

@@ -164,8 +164,23 @@ describe('代码规模：文档数字与实际相符（允许区间）', () => {
     );
 
     const actual = Number(output.trim());
-    // 文档写的是 30 —— 允许后续增长，但不能少于声称值（说明文档吹牛）
-    expect(actual, '实际测试文件数不应少于文档声称的数量').toBeGreaterThanOrEqual(30);
+    /**
+     * ⚠️ **必须双向校验，不能只防"吹牛"。**
+     *
+     * 早期这条只写 `actual >= 30`，而文档当时声称 33 —— 断言能过。
+     * 后来测试文件涨到 56，文档仍写 33，**断言依然能过**：
+     * 只防高报不防低报 = 完全没防住数字漂移。
+     *
+     * 现在要求文档数字与实际**足够接近**（允许小幅滞后，因为
+     * 新增测试文件后不会立刻更新文档；但不允许差一倍）。
+     */
+    const declared = /(\d+)\s*个测试文件/.exec(doc)?.[1];
+    expect(declared, '文档应声明测试文件数').toBeDefined();
+    const declaredCount = Number(declared);
+    expect(
+      Math.abs(actual - declaredCount),
+      `文档声称 ${declaredCount} 个测试文件，实际 ${actual} 个 —— 请更新 docs/09`,
+    ).toBeLessThanOrEqual(Math.max(3, Math.ceil(actual * 0.1)));
   });
 
   it('文档声称的测试数不高于实际（防止吹牛）', () => {
@@ -175,12 +190,15 @@ describe('代码规模：文档数字与实际相符（允许区间）', () => {
 
     const claimedCount = Number(claimed?.[1]);
 
-    // ⚠️ 不能在测试里再跑一次 vitest —— 那会递归启动整个测试套件。
-    //    改为读取上一次运行的缓存文件（由 verify 脚本写入），
-    //    或者跳过实时校验、只做「数量级合理」的检查。
-    //
-    //    这里用后者：断言文档数字在一个合理区间内（不是 3 位数以下的虚报，
-    //    也不是明显超过代码规模的吹牛）。精确校验交给 CI 的独立步骤。
+    /**
+     * ⚠️ 不能在测试里再跑一次 vitest —— 那会递归启动整个测试套件。
+     *
+     *   所以这里只能做**方向性**检查：文档数字必须是"一个像样的数量"。
+     *
+     *   真正的"文档数字与实际一致"由 CI 的独立步骤保证（见
+     *   `scripts/check-doc-numbers.mjs`）—— 它在 vitest 之外运行，
+     *   不会递归，且能拿到真实的 `Tests N passed` 输出。
+     */
     expect(claimedCount, '文档声称的测试数应在合理区间').toBeGreaterThan(100);
     expect(claimedCount, '文档声称的测试数不应超过代码行数（明显吹牛）').toBeLessThan(5000);
   });

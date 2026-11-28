@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+/**
+ * 校验文档里声明的测试数与实际一致。
+ *
+ * ── 为什么需要这个独立脚本 ──
+ *
+ *   `packages/contracts/src/delivery-doc.test.ts` **不能**在测试内部再跑一次
+ *   vitest —— 那会递归启动整个测试套件。
+ *
+ *   于是它只能做方向性检查（"不是明显吹牛"），无法发现**数字过时**：
+ *   文档写 599 而实际 834，旧断言完全能过。这与"只防高报不防低报"是同一个坑。
+ *
+ *   这个脚本在 vitest **之外**运行，能拿到真实的 `Tests N passed` 输出，
+ *   从而做精确比对。
+ *
+ * ── 用法 ──
+ *
+ *   node scripts/check-doc-numbers.mjs
+ *
+ *   在 CI 里放在 `pnpm test` 之后（复用它的输出，或自己跑一次）。
+ *   也可以在 pre-push 钩子里用，避免把过时数字推到远端。
+ */
+
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+const DOC = join(repoRoot, 'docs', '09-delivery-status.md');
+
+/** 允许的滞后：新增测试后文档不会立刻更新，但不允许差太多 */
+const TEST_COUNT_TOLERANCE = 0;
+
+function fail(message) {
+  console.error(`\n❌ ${message}\n`);
+  process.exit(1);
+}
+
+// ── 1) 拿实际测试数（独立进程，不在 vitest 里）──
+console.log('运行测试套件以获取真实数字…');
+let output;
+try {
+  output = execFileSync('npx', ['vitest', 'run', '--reporter=dot'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    shell: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+} catch (error) {
+  // vitest 非零退出说明测试本身有失败 —— 那不是本脚本要报告的问题
+  output = `${error.stdout ?? ''}${error.stderr ?? ''}`;
+}
+
+const testsMatch = /Tests\s+(\d+)\s+passed/.exec(output);
+const filesMatch = /Test Files\s+(\d+)\s+passed/.exec(output);
+
+if (!testsMatch) {
+  fail('无法从 vitest 输出中解析测试数。请先确认 `pnpm test` 能正常跑完。');
+}
+
+const actualTests = Number(testsMatch[1]);
+const actualFiles = filesMatch ? Number(filesMatch[1]) : null;
+
+// ── 2) 读文档里的声明 ──
+const doc = readFileSync(DOC, 'utf8');
+
+const claimedTestsMatch = /✅\s+(\d+)\s+个通过/.exec(doc);
+if (!claimedTestsMatch) fail('docs/09 中找不到「✅ N 个通过」形式的断言');
+const claimedTests = Number(claimedTestsMatch[1]);
+
+const claimedFilesMatch = /(\d+)\s*个测试文件/.exec(doc);
+const claimedFiles = claimedFilesMatch ? Number(claimedFilesMatch[1]) : null;
+
+// ── 3) 比对 ──
+console.log(`\n实际: 测试 ${actualTests} 个${actualFiles ? `，文件 ${actualFiles} 个` : ''}`);
+console.log(
+  `文档: 测试 ${claimedTests} 个${claimedFiles !== null ? `，文件 ${claimedFiles} 个` : ''}`,
+);
+
+const problems = [];
+
+if (Math.abs(actualTests - claimedTests) > TEST_COUNT_TOLERANCE) {
+  problems.push(
+    `测试数不一致：文档 ${claimedTests}，实际 ${actualTests}` +
+      `（差 ${actualTests - claimedTests}）`,
+  );
+}
+
+if (actualFiles !== null && claimedFiles !== null) {
+  const tolerance = Math.max(3, Math.ceil(actualFiles * 0.1));
+  if (Math.abs(actualFiles - claimedFiles) > tolerance) {
+    problems.push(`测试文件数不一致：文档 ${claimedFiles}，实际 ${actualFiles}`);
+  }
+}
+
+if (problems.length > 0) {
+  console.error('\n文档数字与实际不符：');
+  for (const p of problems) console.error(`  - ${p}`);
+  fail(`请更新 ${DOC.replace(repoRoot, '.')} 后重试。`);
+}
+
+console.log('\n✅ 文档数字与实际一致');
