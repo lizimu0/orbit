@@ -1,6 +1,13 @@
 import { PLATFORM_EMBEDDING_DIMENSIONS } from '@orbit/config';
 import type { ChatMessageInput, SseEvent } from '@orbit/contracts';
-import { lookupPrice, type ModelPricing, recordUsage, type TenantTx, withTenant } from '@orbit/db';
+import {
+  lookupPrice,
+  type ModelPricing,
+  recordUsage,
+  recordUsageEvent,
+  type TenantTx,
+  withTenant,
+} from '@orbit/db';
 import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
 import {
   buildContextBlock,
@@ -105,6 +112,25 @@ function getGateway(): LlmGateway {
   return cachedGateway;
 }
 
+/**
+ * 查询向量的计算结果（含计费所需信息）。
+ *
+ * ⚠️ **RAG 查询的 embedding 也必须计费（P2-d）。**
+ *
+ *   每次对话检索都要把用户问题转向量 —— 一次真实的 embedding API 调用。
+ *   早期只取 `embeddings[0]` 就丢弃 rest，**`usage.inputTokens` 与 `costUsd`
+ *   完全没有记录**：成本由平台承担，账单里看不到，配额也不算。
+ *
+ *   按每用户每天 100 次对话估算，单次查询约 20 tokens，
+ *   一个月就是 6 万 tokens × 租户数 —— 不是可以忽略的量。
+ */
+export interface QueryEmbedding {
+  vector: number[];
+  inputTokens: number;
+  costUsd: number;
+  model: string;
+}
+
 function getRetriever(gateway: LlmGateway): DbRetriever {
   cachedRetriever ??= createRetriever({
     embedQuery: async (text) => {
@@ -156,6 +182,13 @@ interface PreparedContext {
   }>;
   /** 检索是否成功；失败时给出原因，前端可提示「未使用知识库」 */
   retrievalError?: string;
+  /**
+   * RAG 查询 embedding 的用量与成本（P2-d）。
+   *
+   * 不在这里计费，是因为 `prepareContext` 不持有租户事务；
+   * 由调用方在落库时一并 recordUsage。
+   */
+  embeddingUsage?: { inputTokens: number; costUsd: number; model: string };
 }
 
 /** 引用片段的最大长度：太长会把 SSE 事件撑大，且 UI 上没必要 */
@@ -185,8 +218,10 @@ async function prepareContext(params: {
    *
    * ⚠️ 它是外部 HTTP 调用，必须由**事务外**的调用方执行（P1-7）。
    * 不给则不走向量路（只剩关键词路），而不是把 HTTP 拉进事务。
+   *
+   * 返回 `{ vector, inputTokens, costUsd, model }`：调用方需要这些来计费（P2-d）。
    */
-  embedQuery?: (text: string) => Promise<number[]>;
+  embedQuery?: (text: string) => Promise<QueryEmbedding>;
 }): Promise<PreparedContext> {
   const basePrompt = RAG_SYSTEM_PROMPT;
 
@@ -208,9 +243,17 @@ async function prepareContext(params: {
      *   失败也不影响关键词路（向量是可选增强）。
      */
     let queryVector: number[] | undefined;
+    let embeddingUsage: PreparedContext['embeddingUsage'];
     if (params.knowledgeBaseIds.length > 0 && params.query.trim().length > 0 && params.embedQuery) {
       try {
-        queryVector = await params.embedQuery(params.query);
+        const embedded = await params.embedQuery(params.query);
+        queryVector = embedded.vector;
+        // 记录用量供落库时计费（P2-d）
+        embeddingUsage = {
+          inputTokens: embedded.inputTokens,
+          costUsd: embedded.costUsd,
+          model: embedded.model,
+        };
       } catch (error) {
         // 向量算不出来不阻断检索：关键词路仍可工作
         logger.warn(
@@ -238,6 +281,7 @@ async function prepareContext(params: {
         systemPrompt: basePrompt.replace('{{context}}', '（知识库中没有找到相关内容）'),
         citations: [],
         retrievalError: '知识库中没有找到相关内容',
+        ...(embeddingUsage ? { embeddingUsage } : {}),
       };
     }
 
@@ -245,6 +289,7 @@ async function prepareContext(params: {
     return {
       systemPrompt: basePrompt.replace('{{context}}', buildContextBlock(selected)),
       citations: toCitations(selected),
+      ...(embeddingUsage ? { embeddingUsage } : {}),
     };
   } catch (error) {
     // 检索失败不阻断回答：降级为无上下文回答，但要明确告知
@@ -336,6 +381,8 @@ async function persistAssistantTurn(params: {
   runId: string;
   inputTokens: number;
   outputTokens: number;
+  /** 缓存命中的输入 token（与 inputTokens 重叠，记账时需扣除） */
+  cachedInputTokens?: number;
   model: string;
   /** 实际命中的供应商，用于价格查询（不同供应商同名模型价格可能不同） */
   provider: string;
@@ -343,6 +390,8 @@ async function persistAssistantTurn(params: {
   credentialLabel: string;
   latencyMs: number;
   aborted: boolean;
+  /** RAG 查询 embedding 的用量（P2-d）：与对话用量同事务记账，避免漏计 */
+  embeddingUsage?: { inputTokens: number; costUsd: number; model: string };
 }): Promise<void> {
   await getTenantRunner()(
     params.tenantId,
@@ -380,23 +429,114 @@ async function persistAssistantTurn(params: {
       // 三条业务路径（chat / worker / agent）必须走同一套逻辑，否则口径会漂移。
       let totalCostUsd = 0;
 
-      if (params.inputTokens > 0) {
-        const inputCost = await recordUsage(
+      /**
+       * ⚠️ RAG 查询的 embedding 用量也必须记账（P2-d）。
+       *
+       *   每次对话检索都要把用户问题转向量 —— 一次真实的 embedding API 调用。
+       *   早期完全不记：`embedQuery` 只取 `embeddings[0]`，`usage` 直接丢弃。
+       *   于是这部分成本平台自己扛，账单里看不到、配额也不算。
+       *
+       * 幂等键按 run 维度：同一次问答重放不会重复计费。
+       */
+      if (params.embeddingUsage && params.embeddingUsage.inputTokens > 0) {
+        /**
+         * 用 `recordUsageEvent` 直接写入网关已算好的成本，
+         * 而不是 `recordUsage`（后者会再查一次价格表，还可能查不到 → 记 0）。
+         */
+        const tokens = params.embeddingUsage.inputTokens;
+        const costUsd = params.embeddingUsage.costUsd;
+        await recordUsageEvent(
           tx,
           {
             tenantId: params.tenantId,
             projectId: params.projectId,
             runId: params.runId,
-            kind: 'LLM_INPUT_TOKENS',
-            quantity: params.inputTokens,
+            kind: 'EMBEDDING_TOKENS',
+            quantity: tokens,
             provider: params.provider,
-            model: params.model,
-            credentialSource: isByoLabel(params.credentialLabel) ? 'BYO' : 'PLATFORM',
-            idempotencyKey: `run:${params.runId}:input`,
+            model: params.embeddingUsage.model,
+            idempotencyKey: `run:${params.runId}:embedding`,
+            credentialSource: params.credentialLabel.startsWith('tenant:') ? 'BYO' : 'PLATFORM',
           },
-          { pricing: await getPriceResolver()(params.provider, params.model, new Date()) },
+          {
+            // 单价按「成本 / 用量」反推（网关已按真实价目核算）
+            unitCostUsd: tokens > 0 ? costUsd / tokens : 0,
+            costUsd,
+            priced: true,
+          },
         );
-        totalCostUsd += inputCost.costUsd;
+        totalCostUsd += costUsd;
+      }
+
+      if (params.inputTokens > 0) {
+        /**
+         * ⚠️ **缓存命中的输入必须单独记账（P2-e）。**
+         *
+         *   供应商返回的 `inputTokens` **包含**缓存命中的部分，
+         *   而缓存通常便宜 10 倍（`cachedPerMtok` vs `inputPerMtok`）。
+         *
+         *   早期把整笔 inputTokens 都记为 `LLM_INPUT_TOKENS`（全价）：
+         *     - 成本核算偏高（缓存部分按 10 倍价收）
+         *     - 账单对不上供应商的真实扣费
+         *
+         *   现在拆成两条事件：
+         *     LLM_INPUT_TOKENS  = inputTokens − cached（未缓存部分，全价）
+         *     LLM_CACHED_TOKENS = cached（缓存部分，折扣价）
+         *
+         *   两者的成本分别由各自的单价算出，合计与 `computeCompletionCost`
+         *   的口径一致（它也做了同样的拆分）。
+         */
+        const cached = Math.min(params.cachedInputTokens ?? 0, params.inputTokens);
+        const uncached = Math.max(params.inputTokens - cached, 0);
+        const pricing = await getPriceResolver()(params.provider, params.model, new Date());
+
+        if (uncached > 0) {
+          const inputCost = await recordUsage(
+            tx,
+            {
+              tenantId: params.tenantId,
+              projectId: params.projectId,
+              runId: params.runId,
+              kind: 'LLM_INPUT_TOKENS',
+              quantity: uncached,
+              provider: params.provider,
+              model: params.model,
+              credentialSource: isByoLabel(params.credentialLabel) ? 'BYO' : 'PLATFORM',
+              idempotencyKey: `run:${params.runId}:input`,
+            },
+            { pricing },
+          );
+          totalCostUsd += inputCost.costUsd;
+        }
+
+        /**
+         * 缓存部分：单独一条事件。
+         *
+         * 价格用 `cachedPerMtok`（缺失时 computeUnitCost 会回落到 inputPerMtok，
+         * 与 `computeCompletionCost` 的行为一致）。
+         */
+        if (cached > 0) {
+          const cachedCost = await recordUsage(
+            tx,
+            {
+              tenantId: params.tenantId,
+              projectId: params.projectId,
+              runId: params.runId,
+              kind: 'LLM_CACHED_TOKENS',
+              quantity: cached,
+              provider: params.provider,
+              model: params.model,
+              credentialSource: isByoLabel(params.credentialLabel) ? 'BYO' : 'PLATFORM',
+              idempotencyKey: `run:${params.runId}:cached`,
+            },
+            {
+              pricing: pricing
+                ? { ...pricing, inputPerMtok: pricing.cachedPerMtok ?? pricing.inputPerMtok }
+                : pricing,
+            },
+          );
+          totalCostUsd += cachedCost.costUsd;
+        }
       }
 
       if (params.outputTokens > 0) {
@@ -482,14 +622,20 @@ export async function* runChat(
      * 这里已经是 prepareContext 内部，而它会在上面先 await 这个函数、
      * 之后才进入 getTenantRunner() —— 顺序正确。
      */
-    embedQuery: async (text: string) => {
+    embedQuery: async (text: string): Promise<QueryEmbedding> => {
       const gw = gateway;
       const result = await gw.embed('embed', [text], {
         dimensions: PLATFORM_EMBEDDING_DIMENSIONS,
       });
       const vector = result.embeddings[0];
       if (!vector) throw new Error('嵌入服务未返回向量');
-      return vector;
+      // 带上用量：调用方要据此计费（P2-d）
+      return {
+        vector,
+        inputTokens: result.usage.inputTokens,
+        costUsd: result.costUsd,
+        model: result.model,
+      };
     },
   });
 
@@ -535,6 +681,8 @@ export async function* runChat(
   let text = '';
   let inputTokens = 0;
   let outputTokens = 0;
+  /** 缓存命中的输入 token（计价更便宜，必须单独记账，否则按全价收） */
+  let cachedInputTokens = 0;
   let model = input.route;
   // 供应商必须在流式过程中跟踪：价格表按 (provider, model) 定位，
   // 同一模型在不同供应商下价格可能不同（如 AZURE_OPENAI 与 OPENAI）。
@@ -566,6 +714,9 @@ export async function* runChat(
         // 供应商可能多次上报，取最大值避免被 0 覆盖
         inputTokens = Math.max(inputTokens, chunk.usage.inputTokens);
         outputTokens = Math.max(outputTokens, chunk.usage.outputTokens);
+        if (chunk.usage.cachedInputTokens !== undefined) {
+          cachedInputTokens = Math.max(cachedInputTokens, chunk.usage.cachedInputTokens);
+        }
       }
     }
   } catch (error) {
@@ -624,11 +775,13 @@ export async function* runChat(
       runId,
       inputTokens,
       outputTokens,
+      ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
       model,
       provider: providerKind,
       credentialLabel,
       latencyMs: Date.now() - startedAt,
       aborted: aborted || failed !== null,
+      ...(prepared.embeddingUsage ? { embeddingUsage: prepared.embeddingUsage } : {}),
     });
   } catch (error) {
     // 落库失败不应该让用户看到错误：内容已经发出去了

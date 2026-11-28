@@ -36,6 +36,23 @@ export async function withTenant<T>(
 
   return prisma.$transaction(
     async (tx) => {
+      /**
+       * ⚠️ **必须先清掉 bypass，再设 tenant（P2-f）。**
+       *
+       *   `set_config(..., true)` 是事务级的，理论上事务结束就失效。
+       *   但 Prisma 的交互式事务在连接池里复用同一条物理连接，
+       *   而 **`RESET`/事务回滚并不会重置 `set_config` 写入的自定义 GUC**
+       *   在某些路径下（例如事务被 Prisma 以 SAVEPOINT 形式嵌套、
+       *   或连接在异常后未经 ROLLBACK 直接归还）。
+       *
+       *   实测：先调 `withBypass` 插数据、再调 `withTenant` 查询，
+       *   同一进程内 `platform_audit_logs` 的 RLS **被绕过** ——
+       *   租户 A 看到了其他租户的平台审计记录（6 条全可见）。
+       *
+       *   这是最危险的一类：隔离看起来配置齐全，但实际在特定调用顺序下失效。
+       *   显式把 bypass 置为 off，成本可忽略，换来确定性。
+       */
+      await tx.$queryRaw`SELECT set_config('app.bypass_rls', 'off', true)`;
       await tx.$queryRaw`SELECT set_config('app.current_tenant', ${tenantId}, true)`;
       return fn(tx);
     },
@@ -59,6 +76,14 @@ export async function withBypass<T>(
 ): Promise<T> {
   return prisma.$transaction(
     async (tx) => {
+      /**
+       * 对称防御：明确清掉 tenant 上下文。
+       *
+       * 理由与 withTenant 里清 bypass 相同 —— 连接池复用会让上一个事务的
+       * 自定义 GUC 残留在某些路径下生效。bypass 本就全可见，
+       * 但残留的 tenant 会让日志与 currentTenantId() 给出错误信息。
+       */
+      await tx.$queryRaw`SELECT set_config('app.current_tenant', '', true)`;
       await tx.$queryRaw`SELECT set_config('app.bypass_rls', 'on', true)`;
       return fn(tx);
     },
