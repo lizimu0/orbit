@@ -74,14 +74,18 @@ describe('P1-5: Refresh Token 轮换必须原子抢占', () => {
      * 并发使用同一 refresh token 时两个请求都通过检查、各自签发新令牌 ——
      * 重放检测完全失效。
      */
-    const idx = service.indexOf('const claimed = await prisma.session.updateMany');
+    const idx = service.indexOf('const claimed = await tx.session.updateMany');
     expect(idx, '必须是 updateMany 原子抢占').toBeGreaterThan(0);
-    // 窗口放宽：抢占失败分支现在带大段注释说明"为什么不能撤销整族"，
-    // 用固定 500 字符会把 `claimed.count !== 1` 挤出窗口
+    /**
+     * 第十二轮把抢占移进 `$transaction`，所以调用变成 `tx.session.updateMany`。
+     * 断言用的是"带条件 + 看影响行数"这个语义，不绑定在哪个 client 上。
+     */
     const block = service.slice(idx, idx + 2500);
     expect(block).toMatch(/revokedAt: null/);
     expect(block).toMatch(/expiresAt: \{ gt: new Date\(\) \}/);
     expect(block).toMatch(/claimed\.count !== 1/);
+    // 不能是裸 update（那正是原始缺陷）
+    expect(block).not.toMatch(/\.session\.update\(\{/);
   });
 
   it('登录失败必须记审计', () => {

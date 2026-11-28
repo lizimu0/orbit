@@ -81,9 +81,9 @@ describe('P2-c: 超额计费必须真正生效', () => {
      *   BYO 用量的模型费由客户直接付给供应商，平台没有垫付 ——
      *   把它算进超额就是重复收费。早期这里是 `usage.totalTokens`。
      */
-    expect(billing).toMatch(/usage\.platformTokens > planTokenLimit/);
+    expect(billing).toMatch(/usage\.platformTokens > contractTokenLimit/);
     expect(billing, '超额不能用含 BYO 的 totalTokens').not.toMatch(
-      /usage\.totalTokens > planTokenLimit/,
+      /usage\.totalTokens > (plan|contract)TokenLimit/,
     );
     expect(billing).toMatch(/\.\.\.\(overageTokens > 0 \? \{ overageTokens \} : \{\}\)/);
   });

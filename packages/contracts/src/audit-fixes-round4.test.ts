@@ -44,8 +44,13 @@ describe('P1-1: 历史审计清理必须在每次部署都执行', () => {
     expect('08_backfill_platform_audit.sql' > '07_credential_source_billing.sql').toBe(true);
   });
 
-  it('幂等：ON CONFLICT DO NOTHING', () => {
-    expect(backfill).toMatch(/ON CONFLICT \("id"\) DO NOTHING/);
+  it('幂等：按 id 冲突处理（可重复执行）', () => {
+    /**
+     * 第十二轮从 `DO NOTHING` 改成 `DO UPDATE`：旧实现让已存在的记录
+     * 永远无法修正 target_tenant_id。幂等性不变 —— 仍然按主键 id 冲突处理，
+     * 重复执行不会产生新行。
+     */
+    expect(backfill).toMatch(/ON CONFLICT \("id"\) DO (NOTHING|UPDATE)/);
   });
 });
 

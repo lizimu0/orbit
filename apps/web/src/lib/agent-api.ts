@@ -33,6 +33,13 @@ export interface RunDetail {
   id: string;
   status: 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED' | 'AWAITING_APPROVAL';
   agentVersionId: string | null;
+  /**
+   * 已通过的审批次数。
+   *
+   * 审批时传 `approvalSeq + 1` 作为 `expectedApprovalSeq`（第十二轮 P1-3）。
+   * 服务端用它识别"针对上一个审批节点的迟到重试"。
+   */
+  approvalSeq: number;
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
@@ -156,15 +163,30 @@ export async function listRuns(params?: {
   });
 }
 
+/**
+ * 审批挂起的运行。
+ *
+ * ⚠️ `expectedApprovalSeq` 必填（第十二轮 P1-3）。
+ *
+ *   它表示"我正在审批第几个审批节点"（从 1 开始），调用方应传
+ *   `run.approvalSeq + 1`（`approvalSeq` 是已通过的次数）。
+ *
+ *   不传的话服务端会拒绝（400）：一个 run 可以有多个审批节点，
+ *   而"上一个节点的迟到重试"从状态上看和"这个节点的正常审批"完全一样。
+ *   没有序号就无法区分，重试会错误放行下一个节点。
+ */
 export async function approveRun(input: {
   runId: string;
   decision: 'approve' | 'reject';
   comment?: string;
-}): Promise<{ runId: string; status: string; deduplicated: boolean }> {
+  /** 本次审批的是第几个审批节点：取 `run.approvalSeq + 1` */
+  expectedApprovalSeq: number;
+}): Promise<{ runId: string; status: string; deduplicated: boolean; approvalSeq: number }> {
   return request(`/runs/${encodeURIComponent(input.runId)}/approval`, {
     method: 'POST',
     body: {
       decision: input.decision,
+      expectedApprovalSeq: input.expectedApprovalSeq,
       ...(input.comment ? { comment: input.comment } : {}),
     },
   });

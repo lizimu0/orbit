@@ -66,7 +66,10 @@ describe('P1-2: 超额计费必须排除 BYO 用量', () => {
      * 改回去会怎样：BYO 客户的模型费已直接付给供应商，
      * 平台再按 token 收超额费 = 重复收费。
      */
-    expect(billing).toMatch(/usage\.platformTokens > planTokenLimit/);
+    expect(billing).toMatch(/usage\.platformTokens > contractTokenLimit/);
+    expect(billing).not.toMatch(/usage\.totalTokens > contractTokenLimit/);
+    // 第十二轮把 `planTokenLimit` 换成了合并合同额度的 `contractTokenLimit`，
+    // 但"必须用平台侧 token"这条约束不变 —— 两种变量名都不该配 totalTokens
     expect(billing).not.toMatch(/usage\.totalTokens > planTokenLimit/);
   });
 
@@ -129,11 +132,17 @@ describe('P1-5: 刷新令牌抢占失败不能撤销整族', () => {
      * 时，失败的那条会把**赢家刚建好的新会话**也撤销掉，
      * 用户刚刷新就被踢下线，而错误信息还说是"竞态"。
      */
-    const idx = service.indexOf('if (claimed.count !== 1) {');
-    expect(idx).toBeGreaterThan(0);
-    const block = service.slice(idx, idx + 1200);
+    /**
+     * 第十二轮把这个分支收进了 `$transaction` 并改成 `return null`，
+     * 但语义不变：**抢占失败不能撤销整族**。
+     * 这里只断言"该分支没有 revokeFamily"，不绑定具体写法。
+     */
+    const idx = service.indexOf('if (claimed.count !== 1)');
+    expect(idx, '抢占失败分支必须存在').toBeGreaterThan(0);
+    const block = stripComments(service.slice(idx, idx + 1200));
     expect(block).not.toMatch(/revokeFamily/);
-    expect(block).toMatch(/refresh_race/);
+    // 失败信号：要么直接抛 refresh_race，要么返回 null 由外层抛
+    expect(service.slice(idx, idx + 1200)).toMatch(/return null|refresh_race/);
   });
 
   it('真正的重放仍会撤销整族（revokedAt 非空那条）', () => {

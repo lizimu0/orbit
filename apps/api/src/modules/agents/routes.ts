@@ -138,6 +138,15 @@ const runViewSchema = z.object({
   id: z.string(),
   status: z.enum(['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'AWAITING_APPROVAL']),
   agentVersionId: z.string().nullable(),
+  /**
+   * 已通过的审批次数。
+   *
+   * 前端在调用 `POST /runs/:id/approval` 时必须把它作为
+   * `expectedApprovalSeq` 回传（第十二轮 P1-3）—— 否则无法识别
+   * "针对上一个审批节点的迟到重试"，那个重试会错误地放行下一个节点。
+   * 注意：审批的序号是 `approvalSeq + 1`（第一个节点是 1）。
+   */
+  approvalSeq: z.number().int().min(0),
   inputTokens: z.number().int(),
   outputTokens: z.number().int(),
   costUsd: z.number(),
@@ -675,6 +684,8 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
             id: true,
             status: true,
             agentVersionId: true,
+            // 前端审批时需要它拼 expectedApprovalSeq（第十二轮 P1-3）
+            approvalSeq: true,
             inputTokens: true,
             outputTokens: true,
             costUsd: true,
@@ -710,6 +721,7 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
           id: run.id,
           status: run.status as z.infer<typeof runViewSchema>['status'],
           agentVersionId: run.agentVersionId,
+          approvalSeq: run.approvalSeq,
           inputTokens: run.inputTokens,
           outputTokens: run.outputTokens,
           costUsd: Number(run.costUsd),

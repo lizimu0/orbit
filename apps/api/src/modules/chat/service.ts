@@ -288,11 +288,26 @@ async function prepareContext(params: {
       try {
         const embedded = await params.embedQuery(params.query);
         queryVector = embedded.vector;
-        // 记录用量供落库时计费（P2-d）
+        /**
+         * 记录用量供落库时计费（P2-d）。
+         *
+         * ⚠️ **`priced` 必须一起带下去（第十二轮 P2-2）。**
+         *
+         *   上一轮在记账处把硬编码的 `priced: true` 改成了
+         *   `params.embeddingUsage.priced === true` —— 但**这里没传这个字段**，
+         *   于是它恒为 `undefined`，`=== true` 恒为 false。
+         *   结果是所有 embedding 成本都被标记为"未定价"，
+         *   即使价格表里明明配了单价。
+         *
+         *   两个方向都要错得明白：
+         *     · 无条件 true  → 配置缺失被伪装成零成本（看不到在亏钱）
+         *     · 永远 false   → 真实成本被标成未定价（报表里全是"未知"）
+         */
         embeddingUsage = {
           inputTokens: embedded.inputTokens,
           costUsd: embedded.costUsd,
           model: embedded.model,
+          ...(embedded.priced !== undefined ? { priced: embedded.priced } : {}),
         };
       } catch (error) {
         // 向量算不出来不阻断检索：关键词路仍可工作

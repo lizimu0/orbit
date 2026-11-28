@@ -50,6 +50,93 @@
  * 有些流程会先置 PAID 再补 providerRef，也有相反顺序；
  * 任一存在就足以说明这张账单动过真钱。
  */
+/**
+ * ─────────────────────────────────────────────────────────────────────────────
+ * 修复上一版脚本造成的错误状态（第十二轮 P1-2）
+ *
+ *   上一版的去重 UPDATE **无条件**把所有重复项置为 VOID，
+ *   包括已经收过款的账单。那个版本已经部署出去过，
+ *   因此某些库里可能存在：
+ *
+ *     status = 'VOID'  但 paid_at IS NOT NULL / provider_ref IS NOT NULL
+ *
+ *   这比"将来会误作废"更糟 —— 它是**已经发生**的账实不符：
+ *     - 客户付了钱，账单显示"作废"
+ *     - 平台看板的 paidUsd 少算了这笔
+ *     - 而当前脚本第 89 行的 `WHERE status <> 'VOID'`
+ *       永远排除这些行，它们**再也不会被任何逻辑碰到**
+ *
+ *   所以必须主动恢复。规则：
+ *     · 有收款痕迹且被误置为 VOID → 恢复成 PAID
+ *     · **但**若该周期已存在另一张有效账单，则不恢复
+ *       （否则会撞下面的唯一索引让部署失败 —— 那种情况留给人工核对，
+ *        因为"同一个周期收了两笔钱"本身就说明账目有问题）
+ *     · 恢复时把原状态记为 UNCOLLECTIBLE 之外的值没有依据，
+ *       直接用 PAID —— 有收款痕迹就是已支付
+ * ─────────────────────────────────────────────────────────────────────────────
+ */
+DO $$
+DECLARE
+  restored_count integer;
+BEGIN
+  WITH candidates AS (
+    SELECT i.id
+    FROM invoices i
+    WHERE i.status = 'VOID'
+      AND (i.paid_at IS NOT NULL OR i.provider_ref IS NOT NULL)
+      -- 该周期还没有其他有效账单，恢复后不会撞唯一索引
+      AND NOT EXISTS (
+        SELECT 1 FROM invoices o
+        WHERE o.tenant_id = i.tenant_id
+          AND o.period_start = i.period_start
+          AND o.status <> 'VOID'
+          AND o.id <> i.id
+      )
+  )
+  UPDATE invoices
+  SET status = 'PAID'
+  WHERE id IN (SELECT id FROM candidates);
+
+  GET DIAGNOSTICS restored_count = ROW_COUNT;
+
+  IF restored_count > 0 THEN
+    RAISE NOTICE
+      '已恢复 % 张被上一版脚本误作废的已收款账单（VOID → PAID）。'
+      '请核对这些账单的 paid_at / provider_ref 是否与银行流水一致。',
+      restored_count;
+  END IF;
+END
+$$;
+
+/**
+ * 剩下的「VOID 且有收款痕迹、但同周期已有别的有效账单」，
+ * 属于账目本身有冲突的情况 —— 不自动处理，只在部署时提示。
+ */
+DO $$
+DECLARE
+  conflict_count integer;
+BEGIN
+  SELECT count(*) INTO conflict_count
+  FROM invoices i
+  WHERE i.status = 'VOID'
+    AND (i.paid_at IS NOT NULL OR i.provider_ref IS NOT NULL)
+    AND EXISTS (
+      SELECT 1 FROM invoices o
+      WHERE o.tenant_id = i.tenant_id
+        AND o.period_start = i.period_start
+        AND o.status <> 'VOID'
+        AND o.id <> i.id
+    );
+
+  IF conflict_count > 0 THEN
+    RAISE WARNING
+      '有 % 张已收款账单仍为 VOID（同周期已存在有效账单），'
+      '未自动恢复。请人工核对该周期的收款记录。',
+      conflict_count;
+  END IF;
+END
+$$;
+
 DO $$
 DECLARE
   paid_conflict_count integer;

@@ -48,12 +48,17 @@ export const REFRESH_TTL_SECONDS = env.JWT_REFRESH_TTL_SECONDS;
 /**
  * 建立一个新会话并签发令牌对。
  * tenantId 决定 access token 里的 `tid`；role 从 DB 读，不信任客户端。
+ *
+ * `tx` 可选：刷新令牌轮换时必须传入（第十二轮 P1-5），
+ * 让「撤销旧会话 + 创建新会话」处于同一事务 —— 否则中途崩溃会留下
+ * "旧会话已撤销、新会话不存在"的状态，用户被迫重新登录。
  */
 async function createSessionAndTokens(
   userId: string,
   tenant: { id: string; role: MembershipRoleName } | null,
   meta: AuthMeta,
   familyId?: string,
+  tx?: Prisma.TransactionClient,
 ): Promise<IssuedTokens> {
   // 先生成 refresh 明文，再回填会话行，避免「先写库后签名」的循环依赖
   const family = familyId ?? crypto.randomUUID();
@@ -63,7 +68,8 @@ async function createSessionAndTokens(
     ...(tenant ? { tenantId: tenant.id } : {}),
   });
 
-  const session = await prisma.session.create({
+  const db = tx ?? prisma;
+  const session = await db.session.create({
     data: {
       userId,
       ...(tenant ? { tenantId: tenant.id } : {}),
@@ -353,72 +359,85 @@ export async function refresh(token: string, meta: AuthMeta): Promise<RefreshRes
   }
 
   /**
-   * 8) 轮换：**原子抢占**旧会话行。
+   * 8) 轮换：**在同一个事务里抢占旧会话并签发新会话**。
    *
    * ⚠️ 必须用带条件的 updateMany，不能用 `update({ where: { id } })`。
    *
    *   早期写法：
    *     await prisma.session.update({ where: { id: session.id }, data: { revokedAt: ... } })
    *   没有任何"这行还没被撤销"的条件。两个并发请求使用**同一个 refresh token** 时：
-   *     两个都在第 319 行读到 revokedAt = null → 都通过检查
+   *     两个都在前面读到 revokedAt = null → 都通过检查
    *     → 都执行 update（后一个覆盖前一个，无人察觉）
    *     → 各签发一套新令牌
    *   结果是**重放检测完全失效**：攻击者与被攻击者各持一套有效会话。
    *
    * 现在：条件里加 `revokedAt: null` + 未过期，看影响行数。
    *   count === 1 → 本请求抢到了，继续轮换
-   *   count === 0 → 已被别的并发请求抢走，说明是重放 → 整族吊销
+   *   count === 0 → 已被别的并发请求抢走 → 本次失败，不动家族
+   *
+   * ⚠️ **抢占与换发必须在同一事务（第十二轮 P1-5）。**
+   *
+   *   早期它们各自独立提交：
+   *     1. `updateMany` 把旧会话置为 revoked（已提交）
+   *     2. `createSessionAndTokens` 再插一条新会话（另一个事务）
+   *
+   *   第 1 步与第 2 步之间若发生任何中断（进程崩溃、连接池耗尽、
+   *   数据库重启、部署滚动重启），结果是**旧会话已撤销、新会话不存在**：
+   *   用户的下一个请求带着刚拿到的（其实没生成的）令牌，
+   *   或者更糟 —— 客户端拿到了 200 但服务端没有对应会话，
+   *   此后每次刷新都 401，只能重新登录。
+   *
+   *   放进事务后，要么两者都生效，要么都不生效（回滚保留旧会话），
+   *   不存在"撤销了但没有新会话"的中间态。
    */
-  const claimed = await prisma.session.updateMany({
-    where: {
-      id: session.id,
-      revokedAt: null,
-      expiresAt: { gt: new Date() },
-    },
-    data: { revokedAt: new Date(), lastUsedAt: new Date() },
+  const rotated = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.session.updateMany({
+      where: {
+        id: session.id,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      data: { revokedAt: new Date(), lastUsedAt: new Date() },
+    });
+
+    /**
+     * ⚠️ **抢占失败时不能撤销整族 —— 那会误杀并发请求刚建好的新会话。**
+     *
+     *   两条请求携带**同一个** refresh token 并发进来（前端重复提交、
+     *   SSR 与客户端各刷一次、重试机制……都很常见）：
+     *
+     *     A: 抢占成功 → 建新会话 S'（family=F）→ 返回新令牌
+     *     B: 抢占失败 → revokeFamily(F) → **把 S' 也撤销了**
+     *
+     *   正确语义：
+     *     · **抢占失败 ≠ 重放**。真正的重放是「已被撤销的 token 再次出现」，
+     *       那在第 4 步（`session.revokedAt` 非空）就拦住了。
+     *     · 抢占失败说明"另一个并发请求赢了这一轮"，本次直接失败即可。
+     */
+    if (claimed.count !== 1) return null;
+
+    // 角色以数据库为准（用户可能已被降权/移出租户）
+    let tenant: { id: string; role: MembershipRoleName } | null = null;
+    if (session.tenantId) {
+      const membership = await loadTenantMembership(session.tenantId, session.userId);
+      if (membership) {
+        tenant = { id: membership.tenantId, role: membership.role };
+      }
+      // membership 已失效：不发租户上下文，前端会收到 tenant=null 并引导重新选择
+    }
+
+    const tokens = await createSessionAndTokens(session.userId, tenant, meta, session.familyId, tx);
+    return tokens;
   });
 
-  /**
-   * ⚠️ **抢占失败时不能立刻撤销整族 —— 那会误杀并发请求刚建好的新会话（P1-5）。**
-   *
-   *   两条请求携带**同一个** refresh token 并发进来（前端重复提交、
-   *   SSR 与客户端各刷一次、重试机制……都很常见）：
-   *
-   *     A: 抢占成功 → 建新会话 S'（family=F）→ 返回新令牌
-   *     B: 抢占失败 → revokeFamily(F) → **把 S' 也撤销了**
-   *
-   *   用户立刻被踢下线，而 B 得到的错误还是"刷新令牌竞态" ——
-   *   看起来像攻击，实际是正常客户端行为。这在弱网/移动端极其常见。
-   *
-   *   同时 `activeInFamily > MAX_SESSION_FAMILY` 的检查也会被并发刷新
-   *   触发（瞬时多建几条），把健康会话当成异常撤销。
-   *
-   *   正确语义：
-   *     · **抢占失败 ≠ 重放**。真正的重放是「一个已被撤销的 token 再次出现」，
-   *       那在第 319 行（`session.revokedAt` 非空）就拦住了。
-   *     · 抢占失败说明"另一个并发请求赢了这一轮"，那是正常的；
-   *       本次请求直接失败即可，**不要动家族**。
-   *     · 若确实是重放，第 319 行已经会撤销整族 —— 不在这里重复。
-   */
-  if (claimed.count !== 1) {
+  if (!rotated) {
     throw new UnauthorizedError('登录状态已刷新，请重试', { reason: 'refresh_race' });
   }
 
-  // 角色以数据库为准（用户可能已被降权/移出租户）
-  let tenant: { id: string; role: MembershipRoleName } | null = null;
-  if (session.tenantId) {
-    const membership = await loadTenantMembership(session.tenantId, session.userId);
-    if (membership) {
-      tenant = { id: membership.tenantId, role: membership.role };
-    }
-    // membership 已失效：不发租户上下文，前端会收到 tenant=null 并引导重新选择
-  }
-
-  const tokens = await createSessionAndTokens(session.userId, tenant, meta, session.familyId);
   void pruneFamily(session.familyId);
 
-  const accessClaims = await verifyAccessToken(tokens.accessToken);
-  return { tokens, claims: accessClaims };
+  const accessClaims = await verifyAccessToken(rotated.accessToken);
+  return { tokens: rotated, claims: accessClaims };
 }
 
 // ---------------------------------------------------------------------------

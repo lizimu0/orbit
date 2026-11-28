@@ -37,6 +37,33 @@ const decisionSchema = z.object({
   decision: z.enum(['approve', 'reject']),
   /** 审批意见，记入 run 的输出与事件，便于审计 */
   comment: z.string().max(1000).optional(),
+  /**
+   * 客户端正在审批的是**第几个**审批节点（从 1 开始，必填）。
+   *
+   * ── 为什么必须有（第十二轮 P1-3）──
+   *
+   *   一个 run 可以有多个审批节点。时序：
+   *     1. 节点 1 挂起（approvalSeq=0），审批通过 → approvalSeq=1，run 继续
+   *     2. Worker 执行到节点 2 → 再次 AWAITING_APPROVAL（approvalSeq 仍是 1）
+   *     3. **节点 1 那次审批的迟到重试**（网络超时后客户端重发）到达
+   *
+   *   幂等检查只看 `status === 'AWAITING_APPROVAL'` ——
+   *   此刻它正是这个状态，于是第 3 步被当成**节点 2 的审批**：
+   *   第二个审批节点未经任何人确认就通过了，后续工具与模型调用全部放行。
+   *
+   *   这是"重试"最危险的表现：操作本身合法、幂等键也没变，
+   *   但它在**另一个审批节点**上生效了。
+   *
+   * ── 为什么是必填而不是可选 ──
+   *
+   *   做成可选时，不传就退化成不安全行为 —— 保护只在"客户端愿意配合"时生效。
+   *   而忘记传正是最容易发生的事（新增调用方、旧代码复制粘贴）。
+   *   安全开关不该有"不传就放行"的默认值。
+   *
+   *   代价：这是不兼容变更。但本仓库里 `POST /runs/:id/approval` 只有
+   *   唯一一个调用方（`apps/web/src/lib/agent-api.ts`），且已同步更新。
+   */
+  expectedApprovalSeq: z.number().int().min(1),
 });
 
 const approvalResponseSchema = z.object({
@@ -52,6 +79,13 @@ const approvalResponseSchema = z.object({
   status: z.enum(['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'AWAITING_APPROVAL']),
   /** true 表示之前已处理过（幂等命中） */
   deduplicated: z.boolean(),
+  /**
+   * 本次之后已通过的审批次数。
+   *
+   * 客户端下一次审批必须把它作为 `expectedApprovalSeq` 回传，
+   * 否则服务端无法识别"针对上一个节点的迟到重试"（P1-3）。
+   */
+  approvalSeq: z.number().int().min(0),
 });
 
 interface ResumeSnapshotShape {
@@ -159,7 +193,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
       const tenantId = requireTenantId(request);
       const userId = request.auth?.userId ?? 'unknown';
       const { runId } = request.params;
-      const { decision, comment } = request.body;
+      const { decision, comment, expectedApprovalSeq } = request.body;
 
       const result = await withTenant(tenantId, async (tx) => {
         /**
@@ -190,6 +224,34 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
         });
         if (!run) throw new NotFoundError('运行不存在');
 
+        /**
+         * ⚠️ **拒绝「针对上一个审批节点的迟到重试」（第十二轮 P1-3）。**
+         *
+         *   幂等检查（下面那段）只判断"当前是否在等审批"，无法区分
+         *   这个请求原本是发给哪个节点的。于是：
+         *
+         *     节点 1 审批通过（approvalSeq: 0 → 1）
+         *     → Worker 执行到节点 2，再次挂起
+         *     → 节点 1 的迟到重试到达
+         *     → 状态确实是 AWAITING_APPROVAL → **节点 2 被别人的旧请求放行**
+         *
+         *   `run.approvalSeq` 是"已经通过了几次审批"。
+         *   客户端审批第 N 个节点时必须声明 N；若此刻数据库已 >= N，
+         *   说明那个节点早就处理完了 —— 这次是重试，直接拒绝，
+         *   绝不能让它落到下一个节点上。
+         *
+         *   注意用 409（冲突）而不是 400：请求本身合法，只是时序过期了。
+         *   前端收到这个码应当刷新运行详情，而不是重试。
+         */
+        if (run.approvalSeq >= expectedApprovalSeq) {
+          throw new AppError(
+            'APPROVAL_ALREADY_DECIDED',
+            `第 ${expectedApprovalSeq} 次审批已经处理完成（当前已进行到第 ${run.approvalSeq + 1} 次），本次请求是过期重试`,
+            409,
+            { approvalSeq: run.approvalSeq, expectedApprovalSeq },
+          );
+        }
+
         // 幂等：已经不在「等待审批」状态说明处理过了
         if (run.status !== 'AWAITING_APPROVAL') {
           /**
@@ -211,7 +273,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
                 : run.status === 'FAILED' || run.status === 'CANCELLED'
                   ? ('FAILED' as const)
                   : ('QUEUED' as const);
-          return { runId, status: mapped, deduplicated: true };
+          return { runId, status: mapped, deduplicated: true, approvalSeq: run.approvalSeq };
         }
 
         const snapshot = readSnapshot(run.output);
@@ -255,6 +317,8 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
             status: 'FAILED' as const,
             deduplicated: false,
             deliveryIds: rejectedBroadcast.deliveryIds,
+            // 拒绝也是"这次审批已决定"，序号同样前进
+            approvalSeq: run.approvalSeq + 1,
           };
         }
 
@@ -309,6 +373,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
             status: 'SUCCEEDED' as const,
             deduplicated: false,
             deliveryIds: succeededBroadcast.deliveryIds,
+            approvalSeq: run.approvalSeq + 1,
           };
         }
 
@@ -399,7 +464,12 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      return { runId: result.runId, status: result.status, deduplicated: result.deduplicated };
+      return {
+        runId: result.runId,
+        status: result.status,
+        deduplicated: result.deduplicated,
+        approvalSeq: result.approvalSeq,
+      };
     },
   );
 };

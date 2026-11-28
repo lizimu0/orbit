@@ -301,27 +301,61 @@ export async function generateInvoice(
   const monthlyUsd =
     chargesMonthlyFee && tenant.monthly_usd !== null ? Number(tenant.monthly_usd) : 0;
 
-  const overrides = (tenant.overrides ?? {}) as { overagePerMtokUsd?: number; taxRate?: number };
+  const overrides = (tenant.overrides ?? {}) as {
+    overagePerMtokUsd?: number;
+    taxRate?: number;
+    /**
+     * 合同谈定的 token 额度（覆盖套餐默认）。
+     *
+     * 与 `apps/api/src/lib/quota.ts` 的 `normalizePlanLimits` 同源 ——
+     * 那里用它做配额校验，这里用它算出账额度。两处若不一致，
+     * 就会出现"配额放行但账单收超额"（第十二轮 P1-1）。
+     */
+    llmTokensPerMonth?: number;
+  };
 
   /**
-   * 超额 token 量 = 本期**平台侧** token − 套餐内含额度。
+   * 超额 token 量 = 本期**平台侧** token − **有效额度**。
    *
    * ⚠️ 早期完全没接线：`calculateInvoice` 支持 `overageTokens`，
    *   但**唯一的调用方从未传它**（只有单测传），于是超额费恒为 0 ——
    *   套餐额度用完后继续免费用模型，平台白扛成本。
    *
-   * ⚠️ **必须用 `platformTokens` 而不是 `totalTokens`（P1-2）。**
+   * ⚠️ **必须用 `platformTokens` 而不是 `totalTokens`（第十一轮 P1-2）。**
    *   BYO 用量的模型费由客户直接付给供应商，平台没有垫付，
    *   再收一遍超额费就是重复收费。
    *
-   *   - 套餐限额从 plans.limits.llmTokensPerMonth 读（与配额校验同源）
-   *   - 限额为 -1（不限）或缺失时不收超额
-   *   - 用量未超则为 0（不产生账单项）
+   * ⚠️ **必须合并 `overrides` 里的合同额度（第十二轮 P1-1）。**
+   *
+   *   早期只读 `plans.limits.llmTokensPerMonth`（套餐默认额），
+   *   完全忽略 `subscriptions.overrides.llmTokensPerMonth` ——
+   *   而后者才是**合同谈定的额度**。
+   *
+   *   后果非常具体：客户签了一份"5000 万 token 包干"的合同，
+   *   平台管理员把 `overrides.llmTokensPerMonth` 设成 50_000_000。
+   *   于是：
+   *     - 配额校验（`apps/api/src/lib/quota.ts`）用合并后的额度 → 放行
+   *     - 出账时却按套餐默认的 200,000 算超额 → 4,980 万 token 全按超额收费
+   *   客户在合同额度内正常使用，却收到一张巨额超额账单。
+   *
+   *   两处口径必须同源：`quota.ts` 的 `normalizePlanLimits(overrides, base)`
+   *   已经这么做了，这里必须对齐，否则"限制"和"收费"用的是两套额度。
+   *
+   *   语义约定（与 quota.ts 一致）：
+   *     · 缺省 → 用套餐默认
+   *     · -1   → 不限，不收超额
+   *     · 0    → 额度为 0（任何用量都算超额）
    */
-  const planTokenLimit = tenant.plan_token_limit === null ? -1 : Number(tenant.plan_token_limit);
+  const contractTokenLimit =
+    overrides.llmTokensPerMonth !== undefined && Number.isFinite(overrides.llmTokensPerMonth)
+      ? overrides.llmTokensPerMonth
+      : tenant.plan_token_limit === null
+        ? -1
+        : Number(tenant.plan_token_limit);
+
   const overageTokens =
-    planTokenLimit > 0 && usage.platformTokens > planTokenLimit
-      ? usage.platformTokens - planTokenLimit
+    contractTokenLimit > 0 && usage.platformTokens > contractTokenLimit
+      ? usage.platformTokens - contractTokenLimit
       : 0;
 
   // BYO 占比由真实数据算出，而不是猜测。

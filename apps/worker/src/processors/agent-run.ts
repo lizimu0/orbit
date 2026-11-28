@@ -206,6 +206,16 @@ async function executeRetrieve(
         query,
         topK,
         ...(queryVector ? { queryVector } : {}),
+        /**
+         * ⚠️ 上面已在**事务外**算过查询向量，失败就不传。
+         *
+         * 不设这个开关的话，retriever 看到没有 `queryVector` 会在
+         * **事务内**再调一次 `embedQuery`（外部 HTTP）：占着连接等 60s、
+         * 撞 15s 事务超时、日志里两条一样的错（第十二轮 P2-1）。
+         *
+         * 与 chat 路径（`apps/api/src/modules/chat/service.ts`）保持一致。
+         */
+        skipVectorOnMissingQueryVector: true,
         executor: prismaExecutor(tx as unknown as Parameters<typeof prismaExecutor>[0]),
       }),
     );
@@ -789,8 +799,14 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
       return { deliveryIds: broadcast.deliveryIds, totals };
     }));
   } catch (error) {
-    // 落库失败：run 可能仍是 RUNNING（认领已提交、终态没写进去）。
-    // 尽力把它标成 FAILED —— failRun 自己吞异常，不会二次抛出。
+    /**
+     * 落库失败：run 可能仍是 RUNNING（认领已提交、终态没写进去）。
+     * 尽力把它标成 FAILED。
+     *
+     * ⚠️ `failRun` 现在**带重试且最终会抛出** `RunPersistError`（第十二轮 P1-4）：
+     *   如果连 FAILED 都写不进去（数据库持续不可用），
+     *   让 job 进 failed 集合比留一行日志更有用 —— 至少有人能看到并重跑。
+     */
     log.error({ err: error, runId }, '写运行终态时失败，尝试标记为失败');
     await failRun(
       tenantId,
@@ -966,23 +982,110 @@ function mapStepKind(
   }
 }
 
+/**
+ * 把 run 标成 FAILED。
+ *
+ * ⚠️ **这个函数本身必须能扛住数据库瞬时中断（第十二轮 P1-4）。**
+ *
+ *   它被用作"执行出任何异常时的兜底"。但如果兜底自己也失败，
+ *   run 就会**永久停在 RUNNING** —— 而最需要兜底的场景
+ *   （连接池耗尽、PG 重启、网络抖动）恰恰是它最容易失败的时候。
+ *
+ *   早期只 `.catch()` 打了一条日志就完事：
+ *     数据库断 3 秒 → failRun 抛错 → 只留日志 → run 卡在 RUNNING
+ *     → 前端一直转圈、UI 显示"运行中"、没有任何重试机制会再碰它
+ *
+ *   现在的做法：
+ *     1. 最多尝试 4 次，指数退避（0.5s / 1s / 2s）
+ *     2. 每次重新建事务（withTenant 每次独立取连接，
+ *        所以连接池恢复后后续尝试就能成功）
+ *     3. 全部失败时抛出一个**专门的错误**，让 BullMQ 把这次 job 记为 failed
+ *        —— 至少运维能在队列面板看到"有 job 需要人工介入"，
+ *        而不是只剩一行容易被忽略的日志
+ *
+ *   为什么可以抛：调用方（`agentRunProcessor`）此时已经在异常处理路径上，
+ *   run 状态本来就无法写入；让 job 失败能让队列保留记录与重试信息。
+ */
 async function failRun(
   tenantId: string,
   runId: string,
   code: string,
   message: string,
 ): Promise<void> {
-  await withTenant(tenantId, async (tx) => {
-    await tx.run.update({
-      where: { id: runId },
-      data: {
-        status: 'FAILED',
-        errorCode: code,
-        errorMessage: message.slice(0, 1000),
-        endedAt: new Date(),
-      },
-    });
-  }).catch((error: unknown) => {
-    logger.error({ err: error, runId }, '标记 run 失败状态时出错');
-  });
+  const MAX_ATTEMPTS = 4;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    try {
+      await withTenant(tenantId, async (tx) => {
+        await tx.run.update({
+          where: { id: runId },
+          data: {
+            status: 'FAILED',
+            errorCode: code,
+            errorMessage: message.slice(0, 1000),
+            endedAt: new Date(),
+          },
+        });
+      });
+      return; // 成功
+    } catch (error) {
+      lastError = error;
+      // 最后一次尝试失败就没必要再等
+      if (attempt < MAX_ATTEMPTS - 1) {
+        const delay = 500 * 2 ** attempt; // 0.5s / 1s / 2s
+        logger.warn(
+          {
+            err: error instanceof Error ? error.message : String(error),
+            runId,
+            attempt: attempt + 1,
+            nextDelayMs: delay,
+          },
+          '标记 run 失败时出错，将重试',
+        );
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
+  logger.error(
+    {
+      err: lastError instanceof Error ? lastError.message : String(lastError),
+      runId,
+      tenantId,
+      code,
+      attempts: MAX_ATTEMPTS,
+    },
+    `标记运行失败状态重试 ${MAX_ATTEMPTS} 次仍失败：该 run 可能停在 RUNNING，需人工介入`,
+  );
+
+  /**
+   * 抛出让 BullMQ 记录 job 失败。
+   *
+   * 不吞掉是有意的：一行日志在生产环境里极易被忽略，
+   * 而 job 失败会进入 failed 集合 —— 有面板、有告警、可重跑。
+   */
+  throw new RunPersistError(runId, code, lastError);
+}
+
+/**
+ * 运行终态写入失败。
+ *
+ * 单独一个类而不是普通 Error：便于在日志/告警里按类型区分
+ * 「业务执行失败」与「连状态都写不进去」—— 后者是运维问题。
+ */
+export class RunPersistError extends Error {
+  constructor(
+    readonly runId: string,
+    readonly originalCode: string,
+    /** 最后一次写入失败的原因（不叫 cause：那会覆盖 Error.cause 的类型） */
+    readonly reason: unknown,
+  ) {
+    super(
+      `无法把运行 ${runId} 标记为 ${originalCode}：` +
+        `${reason instanceof Error ? reason.message : String(reason)}。` +
+        '该运行可能停留在 RUNNING 状态。',
+    );
+    this.name = 'RunPersistError';
+  }
 }

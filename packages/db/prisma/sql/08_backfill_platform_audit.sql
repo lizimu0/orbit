@@ -75,7 +75,31 @@ SELECT
 FROM "audit_logs" a
 LEFT JOIN "users" u ON u."id" = a."actor_user_id"
 WHERE a."action" LIKE 'platform.%'
-ON CONFLICT ("id") DO NOTHING;
+/**
+ * ⚠️ **不能只用 `DO NOTHING`（第十二轮 P2-3）。**
+ *
+ *   本脚本每次部署都会重放。上一版把 `target_tenant_id` 一律写成 NULL，
+ *   那些记录已经在库里了 —— 于是：
+ *
+ *     · `DO NOTHING`  → 已存在的记录**永远不会被修正**，
+ *       历史上被置空归属的 "tenant.suspended" 永久丢失租户信息
+ *     · 重复执行也不会产生新行（id 是主键），
+ *       所以"重复记录"本身不是问题；**问题是旧记录无法自我修复**
+ *
+ *   现在改成 `DO UPDATE`，且**只**更新 target_tenant_id：
+ *   - 不动 created_at / before / after / ip 等审计原始字段
+ *     （审计日志一旦写入就不该被改写，这是 append-only 的精神）
+ *   - 只在"本次算出了非空归属、而库里是空"时修正，
+ *     绝不把已有的非空值改小或改错
+ *
+ *   这样已部署的库在下次部署时会自动补齐归属，且不会篡改历史内容。
+ */
+ON CONFLICT ("id") DO UPDATE
+  SET "target_tenant_id" = EXCLUDED."target_tenant_id"
+  WHERE
+    -- 仅当本次能确定归属，且库里尚无归属时才修正
+    EXCLUDED."target_tenant_id" IS NOT NULL
+    AND "platform_audit_logs"."target_tenant_id" IS NULL;
 
 -- 2) 从租户可见的审计中删除（临时禁用 append-only 触发器）
 --

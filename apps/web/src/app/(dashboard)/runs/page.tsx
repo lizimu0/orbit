@@ -255,11 +255,27 @@ function RunDetailView({ runId, onBack }: { runId: string; onBack: () => void })
   }, [run, load]);
 
   const handleDecision = async (decision: 'approve' | 'reject'): Promise<void> => {
+    /**
+     * 审批按钮只在 run 已加载且处于 AWAITING_APPROVAL 时渲染，
+     * 所以这里理论上是死代码。但**必须显式拒绝**而不是发一个序号错的请求：
+     * 序号一旦算错（比如拿 undefined + 1 = NaN），
+     * 服务端要么 400、要么在最坏情况下误判为合法审批。
+     */
+    if (!run) return;
+
     setDeciding(true);
     try {
       await approveRun({
         runId,
         decision,
+        /**
+         * 必须带序号（第十二轮 P1-3）：`approvalSeq` 是已通过的次数，
+         * 本次审批的是第 `approvalSeq + 1` 个节点。
+         *
+         * 不带的话服务端无法区分"本节点的正常审批"与"上一节点的迟到重试"，
+         * 重试会错误放行下一个审批节点。
+         */
+        expectedApprovalSeq: run.approvalSeq + 1,
         ...(comment.trim() ? { comment: comment.trim() } : {}),
       });
       toast.toast({
