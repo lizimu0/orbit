@@ -21,6 +21,7 @@ import {
   type StreamChunk,
   type ToolCall,
 } from '../types.js';
+import { findSseBoundary, flushSseRemainder } from './sse.js';
 
 export interface OpenAiCompatConfig {
   kind: ProviderKind;
@@ -193,12 +194,30 @@ export class OpenAiCompatProvider implements Provider {
         signal: composed,
       });
     } catch (error) {
-      const isAbort = error instanceof Error && error.name === 'AbortError';
+      /**
+       * ⚠️ 必须区分「用户取消」与「超时」（P1-9）。
+       *
+       *   两种错误的 name 不同：
+       *     - 调用方 abort（用户点了停止 / 组件卸载）→ `AbortError`
+       *     - AbortSignal.timeout() 触发      → `TimeoutError`（Node 18+）
+       *
+       *   早期只判 `AbortError`，然后把 **retryable 一律设为 true**：
+       *     - 用户主动取消 → 网关仍然重试 + 降级，白白消耗算力与配额
+       *     - 超时         → 归为 'timeout'，可重试（这个是对的）
+       *
+       *   现在：
+       *     用户取消 → retryable: false（尊重意图，重试没有意义）
+       *     超时     → retryable: true （换个候选/重试确实可能成功）
+       */
+      const errorName = error instanceof Error ? error.name : '';
+      const isTimeout = errorName === 'TimeoutError';
+      const isAbort = errorName === 'AbortError';
       throw new ProviderError({
-        message: isAbort ? '请求超时或被取消' : `网络错误: ${String(error)}`,
-        kind: isAbort ? 'timeout' : 'network',
+        message: isTimeout ? '请求超时' : isAbort ? '请求被取消' : `网络错误: ${String(error)}`,
+        kind: isTimeout ? 'timeout' : isAbort ? 'cancelled' : 'network',
         provider: this.kind,
-        retryable: true,
+        // 用户取消不可重试；超时与网络错误可以
+        retryable: !isAbort,
         cause: error,
       });
     }
@@ -325,70 +344,120 @@ export class OpenAiCompatProvider implements Provider {
     let buffer = '';
     const pendingToolCalls = new Map<number, { id: string; name: string; args: string }>();
 
+    /**
+     * 解析一帧 SSE 文本，返回要发出的增量（可能为空）。
+     *
+     * 抽成函数是为了让**主循环**与**EOF 残留帧**共用同一套逻辑。
+     */
+    const parseFrame = function* (rawEvent: string): Generator<StreamChunk> {
+      for (const line of rawEvent.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+
+        let chunk: OpenAiChunk;
+        try {
+          chunk = JSON.parse(data) as OpenAiChunk;
+        } catch {
+          continue;
+        }
+
+        /**
+         * ⚠️ 流内错误必须抛出（P1-9）。
+         *
+         * 部分供应商（Azure、某些兼容层）会在流中途返回
+         * `{"error": {"message": "..."}}` 而不是 HTTP 错误码。
+         * 早期直接忽略：客户端看到"回答提前结束"，没有任何错误信息，
+         * 排查时只能怀疑网络。
+         */
+        const streamError = (chunk as { error?: { message?: string; type?: string } }).error;
+        if (streamError) {
+          throw new ProviderError({
+            message: streamError.message ?? '供应商在流中返回错误',
+            kind: 'server',
+            provider: 'openai-compat',
+            retryable: false,
+          });
+        }
+
+        const delta = chunk.choices?.[0]?.delta;
+        if (delta?.content) {
+          yield { type: 'text', delta: delta.content };
+        }
+        for (const tc of delta?.tool_calls ?? []) {
+          const slot = pendingToolCalls.get(tc.index) ?? { id: '', name: '', args: '' };
+          if (tc.id) slot.id = tc.id;
+          if (tc.function?.name) slot.name = tc.function.name;
+          if (tc.function?.arguments) slot.args += tc.function.arguments;
+          pendingToolCalls.set(tc.index, slot);
+          yield {
+            type: 'tool_call',
+            index: tc.index,
+            ...(tc.id ? { id: tc.id } : {}),
+            ...(tc.function?.name ? { name: tc.function.name } : {}),
+            ...(tc.function?.arguments ? { argumentsDelta: tc.function.arguments } : {}),
+          };
+        }
+        // finish_reason 在这一帧里出现时收尾
+        const finish = chunk.choices?.[0]?.finish_reason;
+        if (finish) {
+          yield { type: 'finish', reason: normalizeFinishReason(finish) };
+        }
+        if (chunk.usage) {
+          yield {
+            type: 'usage',
+            usage: {
+              inputTokens: chunk.usage.prompt_tokens ?? 0,
+              outputTokens: chunk.usage.completion_tokens ?? 0,
+              ...(chunk.usage.prompt_tokens_details?.cached_tokens !== undefined
+                ? { cachedInputTokens: chunk.usage.prompt_tokens_details.cached_tokens }
+                : {}),
+            },
+          };
+        }
+      }
+    };
+
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        // SSE 以空行分隔事件
-        let boundary = buffer.indexOf('\n\n');
-        while (boundary !== -1) {
-          const rawEvent = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          boundary = buffer.indexOf('\n\n');
+        /**
+         * ⚠️ 分隔符可能是 `\n\n` 也可能是 `\r\n\r\n`（P1-9）。
+         *
+         * Azure API Management / AWS ALB / Cloudflare / FastAPI 的
+         * StreamingResponse 常把行尾改成 CRLF。
+         * 只找 `\n\n` 会一直缓冲到 EOF，然后**静默丢弃全部内容** ——
+         * 客户端看到空回答，状态码却是 200，日志里没有任何错误。
+         *
+         * 这是最难排查的一类故障，所以统一用 findSseBoundary 处理。
+         */
+        let boundary = findSseBoundary(buffer);
+        while (boundary) {
+          const rawEvent = buffer.slice(0, boundary.index);
+          buffer = buffer.slice(boundary.index + boundary.length);
+          boundary = findSseBoundary(buffer);
 
-          for (const line of rawEvent.split('\n')) {
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (!data || data === '[DONE]') continue;
-
-            let chunk: OpenAiChunk;
-            try {
-              chunk = JSON.parse(data) as OpenAiChunk;
-            } catch {
-              continue;
-            }
-
-            const delta = chunk.choices?.[0]?.delta;
-            if (delta?.content) {
-              yield { type: 'text', delta: delta.content };
-            }
-            for (const tc of delta?.tool_calls ?? []) {
-              const slot = pendingToolCalls.get(tc.index) ?? { id: '', name: '', args: '' };
-              if (tc.id) slot.id = tc.id;
-              if (tc.function?.name) slot.name = tc.function.name;
-              if (tc.function?.arguments) slot.args += tc.function.arguments;
-              pendingToolCalls.set(tc.index, slot);
-              yield {
-                type: 'tool_call',
-                index: tc.index,
-                ...(tc.id ? { id: tc.id } : {}),
-                ...(tc.function?.name ? { name: tc.function.name } : {}),
-                ...(tc.function?.arguments ? { argumentsDelta: tc.function.arguments } : {}),
-              };
-            }
-            if (chunk.usage) {
-              yield {
-                type: 'usage',
-                usage: {
-                  inputTokens: chunk.usage.prompt_tokens ?? 0,
-                  outputTokens: chunk.usage.completion_tokens ?? 0,
-                  ...(chunk.usage.prompt_tokens_details?.cached_tokens !== undefined
-                    ? { cachedInputTokens: chunk.usage.prompt_tokens_details.cached_tokens }
-                    : {}),
-                },
-              };
-            }
-            const finish = chunk.choices?.[0]?.finish_reason;
-            if (finish) {
-              yield { type: 'finish', reason: normalizeFinishReason(finish) };
-            }
-          }
+          yield* parseFrame(rawEvent);
         }
       }
+
+      /**
+       * ⚠️ EOF 时必须处理残留缓冲区。
+       *
+       * 有些代理不补最后一帧的空行，分隔符永远等不到 ——
+       * 剩余内容（往往含 finish_reason / usage）会被静默丢弃。
+       */
+      const remainder = flushSseRemainder(buffer);
+      if (remainder) {
+        yield* parseFrame(remainder);
+      }
+      buffer = '';
     } finally {
-      reader.releaseLock();
+      // 提前退出（调用方 break）时释放流，否则服务端会继续生成并计费
+      await reader.cancel().catch(() => undefined);
     }
   }
 

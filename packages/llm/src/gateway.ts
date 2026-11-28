@@ -248,7 +248,22 @@ export class DefaultLlmGateway implements LlmGateway {
     let lastError: unknown;
 
     for (const candidate of candidates) {
-      const provider: Provider = await this.options.resolveProvider(candidate.provider);
+      /**
+       * ⚠️ resolveProvider 必须放在 try 内（P1-9）。
+       *
+       *   它在候选缺少凭据 / BYO 密钥解密失败时会抛错。
+       *   早期这一行在 try 之外：**候选 1 缺 key 就直接抛给调用方，
+       *   根本不会尝试候选 2** —— 配了 fallback 也等于没配。
+       *
+       *   而"主供应商没配 key、备用配了"是部署时非常常见的状态。
+       */
+      let provider: Provider;
+      try {
+        provider = await this.options.resolveProvider(candidate.provider);
+      } catch (error) {
+        lastError = error;
+        continue;
+      }
       const payload: CompletionRequest = {
         ...request,
         model: candidate.model,
@@ -350,32 +365,68 @@ export class DefaultLlmGateway implements LlmGateway {
     let lastError: unknown;
 
     for (const candidate of candidates) {
-      const provider = await this.options.resolveProvider(candidate.provider);
+      /**
+       * resolveProvider 同样要放在 try 内（与 complete/stream 一致）：
+       * 候选缺凭据时应降级而不是直接抛。
+       */
+      let provider: Awaited<ReturnType<typeof this.options.resolveProvider>>;
       try {
-        const result = await provider.embed(
-          {
-            model: candidate.model,
-            input,
-            ...(options?.dimensions ? { dimensions: options.dimensions } : {}),
-          },
-          options?.signal,
-        );
-        const pricing = await this.pricingFor(candidate.provider, result.model);
-        const costUsd = computeEmbeddingCost(result.usage.inputTokens, pricing);
-        this.emit({
-          alias,
-          provider: candidate.provider,
-          model: result.model,
-          attempt: 1,
-          latencyMs: 0,
-          usage: { inputTokens: result.usage.inputTokens, outputTokens: 0 },
-          costUsd,
-          streamed: false,
-        });
-        return { ...result, costUsd };
+        provider = await this.options.resolveProvider(candidate.provider);
       } catch (error) {
         lastError = error;
-        if (!isRetryable(error)) continue; // 换下一个候选（比如 anthropic 不支持嵌入）
+        continue;
+      }
+
+      /**
+       * ⚠️ **embed 必须有自己的重试循环（P1-9）。**
+       *
+       *   早期 catch 里只有 `if (!isRetryable) continue` —— 可重试的错误
+       *   直接落到循环末尾，**换下一个候选**，而候选通常只有 1 个（embed 别名）。
+       *   于是走完循环就抛错：
+       *     - 路由里配的 `maxRetries: 2` 从未生效
+       *     - 一次 429/503 就让整篇文档入库失败（且要重新付 embedding 费用）
+       *
+       *   实测：SiliconFlow 偶发 429 时，文档直接 FAILED。
+       */
+      const maxRetries = candidate.maxRetries ?? 2;
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const result = await provider.embed(
+            {
+              model: candidate.model,
+              input,
+              ...(options?.dimensions ? { dimensions: options.dimensions } : {}),
+            },
+            options?.signal,
+          );
+          const pricing = await this.pricingFor(candidate.provider, result.model);
+          const costUsd = computeEmbeddingCost(result.usage.inputTokens, pricing);
+          this.emit({
+            alias,
+            provider: candidate.provider,
+            model: result.model,
+            attempt: attempt + 1,
+            latencyMs: 0,
+            usage: { inputTokens: result.usage.inputTokens, outputTokens: 0 },
+            costUsd,
+            streamed: false,
+          });
+          return { ...result, costUsd };
+        } catch (error) {
+          lastError = error;
+
+          // 不可重试（如 anthropic 明确不支持嵌入）→ 换下一个候选
+          if (!isRetryable(error)) break;
+
+          // 还有次数 → 退避后重试同一个候选
+          if (attempt < maxRetries) {
+            const retryAfter =
+              error instanceof ProviderError && error.retryAfterMs ? error.retryAfterMs : undefined;
+            await sleep(retryAfter ?? backoffDelay(attempt + 1)).catch(() => undefined);
+          }
+          // 次数用尽 → 换下一个候选
+        }
       }
     }
 

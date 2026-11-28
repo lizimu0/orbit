@@ -143,6 +143,14 @@ export type ProviderErrorKind =
   | 'auth'
   | 'rate_limit'
   | 'timeout'
+  /**
+   * 调用方主动取消（用户点停止 / 组件卸载）。
+   *
+   * 与 'timeout' 区分的原因：取消**不可重试**（重试违背用户意图、
+   * 白消耗算力与配额），而超时通常可以。
+   * 早期两者混用同一个 kind 且都标 retryable: true。
+   */
+  | 'cancelled'
   | 'overloaded'
   | 'invalid_request'
   | 'context_length'
