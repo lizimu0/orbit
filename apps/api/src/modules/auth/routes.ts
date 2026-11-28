@@ -1,7 +1,8 @@
+import { prisma } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
-import { AUDIT_ACTIONS, recordAudit } from '../../lib/audit.js';
+import { AUDIT_ACTIONS, recordAudit, recordLoginFailureAudit } from '../../lib/audit.js';
 import {
   clearAuthCookies,
   clearTenantCookie,
@@ -9,7 +10,7 @@ import {
   setAuthCookies,
   setTenantCookie,
 } from '../../lib/cookies.js';
-import { UnauthorizedError } from '../../lib/errors.js';
+import { AppError, UnauthorizedError } from '../../lib/errors.js';
 import { authenticate, requireUserId } from '../../middleware/auth.js';
 import { loadTenantMembership } from '../../middleware/tenant.js';
 import {
@@ -96,9 +97,77 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     async (request, reply) => {
-      const result = await authService.login(request.body, meta(request));
+      /**
+       * ⚠️ 登录失败必须记审计（P1-5）。
+       *
+       * 早期注释写着"登录失败由 service 内部记录"，但
+       * `recordLoginFailureAudit` **全仓没有任何调用点** ——
+       * 暴力破解、撞库、凭据填充在审计里**完全看不到痕迹**。
+       *
+       * 这既影响事后追溯，也让"异常登录告警"失去数据来源。
+       */
+      let result: Awaited<ReturnType<typeof authService.login>>;
+      try {
+        result = await authService.login(request.body, meta(request));
+      } catch (error) {
+        /**
+         * 失败审计要尽量落库。
+         *
+         * `recordLoginFailureAudit` 在**没有租户归属时会直接返回**
+         *（audit_logs.tenant_id 是 NOT NULL + 外键）。
+         * 而登录失败恰恰最常见于"邮箱不存在"—— 那种情况查不到租户。
+         *
+         * 所以这里先尽力找出该邮箱所属的租户（存在则记到该租户下），
+         * 找不到就退回平台审计（platform_audit_logs 允许 target_tenant_id 为空）。
+         * 两者都没有等于完全不记，那正是这个修复要消除的。
+         */
+        const reason = error instanceof AppError ? error.code : 'LOGIN_FAILED';
+        const email = request.body.email;
 
-      // 审计登录成功。登录失败由 service 内部记录（见 recordLoginFailureAudit 的说明）。
+        void (async () => {
+          try {
+            const user = await prisma.user.findUnique({
+              where: { email },
+              select: {
+                id: true,
+                memberships: { select: { tenantId: true }, take: 1 },
+              },
+            });
+            const tenantId = user?.memberships[0]?.tenantId ?? null;
+
+            if (tenantId) {
+              await recordLoginFailureAudit({
+                userId: user?.id ?? null,
+                tenantId,
+                email,
+                ip: request.ip,
+                userAgent: request.headers['user-agent'] ?? null,
+              });
+              return;
+            }
+
+            // 无租户可归属 → 落到平台审计（没有 tenant_id 约束）
+            await prisma.platformAuditLog.create({
+              data: {
+                actorUserId: user?.id ?? null,
+                actorEmail: email,
+                action: 'auth.login.failed',
+                resourceType: 'session',
+                resourceId: null,
+                after: { reason } as never,
+                ip: request.ip,
+                userAgent: request.headers['user-agent']?.slice(0, 500) ?? null,
+              },
+            });
+          } catch {
+            // 审计失败不应改变登录失败本身的响应
+          }
+        })();
+
+        throw error;
+      }
+
+      // 审计登录成功
       if (result.tenant) {
         await recordAudit({
           tenantId: result.tenant.id,

@@ -5,6 +5,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AUDIT_ACTIONS, recordAudit } from '../../lib/audit.js';
 import { AppError, ConflictError, NotFoundError } from '../../lib/errors.js';
+import { type MembershipRoleName, roleRank } from '../../lib/roles.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requireRole, requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 
@@ -288,6 +289,36 @@ export const memberRoutes: FastifyPluginAsync = async (app) => {
         });
         if (!target) throw new NotFoundError('成员不存在');
 
+        /**
+         * ⚠️ **纵向越权防护（P1-1）：改动 OWNER 需要 OWNER 身份。**
+         *
+         * 早期只拦了「把别人提升为 OWNER」（上一行的 role === 'OWNER' 检查），
+         * 却**没有拦「把 OWNER 降级」**：
+         *   ADMIN 可以把 OWNER 降为 VIEWER，甚至再自己接手 —— 租户被低权限者夺权。
+         *
+         * 同时保护「同级 ADMIN」：ADMIN 之间互相降级会造成权限混战，
+         * 且降级者往往是利用 Admin 权限做越权。规则统一为**只能操作比自己低的角色**。
+         *
+         * roleRank 的语义：OWNER=3, ADMIN=2, MEMBER=1, VIEWER=0
+         *   → 只能改 roleRank(target) < roleRank(actor) 的成员
+         */
+        if (roleRank(target.role as MembershipRoleName) >= roleRank(actorRole)) {
+          throw new AppError(
+            'FORBIDDEN',
+            `无权修改「${target.role}」角色的成员。只能管理权限低于自己的成员。`,
+            403,
+            { targetRole: target.role, actorRole },
+          );
+        }
+
+        /**
+         * 目标角色也不能高于自己（防止把 MEMBER 直接提成 OWNER）。
+         * 已有 role === 'OWNER' 的检查覆盖了这条，这里保留一层兜底。
+         */
+        if (roleRank(role) > roleRank(actorRole)) {
+          throw new AppError('FORBIDDEN', '不能授予高于自己的角色', 403);
+        }
+
         // 约束 1：不能降级最后一个 OWNER
         //
         // ⚠️ 这里必须加行锁，否则有 TOCTOU 竞态：
@@ -371,6 +402,14 @@ export const memberRoutes: FastifyPluginAsync = async (app) => {
     async (request, reply) => {
       const tenantId = requireTenantId(request);
       const actorUserId = request.auth?.userId;
+      /**
+       * ⚠️ **必须读 actorRole（P1-1）。**
+       *
+       * 早期这个 handler 完全不读 request.tenantRole —— 任何能通过
+       * `requireRole('OWNER','ADMIN')` 的人都能移除 OWNER，
+       * 只要不是最后一个。ADMIN 因此可以把租户的所有者踢走。
+       */
+      const actorRole = request.tenantRole ?? 'MEMBER';
       const { userId } = request.params;
 
       if (userId === actorUserId) {
@@ -387,6 +426,21 @@ export const memberRoutes: FastifyPluginAsync = async (app) => {
           select: { id: true, role: true },
         });
         if (!target) throw new NotFoundError('成员不存在');
+
+        /**
+         * 纵向越权防护：只能移除权限低于自己的成员。
+         *
+         * 规则与 PATCH 一致：ADMIN 不能移除 OWNER，也不能移除同级 ADMIN。
+         * 否则低权限者可以通过"移除 + 重新邀请"完成权限洗牌。
+         */
+        if (roleRank(target.role as MembershipRoleName) >= roleRank(actorRole)) {
+          throw new AppError(
+            'FORBIDDEN',
+            `无权移除「${target.role}」角色的成员。只能管理权限低于自己的成员。`,
+            403,
+            { targetRole: target.role, actorRole },
+          );
+        }
 
         if (target.role === 'OWNER') {
           // 同样需要行锁：并发移除两个 OWNER 会导致 0 个 OWNER

@@ -82,7 +82,9 @@ describe('配额：调用点必须存在', () => {
     // 不能在 withTenant 内调用（会另占连接，高并发下死锁）
     const idx = routes.indexOf("assertResourceQuota(invitation.tenantId, 'seats', 1)");
     const beforeText = routes.slice(Math.max(0, idx - 600), idx);
-    expect(beforeText, 'seats 校验应在事务外').not.toMatch(/withTenant\([^)]*async \(tx\) => \{\s*$/);
+    expect(beforeText, 'seats 校验应在事务外').not.toMatch(
+      /withTenant\([^)]*async \(tx\) => \{\s*$/,
+    );
   });
 });
 

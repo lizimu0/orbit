@@ -341,11 +341,36 @@ export async function refresh(token: string, meta: AuthMeta): Promise<RefreshRes
     throw new UnauthorizedError('会话数量异常，请重新登录', { reason: 'refresh_family_overflow' });
   }
 
-  // 8) 轮换：先撤销旧行，再建新行
-  await prisma.session.update({
-    where: { id: session.id },
+  /**
+   * 8) 轮换：**原子抢占**旧会话行。
+   *
+   * ⚠️ 必须用带条件的 updateMany，不能用 `update({ where: { id } })`。
+   *
+   *   早期写法：
+   *     await prisma.session.update({ where: { id: session.id }, data: { revokedAt: ... } })
+   *   没有任何"这行还没被撤销"的条件。两个并发请求使用**同一个 refresh token** 时：
+   *     两个都在第 319 行读到 revokedAt = null → 都通过检查
+   *     → 都执行 update（后一个覆盖前一个，无人察觉）
+   *     → 各签发一套新令牌
+   *   结果是**重放检测完全失效**：攻击者与被攻击者各持一套有效会话。
+   *
+   * 现在：条件里加 `revokedAt: null` + 未过期，看影响行数。
+   *   count === 1 → 本请求抢到了，继续轮换
+   *   count === 0 → 已被别的并发请求抢走，说明是重放 → 整族吊销
+   */
+  const claimed = await prisma.session.updateMany({
+    where: {
+      id: session.id,
+      revokedAt: null,
+      expiresAt: { gt: new Date() },
+    },
     data: { revokedAt: new Date(), lastUsedAt: new Date() },
   });
+
+  if (claimed.count !== 1) {
+    await revokeFamily(session.familyId);
+    throw new UnauthorizedError('登录状态已失效，请重新登录', { reason: 'refresh_race' });
+  }
 
   // 角色以数据库为准（用户可能已被降权/移出租户）
   let tenant: { id: string; role: MembershipRoleName } | null = null;

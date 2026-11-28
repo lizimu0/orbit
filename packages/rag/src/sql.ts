@@ -126,6 +126,26 @@ LIMIT $4
 `;
 
 /**
+ * 把关键词里的 LIKE 通配符转义。
+ *
+ * ⚠️ 不转义会让普通查询变成"匹配全库"。
+ *
+ *   关键词最终拼进 `content ILIKE '%' || kw || '%'`。
+ *   如果用户输入含 `%`（如"50% 退款比例"）或 `_`（如 `rate_limit`），
+ *   它们会被 SQL 当作**通配符**：
+ *     `%` → 匹配任意长度
+ *     `_` → 匹配任意单字符
+ *
+ *   极端情况：查询 `"%%"` 会命中**全库所有分块**，返回一堆无关结果；
+ *   而 `"rate_limit"` 会把 `rateXlimit` 也匹配进来，语义错乱。
+ *
+ * 用反斜杠转义（SQL 里 ILIKE 默认转义符就是 `\`），并同时转义 `\` 自身。
+ */
+export function escapeLikePattern(keyword: string): string {
+  return keyword.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/**
  * 把查询拆成用于子串匹配的关键词。
  *
  * ── 为什么必须拆 ──
@@ -277,7 +297,20 @@ export function extractKeywords(query: string, maxKeywords = 8): string[] {
   // 去重 + 截断，按长度降序（长词更有区分度，也优先被加权）
   const unique = [...new Set(words)].filter((w) => w.length >= 2);
   unique.sort((a, b) => b.length - a.length);
-  return unique.slice(0, maxKeywords);
+
+  /**
+   * ⚠️ 返回前必须转义 LIKE 通配符。
+   *
+   * 这些值最终拼进 `content ILIKE '%' || kw || '%'`。
+   * 不转义的话，用户输入里的 `%` / `_` 会被当作通配符：
+   *   "50%"  →  匹配任意内容（等于没有过滤）
+   *   "%%"   →  命中全库所有分块
+   *   "rate_limit" 会把 rateXlimit 也匹配进来
+   *
+   * 转义放在这里（而不是 SQL 侧）的原因：调用方拿到的是可直接参数化的安全值，
+   * 不会有人忘记转义。
+   */
+  return unique.slice(0, maxKeywords).map(escapeLikePattern);
 }
 
 /** 设置 HNSW 召回参数（必须在事务内执行） */

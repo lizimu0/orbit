@@ -87,10 +87,20 @@ export async function lookupPrice(
   provider: ProviderKind | string,
   model: string,
   at: Date = new Date(),
+  /** 可选的当前事务：传入则复用它的连接，避免另开一条 */
+  tx?: TenantTx,
 ): Promise<ModelPricing | null> {
-  // 缓存键用分钟粒度：同分钟内多次调用共享结果
-  const minute = Math.floor(at.getTime() / 60_000);
-  const key = `${String(provider)}:${model}:${minute}`;
+  /**
+   * ⚠️ **缓存键不能含时间桶。**
+   *
+   * 早期把 `Math.floor(at / 60000)` 编进 key —— 每 60 秒必然未命中，
+   * 等于缓存永远只有 1 分钟寿命。而价格是**按 effective_from 取最新**的，
+   * 同一模型的价格在分钟级别根本不会变，这个桶纯属浪费。
+   *
+   * 去掉后，缓存按 CACHE_TTL_MS（见下）自然过期，命中率大幅提升，
+   * 也让下面的"事务内查询"压力小得多。
+   */
+  const key = `${String(provider)}:${model}`;
 
   const cached = cache.get(key);
   if (cached && cached.expiresAt > Date.now()) {
@@ -105,12 +115,20 @@ export async function lookupPrice(
    * 就会把成本算到错误的模型上。先精确匹配更安全。
    */
   const bareModel = stripProviderPrefix(model);
-  let price = await queryPrice(String(provider).toUpperCase(), model, at);
+  let price = await queryPrice(String(provider).toUpperCase(), model, at, tx);
   if (!price && bareModel !== model) {
-    price = await queryPrice(String(provider).toUpperCase(), bareModel, at);
+    price = await queryPrice(String(provider).toUpperCase(), bareModel, at, tx);
   }
 
-  cache.set(key, { value: price, expiresAt: Date.now() + CACHE_TTL_MS });
+  /**
+   * 只有查到价格时才缓存。
+   *
+   * 「查不到」也要缓存的话，一个刚录入价格的模型会在 TTL 内继续被当作无价 ——
+   * 而那意味着成本记 0。宁可多查一次库，也不要让价格空洞持续存在。
+   */
+  if (price) {
+    cache.set(key, { value: price, expiresAt: Date.now() + CACHE_TTL_MS });
+  }
 
   // 简单防爆：缓存超过 1000 条时清掉过期项
   if (cache.size > 1000) {
@@ -130,10 +148,30 @@ interface PriceRow {
   embedding_per_mtok: string | null;
 }
 
-async function queryPrice(provider: string, model: string, at: Date): Promise<ModelPricing | null> {
-  const rows = await withBypass(
-    async (tx) =>
-      tx.$queryRaw<PriceRow[]>`
+/**
+ * 查询价格。
+ *
+ * ⚠️ **必须优先复用调用方的事务。**
+ *
+ *   `model_prices` 没有 RLS（是平台级配置表），早期这里无条件用 `withBypass`
+ *   → 每次 `recordUsage` 都在**已打开的事务里再开一个事务**，占第二条连接。
+ *
+ *   并发事务数达到连接池上限时（容器内常见 5~9），
+ *   新事务永远拿不到连接、旧事务又在等它返回 → **死锁到 P2028 超时**。
+ *   而 chat/service.ts 会吞掉这个异常，导致回答与计费**双双静默丢失**。
+ *
+ *   传入 tx 时直接在它上面查：同一条连接、同一个事务，没有额外开销。
+ */
+async function queryPrice(
+  provider: string,
+  model: string,
+  at: Date,
+  tx?: TenantTx,
+): Promise<ModelPricing | null> {
+  const run = async (client: {
+    $queryRaw: <T>(q: TemplateStringsArray, ...v: unknown[]) => Promise<T>;
+  }): Promise<PriceRow[]> =>
+    client.$queryRaw<PriceRow[]>`
       SELECT input_per_mtok, output_per_mtok, cached_per_mtok, embedding_per_mtok
       FROM model_prices
       WHERE provider::text = ${provider}
@@ -141,8 +179,10 @@ async function queryPrice(provider: string, model: string, at: Date): Promise<Mo
         AND effective_from <= ${at}
       ORDER BY effective_from DESC
       LIMIT 1
-    `,
-  );
+    `;
+
+  // 有事务就用事务（关键：不加锁、不新开连接）
+  const rows = tx ? await run(tx as never) : await withBypass(async (inner) => run(inner as never));
 
   const row = rows[0];
   if (!row) return null;
@@ -336,6 +376,8 @@ export async function recordUsage(
       params.provider ?? 'OPENAI',
       params.model,
       params.occurredAt ?? new Date(),
+      // 传入当前事务：复用连接，避免在开放事务里再开一条（死锁风险）
+      tx,
     );
   } else {
     // 无模型信息时无法定价（例如纯 API 调用计数）
