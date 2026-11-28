@@ -78,9 +78,29 @@ export default function KnowledgePage() {
     }
   }, []);
 
+  /**
+   * 当前应该显示哪个知识库的文档。
+   *
+   * ⚠️ 用 ref 而不是 state：这个值只用于**丢弃过时响应**，
+   *   不参与渲染，用 state 会多一次无谓的重渲染。
+   *
+   *   竞态场景：用户在知识库 A / B 之间快速切换时，
+   *   `loadDocs(A)` 若比 `loadDocs(B)` 晚返回，会把 A 的文档列表
+   *   写到正在显示 B 的界面上 —— 用户看到的是另一个库的文档，
+   *   而且没有任何提示。这类"看起来正常但内容错位"的缺陷最难发现。
+   */
+  const currentBaseRef = useRef<string | null>(null);
+
   const loadDocs = useCallback(async (knowledgeBaseId: string): Promise<DocumentDto[]> => {
+    currentBaseRef.current = knowledgeBaseId;
     const items = await listDocuments(knowledgeBaseId);
-    setDocuments(items);
+    /**
+     * 只有「这次请求的库」仍是当前选中的库时才写入。
+     * 轮询定时器也会调这个函数（同一个 id），所以不影响它。
+     */
+    if (currentBaseRef.current === knowledgeBaseId) {
+      setDocuments(items);
+    }
     return items;
   }, []);
 
@@ -90,6 +110,11 @@ export default function KnowledgePage() {
 
   useEffect(() => {
     if (!selectedId) {
+      /**
+       * 切到"未选中"状态时把 ref 置空 —— 否则此时若有在途请求返回，
+       * 它的 id 仍等于 ref，会把文档列表写进"未选中"的空视图。
+       */
+      currentBaseRef.current = null;
       setDocuments(null);
       return;
     }

@@ -36,6 +36,7 @@ import {
   listAuditLogs,
   RESOURCE_TYPE_LABELS,
 } from '@/lib/audit-api';
+import { useLatestRequest } from '@/lib/hooks/use-latest-request';
 
 export default function AuditPage() {
   const toast = useToast();
@@ -49,24 +50,37 @@ export default function AuditPage() {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
 
+  const latestRequest = useLatestRequest();
+
   const activeFilterCount = [action, from, to].filter(Boolean).length;
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      const result = await listAuditLogs({
-        ...(action ? { action } : {}),
-        ...(from ? { from: new Date(`${from}T00:00:00`).toISOString() } : {}),
-        ...(to ? { to: new Date(`${to}T23:59:59`).toISOString() } : {}),
-        limit: 100,
-      });
+      /**
+       * 三个筛选器（动作/起止日期）变化都会重发请求。
+       * 连续调整时，慢的旧响应可能覆盖新结果 ——
+       * 用户看到的列表与当前筛选条件不符，且没有错误提示。
+       *
+       * 用序号守卫丢弃过时响应（与三个管理端页面同一方案）。
+       */
+      const result = await latestRequest(() =>
+        listAuditLogs({
+          ...(action ? { action } : {}),
+          ...(from ? { from: new Date(`${from}T00:00:00`).toISOString() } : {}),
+          ...(to ? { to: new Date(`${to}T23:59:59`).toISOString() } : {}),
+          limit: 100,
+        }),
+      );
+      // null = 结果已过时，丢弃
+      if (!result) return;
       setEntries(result.items);
       setTotal(result.total);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载审计日志失败'));
       setEntries([]);
     }
-  }, [action, from, to]);
+  }, [action, from, to, latestRequest]);
 
   useEffect(() => {
     void load();

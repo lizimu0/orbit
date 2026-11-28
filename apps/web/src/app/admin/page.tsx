@@ -16,6 +16,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { MiniBarChart } from '@/components/charts/mini-bar-chart';
 import { getPlatformStats, type PlatformStats } from '@/lib/admin-api';
 import { toErrorMessage } from '@/lib/api-client';
+import { useLatestRequest } from '@/lib/hooks/use-latest-request';
 
 /**
  * 平台概览。
@@ -33,15 +34,23 @@ export default function AdminOverviewPage() {
   const [stats, setStats] = useState<PlatformStats | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [days, setDays] = useState(30);
+  /**
+   * 时间范围切换（7/30/90 天）会重发请求。
+   * 快速切换时慢的旧响应可能覆盖新结果 —— 看板显示的区间与所选不符。
+   * 用序号守卫丢弃过时响应。
+   */
+  const latestRequest = useLatestRequest();
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      setStats(await getPlatformStats(days));
+      const result = await latestRequest(() => getPlatformStats(days));
+      if (!result) return;
+      setStats(result);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载平台统计失败'));
     }
-  }, [days]);
+  }, [days, latestRequest]);
 
   useEffect(() => {
     void load();

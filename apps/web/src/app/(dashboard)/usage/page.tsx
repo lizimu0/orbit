@@ -19,6 +19,7 @@ import { ErrorState } from '@/components/error-state';
 import { PageHeader } from '@/components/page-header';
 import { toErrorMessage } from '@/lib/api-client';
 import { getUsageSummary, type UsageSummary } from '@/lib/billing-api';
+import { useLatestRequest } from '@/lib/hooks/use-latest-request';
 
 const DAY_WINDOWS = [7, 30, 90] as const;
 
@@ -26,15 +27,26 @@ export default function UsagePage() {
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [days, setDays] = useState<number>(30);
+  /**
+   * 时间范围切换存在竞态：`days` 变化会重新发请求。
+   * 快速点 7 → 30 → 90 时，若 30 天的响应最慢，它会**最后到达并覆盖**
+   * 90 天的结果 —— 用户看到的数字与自己选的范围不符，且没有报错。
+   *
+   * 用序号守卫丢弃过时响应（与三个管理端页面同一方案）。
+   */
+  const latestRequest = useLatestRequest();
 
   const load = useCallback(async (): Promise<void> => {
     setError(null);
     try {
-      setUsage(await getUsageSummary({ days }));
+      const result = await latestRequest(() => getUsageSummary({ days }));
+      // null = 期间又发起了更新的请求，本次结果已过时
+      if (!result) return;
+      setUsage(result);
     } catch (cause) {
       setError(toErrorMessage(cause, '加载用量失败'));
     }
-  }, [days]);
+  }, [days, latestRequest]);
 
   useEffect(() => {
     void load();
