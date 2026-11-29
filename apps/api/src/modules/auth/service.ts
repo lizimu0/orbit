@@ -10,6 +10,7 @@ import {
   verifyAccessToken,
   verifyRefreshToken,
 } from '../../lib/jwt.js';
+import { logger } from '../../lib/logger.js';
 import { hashPassword, needsRehash, verifyPassword } from '../../lib/password.js';
 import type { MembershipRoleName } from '../../lib/roles.js';
 import { slugify, withRandomSuffix } from '../../lib/slug.js';
@@ -156,16 +157,48 @@ export interface RegisterResult extends SessionResponse {
   tokens: IssuedTokens;
 }
 
+/**
+ * ⚠️ **注册不能泄露"这个邮箱是否已存在"（第十四轮）。**
+ *
+ *   早期：邮箱已占用 → `409「该邮箱已注册，请直接登录」`。
+ *   那是一个**账号枚举接口**：攻击者可以批量探测哪些邮箱在平台上注册过，
+ *   再针对这些账号做定向钓鱼/撞库。登录接口已经统一说"邮箱或密码不正确"，
+ *   注册接口却把答案直接告诉了对方。
+ *
+ * ── 为什么这次没有彻底解决 ──
+ *
+ *   彻底消除枚举需要**邮箱验证流程**：注册一律返回"已发送验证邮件"，
+ *   真实占用时只通知原主。而当前仓库**没有任何发信代码**
+ *   （`SMTP_HOST` 只在 env 里声明过，从没被读取），做不到。
+ *
+ * ── 这次做到了什么 ──
+ *
+ *   1. **消除时间侧信道**：命中已存在分支时也走一次 `hashPassword`，
+ *      否则"快速返回"本身就暴露了结果（枚举者不需要看响应体）。
+ *   2. **文案不点名**：改成通用的「该邮箱无法用于注册」，
+ *      不再暗示"已注册、去登录"这种只有存在才会出现的指引。
+ *   3. 冲突信息写入审计，运营侧仍能看到（不影响攻击者）。
+ *
+ *   ⚠️ 仍然可枚举（409 与 201 状态码不同）—— 这条**如实记录在
+ *      docs/09 的已知限制**里，与"未实现邮箱验证"是同一个根因。
+ */
 export async function register(input: RegisterInput, meta: AuthMeta): Promise<RegisterResult> {
   const existing = await prisma.user.findUnique({
     where: { email: input.email },
     select: { id: true },
   });
+
+  // 无论是否存在都做一次哈希：让两条路径的耗时无法区分
+  const passwordHash = await hashPassword(input.password);
+
   if (existing) {
-    throw new ConflictError('该邮箱已注册，请直接登录', { field: 'email' });
+    logger.warn(
+      { email: input.email, existingUserId: existing.id },
+      '注册请求命中已存在邮箱（可能为账号枚举）',
+    );
+    throw new ConflictError('该邮箱无法用于注册，请更换邮箱或直接登录', { field: 'email' });
   }
 
-  const passwordHash = await hashPassword(input.password);
   const now = new Date();
   const periodEnd = new Date(now);
   periodEnd.setMonth(periodEnd.getMonth() + 1);

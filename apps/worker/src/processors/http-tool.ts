@@ -1,3 +1,6 @@
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
 import {
   SsrfError,
   type UrlGuardOptions,
@@ -5,6 +8,94 @@ import {
   vetRedirect,
   vetUrl,
 } from './ssrf-guard.js';
+
+/**
+ * 把 HTTP 请求钉在**已经校验过的那批 IP** 上。
+ *
+ * ── 为什么必须这样做（第十四轮）──
+ *
+ *   `vetUrl()` 解析域名 → 发现解析结果是内网地址 → 拒绝。
+ *   但随后 `fetch(url)` 会**再解析一次** —— 这两次解析之间，
+ *   攻击者控制的 DNS 可以改答案（DNS rebinding，TTL 设 0 即可）。
+ *
+ *   时序：
+ *     t0  vetUrl('evil.com')  → 1.2.3.4（公网，放行）
+ *     t1  （DNS 改指向 169.254.169.254 / 内网）
+ *     t2  fetch('evil.com')   → 169.254.169.254  ← **检查被绕过**
+ *
+ *   修法与 `webhook-deliver.ts` 完全一致：让 `vetUrl` 的解析结果
+ *   成为**唯一的连接目标**，请求层不再自己解析。TLS SNI 与 Host 头
+ *   仍用原域名（否则证书校验失败），只是把"连哪个 IP"钉死。
+ *
+ * ── 为什么不直接用 undici 的 Agent ──
+ *
+ *   `undici` 不是本仓库的直接依赖（Node 内置 fetch 用的是内部副本，
+ *   无法注入自定义 dispatcher）。所以这里用 node:http/https 的
+ *   `lookup` 选项 —— 那是 Node 官方支持的"自定义解析"入口。
+ */
+function pinnedLookup(resolvedIps: string[]): LookupFunction {
+  const addresses = resolvedIps.map((address) => ({ address, family: isIP(address) }));
+  return (_hostname, options, callback) => {
+    const selected = addresses.filter(({ family }) => !options.family || options.family === family);
+    if (options.all && selected.length) {
+      callback(null, selected);
+    } else if (selected[0]) {
+      callback(null, selected[0].address, selected[0].family);
+    } else {
+      callback(new Error('没有匹配请求地址族的安全 IP'), '');
+    }
+  };
+}
+
+/**
+ * 发一次请求，**连接目标由 vettedIps 决定**（不再自己解析域名）。
+ *
+ * 返回标准 `Response`，让上层逻辑（重定向处理、body.cancel）无需改动。
+ */
+async function requestPinned(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string; timeoutMs: number },
+  vettedIps: string[],
+): Promise<Response> {
+  const target = new URL(url);
+  const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
+
+  return new Promise<Response>((resolve, reject) => {
+    const req = send(
+      target,
+      {
+        method: init.method,
+        headers: init.headers,
+        // TLS SNI / Host 仍用原域名；只有"连哪个 IP"被钉死
+        agent: false,
+        lookup: pinnedLookup(vettedIps),
+        signal: AbortSignal.timeout(init.timeoutMs),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve(
+            new Response(chunks.length > 0 ? Buffer.concat(chunks) : null, {
+              status: res.statusCode ?? 0,
+              statusText: res.statusMessage ?? '',
+              headers: Object.entries(res.headers).flatMap(([key, value]) =>
+                value === undefined
+                  ? []
+                  : Array.isArray(value)
+                    ? value.map((v) => [key, v] as [string, string])
+                    : [[key, value] as [string, string]],
+              ),
+            }),
+          );
+        });
+        res.on('error', reject);
+      },
+    );
+    req.once('error', reject);
+    req.end(init.body);
+  });
+}
 
 /**
  * HTTP 工具执行器。
@@ -111,7 +202,17 @@ export async function executeHttpTool(
   options: HttpToolOptions = {},
 ): Promise<ToolExecutionResult> {
   const startedAt = Date.now();
-  const fetchImpl = options.fetchImpl ?? fetch;
+  /**
+   * ⚠️ **必须保留"是否显式注入"这个信息（第十四轮）。**
+   *
+   *   早期写 `options.fetchImpl ?? fetch` —— 生产环境也总是有值（默认全局 fetch），
+   *   于是"有没有注入"无从区分。下面的 SSRF 修复要靠这个判断：
+   *     · 显式注入（测试）→ 走注入实现，不涉及真实 DNS
+   *     · 未注入（生产）  → 必须走 pinned lookup，否则 DNS rebinding 可绕过检查
+   *
+   *   直接判 `options.fetchImpl !== undefined` 而不是判变量是否有值。
+   */
+  const injectedFetch = options.fetchImpl;
   // let：跨源 301/302/303 重定向需要按 RFC 降级为 GET
   let method = config.method ?? 'GET';
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -157,20 +258,48 @@ export async function executeHttpTool(
 
   // --- 3) 发请求（手动处理重定向） ---
   let currentUrl = vetted.url.toString();
+  /** 历史所有跳的 IP（用于日志审计与返回结果） */
   let resolvedIps = vetted.resolvedIps;
+  /**
+   * **当前这一跳**的 IP —— 实际建立连接时用的就是它。
+   *
+   * 与 `resolvedIps` 分开：后者是累加的审计记录，
+   * 拿它去 lookup 会把上一跳的 IP 也塞进来。
+   */
+  let hopResolvedIps = vetted.resolvedIps;
   let response: Response | null = null;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     let hopResponse: Response;
     try {
-      hopResponse = await fetchImpl(currentUrl, {
-        method,
-        headers,
-        ...(body !== undefined ? { body } : {}),
-        // **关键**：绝不自动跟随。跟随就等于把 SSRF 防护作废。
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      /**
+       * ⚠️ **请求必须钉在已校验的 IP 上（第十四轮）。**
+       *
+       *   早期这里直接 `fetch(currentUrl)` —— 那是**第二次 DNS 解析**。
+       *   `vetUrl` 与 `fetch` 之间若发生 DNS rebinding，检查就被绕过：
+       *     t0  vetUrl('evil.com') → 1.2.3.4（公网，放行）
+       *     t1  DNS 改指向 169.254.169.254
+       *     t2  fetch('evil.com')  → 元数据服务  ← 检查失效
+       *
+       *   现在把 `vetUrl` 的结果作为唯一连接目标（`pinnedLookup`）。
+       *
+       *   测试注入 `fetchImpl` 时仍走旧路径：单测不涉及真实 DNS，
+       *   保留注入点是为了让重定向/凭据剥离等逻辑可测。
+       */
+      hopResponse = injectedFetch
+        ? await injectedFetch(currentUrl, {
+            method,
+            headers,
+            ...(body !== undefined ? { body } : {}),
+            // **关键**：绝不自动跟随。跟随就等于把 SSRF 防护作废。
+            redirect: 'manual',
+            signal: AbortSignal.timeout(timeoutMs),
+          })
+        : await requestPinned(
+            currentUrl,
+            { method, headers, ...(body !== undefined ? { body } : {}), timeoutMs },
+            hopResolvedIps,
+          );
     } catch (error) {
       return {
         ok: false,
@@ -275,6 +404,8 @@ export async function executeHttpTool(
 
       currentUrl = nextVetted.url.toString();
       resolvedIps = [...resolvedIps, ...nextVetted.resolvedIps];
+      // 下一跳只钉自己的 IP（重定向目标已单独过 vetRedirect 校验）
+      hopResolvedIps = nextVetted.resolvedIps;
     } catch (error) {
       return {
         ok: false,

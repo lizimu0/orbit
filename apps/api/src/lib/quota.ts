@@ -1,5 +1,5 @@
 import { PLAN_TIERS, type PlanTierName } from '@orbit/config';
-import { withTenant } from '@orbit/db';
+import { type TenantTx, withTenant } from '@orbit/db';
 import { AppError } from './errors.js';
 
 /**
@@ -136,198 +136,222 @@ export function currentPeriod(now: Date = new Date()): { start: Date; end: Date 
  * 读取当前用量快照。
  *
  * 从 usage_daily 聚合本月数据。注意这里用 withTenant：usage_daily 启用了 RLS。
+ *
+ * ⚠️ **`tx` 可选：已在事务里时传进来，避免再开一条连接（第十四轮）。**
+ *
+ *   席位校验需要"读用量 + 写成员"在**同一事务**里才防得住并发超卖，
+ *   而 `withTenant` 自己开事务 —— 在事务里调它就会另占一条连接
+ *   （与 `loadTenantMembership` 的坑同源）。
  */
 export async function getUsageSnapshot(
   tenantId: string,
   now: Date = new Date(),
+  tx?: TenantTx,
+): Promise<UsageSnapshot> {
+  if (tx) return buildUsageSnapshot(tx, tenantId, now);
+  return withTenant(tenantId, async (inner) => buildUsageSnapshot(inner, tenantId, now));
+}
+
+/** 快照的实际计算（复用调用方事务或新开的事务） */
+async function buildUsageSnapshot(
+  tx: TenantTx,
+  tenantId: string,
+  now: Date,
 ): Promise<UsageSnapshot> {
   const { start, end } = currentPeriod(now);
 
-  return withTenant(tenantId, async (tx) => {
-    // 订阅与其覆盖限额（企业合同可能定制）
-    const subscription = await tx.subscription.findUnique({
-      where: { tenantId },
-      select: { planTier: true, overrides: true, status: true },
-    });
-
-    /**
-     * ⚠️ **订阅失效时回落到 FREE 配额（P1-6）。**
-     *
-     * 早期只看 `subscription.planTier`，不看 status：
-     *   - CANCELED（已取消）仍享受 PRO 的 1000 万 token 配额
-     *   - INCOMPLETE（付款未完成）同样享受
-     *   - TRIALING 也按全量付费配额算（这个可以接受：试用期就该能用）
-     *
-     * 取消后继续占着付费额度，等于"取消也不影响使用" —— 直接影响付费转化。
-     *
-     * 保留 TRIALING：试用期的配额本来就该是完整套餐。
-     */
-    const subscriptionActive =
-      subscription?.status === 'ACTIVE' || subscription?.status === 'TRIALING';
-
-    const tier: PlanTierName = subscriptionActive
-      ? ((subscription?.planTier ?? 'FREE') as PlanTierName)
-      : // 订阅失效/不存在：用租户自身的 tier 做保底（通常是 FREE）
-        (((await tx.tenant.findUnique({ where: { id: tenantId }, select: { planTier: true } }))
-          ?.planTier ?? 'FREE') as PlanTierName);
-
-    // ⚠️ 限额以**数据库的 plans 表**为准，不是代码里的 DEFAULT_LIMITS。
-    //
-    //    管理端可以修改套餐限额（/v1/admin/plans/:tier），
-    //    如果这里读硬编码常量，后台改了不生效 —— 用户看到套餐变了但配额没变。
-    //
-    //    查不到时回落到 DEFAULT_LIMITS：数据库异常不应该把所有人的配额变成 0
-    //    （那会让整个平台不可用，比"配额暂时按默认值算"严重得多）。
-    const plan = await tx.plan.findUnique({
-      where: { tier },
-      select: { limits: true },
-    });
-
-    const base = normalizePlanLimits(plan?.limits, DEFAULT_LIMITS[tier] ?? DEFAULT_LIMITS.FREE);
-
-    /**
-     * overrides 是 JSON，可能只覆盖部分字段。
-     *
-     * ⚠️ **必须清洗，不能直接 `as`（P1-6）。**
-     *
-     *   overrides 由管理端或 SQL 手工写入，值是任意 JSON：
-     *     {"llmTokensPerMonth": "unlimited"}  → `?? base` 不会触发（字符串非 nullish）
-     *       → limits 变成字符串 → 后续 `used > limit` 比较恒为 false → **配额永久失效**
-     *     {"projects": -5}  → 负数被当作"无限"（isUnlimited 判 < 0）→ 同样失效
-     *
-     *   normalizePlanLimits 只接受有限数字、保留 -1 的无限语义、
-     *   其余负值按 0 处理。非法值则回落到 base。
-     */
-    const overrides = normalizePlanLimits(subscription?.overrides, base);
-    const limits: QuotaLimits = {
-      llmTokensPerMonth: overrides.llmTokensPerMonth,
-      runsPerMonth: overrides.runsPerMonth,
-      projects: overrides.projects,
-      kbBytes: overrides.kbBytes,
-    };
-
-    /**
-     * 用量聚合：**历史天用汇总表 + 当日用事实表**。
-     *
-     * ⚠️ 只查 `usage_daily` 会有 **1 小时的免费盲窗**。
-     *
-     *   `usage_daily` 由小时级 rollup 任务写入（每小时第 5 分钟跑）。
-     *   刚产生的用量在汇总前查不到 → 配额判断看到的是"更少的使用量"
-     *   → 用户在每小时的前 5 分钟（以及汇总延迟期间）可以超额使用而不被拦。
-     *
-     *   这不只是"晚一点扣费"：配额是硬限制，越过之后整月的额度就失效了。
-     *
-     * 做法：
-     *   - `day < 今天`：用 usage_daily（已汇总，便宜）
-     *   - `day = 今天`：用 usage_events（实时，准确）
-     *   两者相加即为本月真实用量。
-     */
-    const todayStart = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
-    );
-
-    const [dailyRows, todayRows] = await Promise.all([
-      // 历史天：取汇总表（严格早于今天）
-      tx.usageDaily.groupBy({
-        by: ['kind'],
-        where: { tenantId, day: { gte: start, lt: todayStart } },
-        _sum: { quantity: true },
-      }),
-      // 今天：取事实表，避免等待 rollup
-      tx.usageEvent.groupBy({
-        by: ['kind'],
-        where: { tenantId, occurredAt: { gte: todayStart, lt: end } },
-        _sum: { quantity: true },
-      }),
-    ]);
-
-    /**
-     * token 口径包含三类：
-     *   - LLM_INPUT_TOKENS / LLM_OUTPUT_TOKENS：对话
-     *   - LLM_CACHED_TOKENS：命中缓存的输入（**占额度**，否则可刷缓存绕配额）
-     *   - EMBEDDING_TOKENS：向量化（同样消耗成本，必须计入）
-     *
-     * 早期只算前两类 —— 文档入库的 embedding 完全不占配额，
-     * 租户可以无限上传文档而不触发任何限制。
-     */
-    const TOKEN_KINDS = new Set([
-      'LLM_INPUT_TOKENS',
-      'LLM_OUTPUT_TOKENS',
-      'LLM_CACHED_TOKENS',
-      'EMBEDDING_TOKENS',
-    ]);
-
-    let tokensUsed = 0;
-    for (const row of [...dailyRows, ...todayRows]) {
-      if (TOKEN_KINDS.has(row.kind)) {
-        tokensUsed += Number(row._sum.quantity ?? 0);
-      }
-    }
-
-    // 运行次数：从 runs 表直接数（它是业务主键表，比加个 usage 类型更准确）
-    const runsUsed = await tx.run.count({
-      where: { tenantId, createdAt: { gte: start, lt: end } },
-    });
-
-    /**
-     * 客观资源占用（不是"用量"，而是"当前持有量"）。
-     *
-     * 这三项此前**从未被执行**：`Plan.limits` 里配了 projects / kbBytes，
-     * 但没有任何代码读它们做校验 —— 免费版可以建无限项目、无限上传。
-     */
-    const [projectsUsed, kbBytesRows, membersUsed] = await Promise.all([
-      /**
-       * 项目数：ARCHIVED 也计入。
-       *
-       * 归档项目的数据仍然存在（可以恢复），所以它确实占用额度 ——
-       * 不计入的话，用户可以"归档"来无限绕过项目数上限。
-       */
-      tx.project.count({ where: { tenantId } }),
-      /**
-       * 知识库占用字节数。
-       *
-       * 用文档表的 size_bytes 求和，而不是查对象存储 ——
-       * 存储是外部依赖，配额校验不能依赖它可用；
-       * 且文档记录的 size_bytes 就是入库时写入的真实大小。
-       */
-      tx.document.aggregate({
-        where: { tenantId, status: { not: 'FAILED' } },
-        _sum: { sizeBytes: true },
-      }),
-      // 成员数（seats）：只数 ACTIVE 的成员
-      tx.membership.count({ where: { tenantId, status: 'ACTIVE' } }),
-    ]);
-
-    const kbBytesUsed = Number(kbBytesRows._sum.sizeBytes ?? 0);
-
-    // ⚠️ 限额为 0 时必须特殊处理：`used / 0` 得到 Infinity 或 NaN。
-    //    后者会让 JSON 序列化为 null，前端读 number 会崩；
-    //    前者在 Math.min(100, ...) 后虽然是 100，但语义错了
-    //    （0 限额意味着**一个都不许用**，不是"用满了"）。
-    //
-    //    实际场景：管理员把某套餐的 tokens 设为 0（暂停该档），
-    //    或新建租户的配额尚未配置。
-    const tokensPercent = computePercent(tokensUsed, limits.llmTokensPerMonth);
-    const runsPercent = computePercent(runsUsed, limits.runsPerMonth);
-
-    return {
-      periodStart: start,
-      periodEnd: end,
-      tokensUsed,
-      runsUsed,
-      /** 当前持有的项目数（不含 DELETED） */
-      projectsUsed,
-      /** 知识库占用字节（所有未 FAILED 文档的 size_bytes 之和） */
-      kbBytesUsed,
-      /** ACTIVE 成员数 == 已用席位 */
-      seatsUsed: membersUsed,
-      limits,
-      tokensPercent,
-      runsPercent,
-      projectsPercent: computePercent(projectsUsed, limits.projects),
-      kbBytesPercent: computePercent(kbBytesUsed, limits.kbBytes),
-    };
+  // 订阅与其覆盖限额（企业合同可能定制）
+  const subscription = await tx.subscription.findUnique({
+    where: { tenantId },
+    select: { planTier: true, overrides: true, status: true },
   });
+
+  /**
+   * ⚠️ **订阅失效时回落到 FREE 配额（P1-6）。**
+   *
+   * 早期只看 `subscription.planTier`，不看 status：
+   *   - CANCELED（已取消）仍享受 PRO 的 1000 万 token 配额
+   *   - INCOMPLETE（付款未完成）同样享受
+   *   - TRIALING 也按全量付费配额算（这个可以接受：试用期就该能用）
+   *
+   * 取消后继续占着付费额度，等于"取消也不影响使用" —— 直接影响付费转化。
+   *
+   * 保留 TRIALING：试用期的配额本来就该是完整套餐。
+   */
+  const subscriptionActive =
+    subscription?.status === 'ACTIVE' || subscription?.status === 'TRIALING';
+
+  const tier: PlanTierName = subscriptionActive
+    ? ((subscription?.planTier ?? 'FREE') as PlanTierName)
+    : // 订阅失效/不存在：用租户自身的 tier 做保底（通常是 FREE）
+      (((await tx.tenant.findUnique({ where: { id: tenantId }, select: { planTier: true } }))
+        ?.planTier ?? 'FREE') as PlanTierName);
+
+  // ⚠️ 限额以**数据库的 plans 表**为准，不是代码里的 DEFAULT_LIMITS。
+  //
+  //    管理端可以修改套餐限额（/v1/admin/plans/:tier），
+  //    如果这里读硬编码常量，后台改了不生效 —— 用户看到套餐变了但配额没变。
+  //
+  //    查不到时回落到 DEFAULT_LIMITS：数据库异常不应该把所有人的配额变成 0
+  //    （那会让整个平台不可用，比"配额暂时按默认值算"严重得多）。
+  const plan = await tx.plan.findUnique({
+    where: { tier },
+    select: { limits: true },
+  });
+
+  const base = normalizePlanLimits(plan?.limits, DEFAULT_LIMITS[tier] ?? DEFAULT_LIMITS.FREE);
+
+  /**
+   * overrides 是 JSON，可能只覆盖部分字段。
+   *
+   * ⚠️ **必须清洗，不能直接 `as`（P1-6）。**
+   *
+   *   overrides 由管理端或 SQL 手工写入，值是任意 JSON：
+   *     {"llmTokensPerMonth": "unlimited"}  → `?? base` 不会触发（字符串非 nullish）
+   *       → limits 变成字符串 → 后续 `used > limit` 比较恒为 false → **配额永久失效**
+   *     {"projects": -5}  → 负数被当作"无限"（isUnlimited 判 < 0）→ 同样失效
+   *
+   *   normalizePlanLimits 只接受有限数字、保留 -1 的无限语义、
+   *   其余负值按 0 处理。非法值则回落到 base。
+   */
+  const overrides = normalizePlanLimits(subscription?.overrides, base);
+  const limits: QuotaLimits = {
+    llmTokensPerMonth: overrides.llmTokensPerMonth,
+    runsPerMonth: overrides.runsPerMonth,
+    projects: overrides.projects,
+    kbBytes: overrides.kbBytes,
+  };
+
+  /**
+   * 用量聚合：**历史天用汇总表 + 当日用事实表**。
+   *
+   * ⚠️ 只查 `usage_daily` 会有 **1 小时的免费盲窗**。
+   *
+   *   `usage_daily` 由小时级 rollup 任务写入（每小时第 5 分钟跑）。
+   *   刚产生的用量在汇总前查不到 → 配额判断看到的是"更少的使用量"
+   *   → 用户在每小时的前 5 分钟（以及汇总延迟期间）可以超额使用而不被拦。
+   *
+   *   这不只是"晚一点扣费"：配额是硬限制，越过之后整月的额度就失效了。
+   *
+   * 做法：
+   *   - `day < 今天`：用 usage_daily（已汇总，便宜）
+   *   - `day = 今天`：用 usage_events（实时，准确）
+   *   两者相加即为本月真实用量。
+   */
+  const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+
+  const [dailyRows, todayRows] = await Promise.all([
+    // 历史天：取汇总表（严格早于今天）
+    tx.usageDaily.groupBy({
+      by: ['kind'],
+      where: { tenantId, day: { gte: start, lt: todayStart } },
+      _sum: { quantity: true },
+    }),
+    // 今天：取事实表，避免等待 rollup
+    tx.usageEvent.groupBy({
+      by: ['kind'],
+      where: { tenantId, occurredAt: { gte: todayStart, lt: end } },
+      _sum: { quantity: true },
+    }),
+  ]);
+
+  /**
+   * token 口径包含三类：
+   *   - LLM_INPUT_TOKENS / LLM_OUTPUT_TOKENS：对话
+   *   - LLM_CACHED_TOKENS：命中缓存的输入（**占额度**，否则可刷缓存绕配额）
+   *   - EMBEDDING_TOKENS：向量化（同样消耗成本，必须计入）
+   *
+   * 早期只算前两类 —— 文档入库的 embedding 完全不占配额，
+   * 租户可以无限上传文档而不触发任何限制。
+   */
+  const TOKEN_KINDS = new Set([
+    'LLM_INPUT_TOKENS',
+    'LLM_OUTPUT_TOKENS',
+    'LLM_CACHED_TOKENS',
+    'EMBEDDING_TOKENS',
+  ]);
+
+  let tokensUsed = 0;
+  for (const row of [...dailyRows, ...todayRows]) {
+    if (TOKEN_KINDS.has(row.kind)) {
+      tokensUsed += Number(row._sum.quantity ?? 0);
+    }
+  }
+
+  // 运行次数：从 runs 表直接数（它是业务主键表，比加个 usage 类型更准确）
+  const runsUsed = await tx.run.count({
+    where: { tenantId, createdAt: { gte: start, lt: end } },
+  });
+
+  /**
+   * 客观资源占用（不是"用量"，而是"当前持有量"）。
+   *
+   * 这三项此前**从未被执行**：`Plan.limits` 里配了 projects / kbBytes，
+   * 但没有任何代码读它们做校验 —— 免费版可以建无限项目、无限上传。
+   */
+  const [projectsUsed, kbBytesRows, membersUsed] = await Promise.all([
+    /**
+     * 项目数：ARCHIVED 也计入。
+     *
+     * 归档项目的数据仍然存在（可以恢复），所以它确实占用额度 ——
+     * 不计入的话，用户可以"归档"来无限绕过项目数上限。
+     */
+    tx.project.count({ where: { tenantId } }),
+    /**
+     * 知识库占用字节数。
+     *
+     * 用文档表的 size_bytes 求和，而不是查对象存储 ——
+     * 存储是外部依赖，配额校验不能依赖它可用；
+     * 且文档记录的 size_bytes 就是入库时写入的真实大小。
+     *
+     * ⚠️ **FAILED 也要计入（第十四轮）。**
+     *
+     *   早期写的是 `status: { not: 'FAILED' }`，理由是"失败文档不占索引空间"。
+     *   但**文件本身还留在对象存储里**（解析失败不会删原始文件）：
+     *     · 磁盘被真实占用，额度却不计
+     *     · 更糟的是可被利用：故意上传一个会解析失败的文件
+     *       （超大/异常格式）→ 入库失败 → 额度回落 → 可以无限上传
+     *
+     *   计入的只是"用户账号下真实占了多少字节"，与"能不能被检索"
+     *   是两件事。要释放额度就让用户删文档（删除会同时清理存储）。
+     */
+    tx.document.aggregate({
+      where: { tenantId },
+      _sum: { sizeBytes: true },
+    }),
+    // 成员数（seats）：只数 ACTIVE 的成员
+    tx.membership.count({ where: { tenantId, status: 'ACTIVE' } }),
+  ]);
+
+  const kbBytesUsed = Number(kbBytesRows._sum.sizeBytes ?? 0);
+
+  // ⚠️ 限额为 0 时必须特殊处理：`used / 0` 得到 Infinity 或 NaN。
+  //    后者会让 JSON 序列化为 null，前端读 number 会崩；
+  //    前者在 Math.min(100, ...) 后虽然是 100，但语义错了
+  //    （0 限额意味着**一个都不许用**，不是"用满了"）。
+  //
+  //    实际场景：管理员把某套餐的 tokens 设为 0（暂停该档），
+  //    或新建租户的配额尚未配置。
+  const tokensPercent = computePercent(tokensUsed, limits.llmTokensPerMonth);
+  const runsPercent = computePercent(runsUsed, limits.runsPerMonth);
+
+  return {
+    periodStart: start,
+    periodEnd: end,
+    tokensUsed,
+    runsUsed,
+    /** 当前持有的项目数（不含 DELETED） */
+    projectsUsed,
+    /** 知识库占用字节（所有未 FAILED 文档的 size_bytes 之和） */
+    kbBytesUsed,
+    /** ACTIVE 成员数 == 已用席位 */
+    seatsUsed: membersUsed,
+    limits,
+    tokensPercent,
+    runsPercent,
+    projectsPercent: computePercent(projectsUsed, limits.projects),
+    kbBytesPercent: computePercent(kbBytesUsed, limits.kbBytes),
+  };
 }
 
 /**
@@ -406,8 +430,18 @@ export async function assertResourceQuota(
   dimension: 'projects' | 'kbBytes' | 'seats',
   delta: number,
   now: Date = new Date(),
+  /**
+   * ⚠️ **可选事务：席位校验必须传（第十四轮）。**
+   *
+   *   席位的正确性要求「读已用席位 + 写新成员」在**同一事务**内，
+   *   否则两个并发的接受邀请都会读到"还有一个空位"然后都写入。
+   *
+   *   不传时本函数会自己开事务（旧行为），仅适用于 projects / kbBytes
+   *   这类"单次操作自身幂等、并发窗口可接受"的场景。
+   */
+  tx?: TenantTx,
 ): Promise<void> {
-  const snapshot = await getUsageSnapshot(tenantId, now);
+  const snapshot = await getUsageSnapshot(tenantId, now, tx);
 
   if (dimension === 'projects') {
     const limit = snapshot.limits.projects;
@@ -437,17 +471,21 @@ export async function assertResourceQuota(
   }
 
   // seats：席位上限来自套餐 limits.seats（不是 QuotaLimits 的字段，单独读）
-  const seatsLimit = await withTenant(tenantId, async (tx) => {
-    const sub = await tx.subscription.findUnique({
+  //
+  // 有调用方事务时直接在上面查 —— 席位校验必须在调用方的同一事务里完成，
+  // 否则"读席位 + 写成员"被拆成两个事务，并发下必定超卖。
+  const readSeatsLimit = async (db: TenantTx): Promise<number> => {
+    const sub = await db.subscription.findUnique({
       where: { tenantId },
       select: { planTier: true },
     });
     const tier = (sub?.planTier ?? 'FREE') as PlanTierName;
-    const plan = await tx.plan.findUnique({ where: { tier }, select: { limits: true } });
+    const plan = await db.plan.findUnique({ where: { tier }, select: { limits: true } });
     const raw = (plan?.limits as { seats?: unknown } | null)?.seats;
     if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_SEATS[tier] ?? 2;
     return raw === -1 ? -1 : Math.max(0, raw);
-  });
+  };
+  const seatsLimit = tx ? await readSeatsLimit(tx) : await withTenant(tenantId, readSeatsLimit);
 
   if (seatsLimit >= 0 && snapshot.seatsUsed + delta > seatsLimit) {
     throw new AppError(
@@ -496,4 +534,53 @@ export function planAllows(
     default:
       return false;
   }
+}
+
+const FEATURE_LABELS: Record<'byoProviderKeys' | 'sso' | 'auditExport', string> = {
+  byoProviderKeys: '自带模型密钥（BYO）',
+  sso: '单点登录（SSO）',
+  auditExport: '审计日志导出',
+};
+
+const FEATURE_MIN_TIER: Record<'byoProviderKeys' | 'sso' | 'auditExport', PlanTierName> = {
+  byoProviderKeys: 'PRO',
+  sso: 'TEAM',
+  auditExport: 'TEAM',
+};
+
+/**
+ * 断言当前套餐支持某功能，否则抛 403。
+ *
+ * ── 为什么需要这个（第十四轮）──
+ *
+ *   `planAllows` 早就写好了，但**全仓库零调用方** ——
+ *   也就是说"BYO 只给 PRO 以上"、"SSO 只给 TEAM 以上"、
+ *    "审计导出只给 TEAM 以上"这些定价承诺从未被执行。
+ *
+ *   审计导出这条最具体：路由只检查 `OWNER/ADMIN` 角色，
+ *   免费版租户的 OWNER 也能导出全量审计 CSV。
+ *
+ *   BYO 密钥与 SSO 目前还没有对应接口（见 docs/09 的已知限制），
+ *   所以这里先把**有接口的那一个**接上；另两个留待功能落地时调用本函数。
+ */
+export async function assertPlanFeature(
+  tenantId: string,
+  feature: 'byoProviderKeys' | 'sso' | 'auditExport',
+): Promise<void> {
+  const tier = await withTenant(tenantId, async (tx) => {
+    const sub = await tx.subscription.findUnique({
+      where: { tenantId },
+      select: { planTier: true },
+    });
+    return (sub?.planTier ?? 'FREE') as PlanTierName;
+  });
+
+  if (planAllows(tier, feature)) return;
+
+  throw new AppError(
+    'PLAN_FEATURE_REQUIRED',
+    `${FEATURE_LABELS[feature]}需要 ${FEATURE_MIN_TIER[feature]} 及以上套餐，当前为 ${tier}。请升级套餐后使用。`,
+    403,
+    { feature, currentTier: tier, requiredTier: FEATURE_MIN_TIER[feature] },
+  );
 }

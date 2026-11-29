@@ -57,21 +57,50 @@ describe('回归锁定：邀请接受的其他防护', () => {
   const routes = read('apps/api/src/modules/members/invitation-routes.ts');
   const code = stripComments(routes);
 
-  it('座位配额检查在「接受事务」之外（避免嵌套 withTenant）', () => {
+  it('座位配额检查在「接受事务」之内，且有租户行锁', () => {
     /**
-     * `assertResourceQuota` 内部会另开 withTenant —— 放进接受事务里会占两条连接。
+     * ── 这里的设计被推翻过，说明清楚（第十四轮）──
      *
-     * ⚠️ 注意这个文件里有**三处** `withTenant(invitation.tenantId, ...)`，
-     * 不能用第一个 indexOf 比较，必须锚定到接受那一段（它的下一行是 FOR UPDATE）。
+     *   早期要求"配额检查在事务外"，理由是 `assertResourceQuota` 会另开
+     *   `withTenant`，放进事务会占两条连接。
+     *
+     *   但那个理由只考虑了**连接数**，没考虑**正确性**：
+     *     · 事务外读到的"已用席位"是快照
+     *     · 两张**不同**邀请并发接受时，各自都看到"还有一个空位"
+     *       → 都写入成员 → **席位超卖**
+     *
+     *   而 `FOR UPDATE` 只锁了**邀请行**，能串行化"同一张邀请的重复提交"，
+     *   挡不住"不同邀请并发"。
+     *
+     *   修法：
+     *     1. `assertResourceQuota` 增加可选 `tx` 参数（不再另开事务）
+     *     2. 接受事务里先锁 **tenants 行**，让同租户的成员变更串行
+     *     3. 席位校验移到锁**之内**
+     *
+     *   于是不再有"两条连接"的问题，同时消除超卖。
      */
-    const quotaIdx = code.indexOf("assertResourceQuota(invitation.tenantId, 'seats', 1)");
-    // 接受事务的特征：紧跟着 FOR UPDATE
-    const acceptTxIdx = code.indexOf(
+    const quotaIdx = code.indexOf("assertResourceQuota(invitation.tenantId, 'seats', 1");
+    const inviteLockIdx = code.indexOf(
       'SELECT id FROM invitations WHERE id = ${invitation.id} FOR UPDATE',
     );
+    const tenantLockIdx = code.indexOf(
+      'SELECT id FROM tenants WHERE id = ${invitation.tenantId} FOR UPDATE',
+    );
+
     expect(quotaIdx).toBeGreaterThan(0);
-    expect(acceptTxIdx).toBeGreaterThan(0);
-    expect(quotaIdx, '配额检查应在接受事务之前').toBeLessThan(acceptTxIdx);
+    expect(inviteLockIdx).toBeGreaterThan(0);
+    expect(tenantLockIdx, '必须锁租户行，否则不同邀请并发会超卖').toBeGreaterThan(0);
+
+    // 三者的相对顺序：事务开始 → 锁租户 → 锁邀请 → 席位校验
+    expect(tenantLockIdx, '租户锁应在邀请锁之前').toBeLessThan(inviteLockIdx);
+    expect(inviteLockIdx, '席位校验应在两把锁之后').toBeLessThan(quotaIdx);
+  });
+
+  it('席位校验传入事务（不另开连接）', () => {
+    // 传 tx 是"消除嵌套事务"的关键，同时也是"读一致快照"的前提
+    expect(code).toMatch(
+      /assertResourceQuota\(invitation\.tenantId, 'seats', 1, new Date\(\), tx\)/,
+    );
   });
 
   it('租户停用时拒绝接受邀请', () => {

@@ -76,14 +76,17 @@ describe('配额：调用点必须存在', () => {
     expect(routes).toMatch(/assertResourceQuota\(tenantId, 'kbBytes'/);
   });
 
-  it('接受邀请校验 seats 限额，且在事务外', () => {
+  it('接受邀请校验 seats 限额，且在事务内传入 tx', () => {
+    /**
+     * 早期要求"在事务外"，理由是避免嵌套 withTenant 占两条连接。
+     * 但那会导致席位超卖（并发接受各自看到空位）——
+     * 第十四轮改为：`assertResourceQuota` 增加可选 tx 参数，
+     * 接受事务里锁租户行后调用它。两条连接的问题随之消失。
+     */
     const routes = read('apps/api/src/modules/members/invitation-routes.ts');
-    expect(routes).toMatch(/assertResourceQuota\(invitation\.tenantId, 'seats', 1\)/);
-    // 不能在 withTenant 内调用（会另占连接，高并发下死锁）
-    const idx = routes.indexOf("assertResourceQuota(invitation.tenantId, 'seats', 1)");
-    const beforeText = routes.slice(Math.max(0, idx - 600), idx);
-    expect(beforeText, 'seats 校验应在事务外').not.toMatch(
-      /withTenant\([^)]*async \(tx\) => \{\s*$/,
+    // 传 tx 是关键：既复用连接，又读到锁内的一致快照
+    expect(routes).toMatch(
+      /assertResourceQuota\(invitation\.tenantId, 'seats', 1, new Date\(\), tx\)/,
     );
   });
 });

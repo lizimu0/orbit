@@ -4,7 +4,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError } from '../../lib/errors.js';
-import { assertResourceQuota } from '../../lib/quota.js';
+import { assertQuota, assertResourceQuota } from '../../lib/quota.js';
 import { MAX_UPLOAD_BYTES } from '../../lib/storage.js';
 import {
   authenticate,
@@ -96,6 +96,22 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
        * 用 body.byteLength 预检：文件已经读进内存了，不需要再查存储。
        */
       await assertResourceQuota(tenantId, 'kbBytes', body.byteLength);
+
+      /**
+       * ⚠️ **入库也要计入 token 额度（第十四轮）。**
+       *
+       *   早期这里只查 `kbBytes`（存储容量）。但入库流程会对全文做
+       *   **embedding** —— 那是真实的模型调用，按 token 计费、也占套餐额度。
+       *
+       *   后果：对话已经被 402 拦住（token 用完），上传仍能继续调用嵌入接口。
+       *   用户可以通过"上传文档"无限消耗平台的 embedding 成本。
+       *
+       *   估算口径：中文约 1 token / 1.5 字节、英文约 1 token / 4 字节，
+       *   取保守值 **2 字节/token**（宁可高估，避免额度被绕过）。
+       *   这是**预检**：真实消耗在 worker 里按实际 token 记账。
+       */
+      const estimatedEmbeddingTokens = Math.ceil(body.byteLength / 2);
+      await assertQuota(tenantId, estimatedEmbeddingTokens);
 
       const result = await uploadDocument({
         tenantId,

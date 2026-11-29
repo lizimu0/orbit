@@ -211,27 +211,30 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
       }
 
       /**
-       * ⚠️ 席位校验（P0-3）：`Plan.limits.seats` 此前从未被执行 ——
-       * 一个 2 席位的免费套餐可以拉进无限成员。
+       * ⚠️ **席位校验必须与成员写入在同一事务内（第十四轮）。**
        *
-       * **必须在事务外调用**：assertResourceQuota 内部会开自己的 withTenant，
-       * 在已打开的事务里嵌套调用会**另占一条连接** ——
-       * 高并发下连接池耗尽即成死锁（与 P1-3 是同一类缺陷）。
+       *   早期在事务外调 `assertResourceQuota(..., 'seats', 1)`：
+       *     · 它自己开一个事务 → 读到的"已用席位"是**那一刻**的快照
+       *     · 两张**不同**的邀请并发接受时，各自都看到"还有一个空位"
+       *     · 随后两个事务各自写入成员 → **席位超卖**
        *
-       * 只在"确实要新增成员"时检查：幂等分支（已是成员）不占新席位。
+       *   事务内的 `FOR UPDATE` 锁的是**邀请行**，只能串行化"同一张邀请"
+       *   的重复提交，挡不住"不同邀请"的并发。
+       *
+       *   现在把校验搬进下面的租户事务，并额外锁 **tenants 行** ——
+       *   同一租户的所有接受请求因此串行化，第二个会读到已经加进来的成员。
+       *
+       *   `alreadyMember` 的判断同样必须在锁内（它也是 TOCTOU）。
        */
-      const alreadyMember = await withTenant(invitation.tenantId, async (tx) =>
-        tx.membership.findFirst({
-          where: { tenantId: invitation.tenantId, userId: user.id },
-          select: { id: true },
-        }),
-      );
-      if (!alreadyMember) {
-        await assertResourceQuota(invitation.tenantId, 'seats', 1);
-      }
-
-      // ── 接受：创建 membership + 标记 acceptedAt（同一事务）──
+      // ── 接受：席位校验 + 创建 membership + 标记 acceptedAt（同一事务）──
       const result = await withTenant(invitation.tenantId, async (tx) => {
+        /**
+         * 锁**租户行**：这是"同一租户的成员变更必须串行"的守卫。
+         *
+         * 用 `SELECT ... FOR UPDATE` 而不是 advisory lock：
+         * 事务结束自动释放，不会出现"锁没释放"的悬挂状态。
+         */
+        await tx.$queryRaw`SELECT id FROM tenants WHERE id = ${invitation.tenantId} FOR UPDATE`;
         /**
          * ⚠️ **必须锁住邀请行（P2）。**
          *
@@ -262,6 +265,14 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
           });
           return { role: existing.role, alreadyMember: true };
         }
+
+        /**
+         * 席位校验：此时已持有租户行锁，且确认要新增成员。
+         *
+         * 传 `tx` 让它在**本事务**里读快照 —— 并发接受请求已被租户行锁
+         * 串行化，第二个会读到第一个刚提交的成员，所以不会超卖。
+         */
+        await assertResourceQuota(invitation.tenantId, 'seats', 1, new Date(), tx);
 
         try {
           await tx.membership.create({

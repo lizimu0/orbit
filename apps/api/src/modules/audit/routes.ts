@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { NotFoundError } from '../../lib/errors.js';
+import { assertPlanFeature } from '../../lib/quota.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requireRole, requireTenantId, resolveTenant } from '../../middleware/tenant.js';
 import { csvEscape } from './csv.js';
@@ -229,6 +230,21 @@ export const auditRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request, reply) => {
       const tenantId = requireTenantId(request);
+
+      /**
+       * ⚠️ **导出是付费功能，必须校验套餐（第十四轮）。**
+       *
+       *   `planAllows(tier, 'auditExport')` 早就在 quota.ts 里写好了，
+       *   但**全仓库零调用方** —— 定价承诺从未被执行。
+       *   路由此前只检查 `OWNER/ADMIN` 角色，免费租户的 OWNER 也能导出全量 CSV。
+       *
+       *   注意权限与套餐是**两个独立维度**：
+       *     · 角色决定"这个人能不能看审计"
+       *     · 套餐决定"这个租户买没买导出能力"
+       *   两者都要过。
+       */
+      await assertPlanFeature(tenantId, 'auditExport');
+
       const { action, resourceType, actorUserId, from, to } = request.query;
 
       const EXPORT_LIMIT = 10_000;
