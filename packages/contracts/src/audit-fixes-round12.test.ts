@@ -238,29 +238,38 @@ describe('P2-2: embedding 的 priced 标记必须真正传递', () => {
   });
 });
 
-describe('P2-3: 审计回填要能修正旧记录的归属', () => {
+describe('P2-3: 审计回填不能 UPDATE（append-only 触发器会拒）', () => {
   const sql = read('packages/db/prisma/sql/08_backfill_platform_audit.sql');
   const body = stripComments(sql);
 
-  it('用 DO UPDATE 而非 DO NOTHING', () => {
+  it('**必须是 DO NOTHING** —— `platform_audit_logs` 有 BEFORE UPDATE 触发器', () => {
     /**
-     * 改回去会怎样：上一版把 target_tenant_id 一律写成 NULL 的记录
-     * 已经在库里，DO NOTHING 让它们**永远不会被修正** ——
-     * "这个租户被谁在什么时候停过"永久无法按租户检索。
+     * ── 这里曾经"修错过"（第十三轮 P1-3）──
+     *
+     *   第十二轮为了解决"旧记录 target_tenant_id 永远补不上"，
+     *   把 `DO NOTHING` 改成了 `DO UPDATE`。
+     *
+     *   但 `platform_audit_logs` 上有：
+     *     CREATE TRIGGER platform_audit_logs_append_only
+     *       BEFORE DELETE OR UPDATE ON platform_audit_logs
+     *       FOR EACH ROW EXECUTE FUNCTION app.reject_mutation();
+     *
+     *   实测报错：
+     *     ERROR: table platform_audit_logs is append-only, UPDATE is not allowed
+     *
+     *   而 `sql:apply` 每次部署都重放这个脚本 ——
+     *   于是**每次部署都会失败**，整个服务起不来。
+     *
+     *   一个"补字段"的好意变成了 P0：平台审计的防篡改
+     *   比"归属字段补全"重要得多，不该为补字段去关掉触发器。
      */
-    expect(body).toMatch(/ON CONFLICT \("id"\) DO UPDATE/);
-    expect(body).toMatch(/SET "target_tenant_id" = EXCLUDED\."target_tenant_id"/);
+    expect(body).toMatch(/ON CONFLICT \("id"\) DO NOTHING/);
+    expect(body).not.toMatch(/DO UPDATE/);
   });
 
-  it('只改 target_tenant_id，不篡改审计原始字段', () => {
-    // 审计日志 append-only：内容字段不能被回填覆盖
-    const setClause = body.slice(body.indexOf('DO UPDATE'), body.indexOf('DO UPDATE') + 600);
-    expect(setClause).not.toMatch(/"created_at"\s*=/);
-    expect(setClause).not.toMatch(/"before"\s*=/);
-    expect(setClause).not.toMatch(/"after"\s*=/);
-  });
-
-  it('只补空，不覆盖已有归属', () => {
-    expect(body).toMatch(/"platform_audit_logs"\."target_tenant_id" IS NULL/);
+  it('无法自动修正的记录要 WARNING 报出来（只报不修）', () => {
+    // 静默当它不存在是最坏的选择：运维永远不知道有多少条要人工核对
+    expect(body).toMatch(/RAISE WARNING/);
+    expect(body).toMatch(/target_tenant_id 为空/);
   });
 });

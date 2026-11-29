@@ -76,36 +76,35 @@ FROM "audit_logs" a
 LEFT JOIN "users" u ON u."id" = a."actor_user_id"
 WHERE a."action" LIKE 'platform.%'
 /**
- * ⚠️ **不能只用 `DO NOTHING`（第十二轮 P2-3）。**
+ * ⚠️ **不能 UPDATE `platform_audit_logs` —— 它是 append-only（第十三轮 P1-3）。**
  *
- *   本脚本每次部署都会重放。上一版把 `target_tenant_id` 一律写成 NULL，
- *   那些记录已经在库里了 —— 于是：
+ *   该表有触发器：
+ *     CREATE TRIGGER platform_audit_logs_append_only
+ *       BEFORE DELETE OR UPDATE ON platform_audit_logs
+ *       FOR EACH ROW EXECUTE FUNCTION app.reject_mutation();
  *
- *     · `DO NOTHING`  → 已存在的记录**永远不会被修正**，
- *       历史上被置空归属的 "tenant.suspended" 永久丢失租户信息
- *     · 重复执行也不会产生新行（id 是主键），
- *       所以"重复记录"本身不是问题；**问题是旧记录无法自我修复**
+ *   实测（不带任何 catch）：
+ *     ERROR: table platform_audit_logs is append-only, UPDATE is not allowed
  *
- *   现在改成 `DO UPDATE`，且**只**更新 target_tenant_id：
- *   - 不动 created_at / before / after / ip 等审计原始字段
- *     （审计日志一旦写入就不该被改写，这是 append-only 的精神）
- *   - 只在"本次算出了非空归属、而库里是空"时修正，
- *     绝不把已有的非空值改小或改错
+ *   上一版为了"修正旧记录的 target_tenant_id"，写成了 `DO UPDATE` ——
+ *   后果是**每次部署的 sql:apply 都直接失败**（sql:apply 每次重放全部脚本）。
+ *   一个"修正归属"的好意，变成了让整个部署起不来的 P0。
  *
- *   这样已部署的库在下次部署时会自动补齐归属，且不会篡改历史内容。
+ *   所以这里只能 `DO NOTHING`。归属缺失的历史记录**保持原样**，
+ *   由下面的 WARNING 报出来让人工处理 —— 平台审计的完整性
+ *   比"字段补全"重要得多，不该为了补字段去关掉防篡改触发器。
  */
-ON CONFLICT ("id") DO UPDATE
-  SET "target_tenant_id" = EXCLUDED."target_tenant_id"
-  WHERE
-    -- 仅当本次能确定归属，且库里尚无归属时才修正
-    EXCLUDED."target_tenant_id" IS NOT NULL
-    AND "platform_audit_logs"."target_tenant_id" IS NULL;
+ON CONFLICT ("id") DO NOTHING;
 
 -- 2) 从租户可见的审计中删除（临时禁用 append-only 触发器）
 --
 -- audit_logs 有 append-only 触发器，正常 DELETE 会被拒。
 -- 这里是**有意的数据迁移**，不是篡改：记录被移到平台表，
 -- 平台管理员仍能查到，只是不再对普通租户可见。
+--
+-- ⚠️ 只临时禁用 **audit_logs** 的触发器（这里确实要删行）。
+--    `platform_audit_logs` 的触发器**绝不能禁用** —— 那张表只允许追加，
+--    任何 UPDATE 都会被 reject_mutation() 拒绝（第十三轮 P1-3 实测）。
 --
 -- 触发器可能不存在：
 --   - 全新部署：02_rls.sql 与 08 在同一事务里，02 先执行，触发器已存在
@@ -144,6 +143,35 @@ BEGIN
       AND tgrelid = 'public.audit_logs'::regclass
   ) THEN
     ALTER TABLE "audit_logs" ENABLE TRIGGER "audit_logs_append_only";
+  END IF;
+END
+$$;
+
+/**
+ * 报出「针对租户的处置记录，但平台侧归属为空」的历史遗留。
+ *
+ * 这些是上一版脚本把 `target_tenant_id` 一律写 NULL 留下的。
+ * 现在不能用 UPDATE 修正（append-only 触发器会拒绝），
+ * 所以**只报不修** —— 让运维知道有多少条需要人工核对，
+ * 而不是静默地当它不存在。
+ *
+ * 用 WARNING 而不是 EXCEPTION：这类历史数据缺失不该阻断部署，
+ * 但必须在部署日志里可见。
+ */
+DO $$
+DECLARE
+  missing_owner_count integer;
+BEGIN
+  SELECT count(*) INTO missing_owner_count
+  FROM "platform_audit_logs"
+  WHERE "action" IN ('platform.tenant.suspended', 'platform.tenant.restored')
+    AND "target_tenant_id" IS NULL;
+
+  IF missing_owner_count > 0 THEN
+    RAISE WARNING
+      '有 % 条租户处置审计记录的 target_tenant_id 为空（上一版脚本遗留）。'
+      '该表 append-only，无法自动修正；如需补全请人工核对后重新写入正确记录。',
+      missing_owner_count;
   END IF;
 END
 $$;

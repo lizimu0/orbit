@@ -78,12 +78,39 @@
 DO $$
 DECLARE
   restored_count integer;
+  suspicious_count integer;
 BEGIN
+  /**
+   * ⚠️ **恢复前必须确认金额合理（第十三轮 P1-4）。**
+   *
+   *   上一版的恢复逻辑只检查"有收款痕迹"，**完全没看金额**：
+   *     - `total_usd = 0` 却标 PAID → 平台看板的 `paidUsd` 混入零元单，
+   *       平均值/转化率全部失真
+   *     - 金额为负（历史脏数据）→ 直接从收入里减掉
+   *   有 `paid_at` 不等于"金额可信"。恢复是**改账**动作，
+   *   改之前至少要看一眼改完之后的数是不是正常的。
+   */
+  SELECT count(*) INTO suspicious_count
+  FROM invoices i
+  WHERE i.status = 'VOID'
+    AND (i.paid_at IS NOT NULL OR i.provider_ref IS NOT NULL)
+    AND (i.total_usd <= 0 OR i.total_usd IS NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM invoices o
+      WHERE o.tenant_id = i.tenant_id
+        AND o.period_start = i.period_start
+        AND o.status <> 'VOID'
+        AND o.id <> i.id
+    );
+
   WITH candidates AS (
     SELECT i.id
     FROM invoices i
     WHERE i.status = 'VOID'
       AND (i.paid_at IS NOT NULL OR i.provider_ref IS NOT NULL)
+      -- 金额必须为正：零元/负元的账不该被标成"已收款"
+      AND i.total_usd IS NOT NULL
+      AND i.total_usd > 0
       -- 该周期还没有其他有效账单，恢复后不会撞唯一索引
       AND NOT EXISTS (
         SELECT 1 FROM invoices o
@@ -104,6 +131,13 @@ BEGIN
       '已恢复 % 张被上一版脚本误作废的已收款账单（VOID → PAID）。'
       '请核对这些账单的 paid_at / provider_ref 是否与银行流水一致。',
       restored_count;
+  END IF;
+
+  IF suspicious_count > 0 THEN
+    RAISE WARNING
+      '有 % 张账单有收款痕迹但金额 <= 0（或为空），未自动恢复。'
+      '这类账目本身可疑，请人工核对后再决定是否计入收入。',
+      suspicious_count;
   END IF;
 END
 $$;

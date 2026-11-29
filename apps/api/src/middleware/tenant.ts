@@ -49,32 +49,78 @@ export interface TenantMembership {
 /**
  * 校验 (tenantId, userId) 的 membership 并返回租户视图。
  * 单独导出，供 auth/me、tenants 路由复用，避免重复写查询。
+ *
+ * ⚠️ **它会自己开一个事务（= 从连接池取一条连接）。**
+ *
+ *   因此**不要在已打开的事务里调用它** —— 那会形成"事务内再开事务"，
+ *   一次请求占两条连接。并发上来直接打满连接池，
+ *   表现为 P2028 超时，而异常常被吞掉。
+ *
+ *   若你已经在事务里，用 `loadTenantMembershipWithTx(tx, ...)`。
  */
 export async function loadTenantMembership(
   tenantId: string,
   userId: string,
 ): Promise<TenantMembership | null> {
-  return withTenant(tenantId, async (tx) => {
-    const membership = await tx.membership.findUnique({
-      where: { tenantId_userId: { tenantId, userId } },
-      select: { role: true, status: true },
-    });
-    if (membership?.status !== 'ACTIVE') return null;
+  return withTenant(tenantId, async (tx) => loadTenantMembershipWithTx(tx, tenantId, userId));
+}
 
-    const tenant = await tx.tenant.findUnique({
-      where: { id: tenantId },
-      select: { slug: true, name: true, planTier: true, status: true },
-    });
-    if (tenant?.status !== 'ACTIVE') return null;
-
-    return {
-      tenantId,
-      role: membership.role as MembershipRoleName,
-      slug: tenant.slug,
-      name: tenant.name,
-      planTier: tenant.planTier,
+/**
+ * 在**调用方已有的事务**里校验 membership。
+ *
+ * ── 为什么单独抽出（第十三轮 P1-2）──
+ *
+ *   刷新令牌的轮换已经包在 `prisma.$transaction` 里（撤销旧会话 +
+ *   建新会话必须原子）。而它内部需要读 membership 决定租户上下文。
+ *
+ *   早期直接调 `loadTenantMembership` —— 那是 `withTenant` 包的，
+ *   于是**在事务里又开了一个事务**：
+ *     - 一个刷新请求占两条连接
+ *     - 并发几十个刷新（多标签页 / 移动端重试 / SSR+客户端双刷）就打满池
+ *     - 更糟的是这段正处于"旧 token 已撤销、新 token 未签发"的窗口内，
+ *       一旦超时，用户被迫重新登录
+ *
+ *   复用同一个 `tx` 后，整个轮换只占一条连接。
+ */
+export async function loadTenantMembershipWithTx(
+  tx: { membership: unknown; tenant: unknown },
+  tenantId: string,
+  userId: string,
+): Promise<TenantMembership | null> {
+  // 类型上 tx 是 Prisma 事务客户端；这里用窄接口避免把 Prisma 类型散到各处
+  const db = tx as unknown as {
+    membership: {
+      findUnique: (args: unknown) => Promise<{ role: string; status: string } | null>;
     };
+    tenant: {
+      findUnique: (args: unknown) => Promise<{
+        slug: string;
+        name: string;
+        planTier: string;
+        status: string;
+      } | null>;
+    };
+  };
+
+  const membership = await db.membership.findUnique({
+    where: { tenantId_userId: { tenantId, userId } },
+    select: { role: true, status: true },
   });
+  if (membership?.status !== 'ACTIVE') return null;
+
+  const tenant = await db.tenant.findUnique({
+    where: { id: tenantId },
+    select: { slug: true, name: true, planTier: true, status: true },
+  });
+  if (tenant?.status !== 'ACTIVE') return null;
+
+  return {
+    tenantId,
+    role: membership.role as MembershipRoleName,
+    slug: tenant.slug,
+    name: tenant.name,
+    planTier: tenant.planTier,
+  };
 }
 
 /**

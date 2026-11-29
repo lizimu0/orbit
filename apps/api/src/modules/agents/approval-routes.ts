@@ -243,7 +243,33 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
          *   注意用 409（冲突）而不是 400：请求本身合法，只是时序过期了。
          *   前端收到这个码应当刷新运行详情，而不是重试。
          */
-        if (run.approvalSeq >= expectedApprovalSeq) {
+        /**
+         * ⚠️ **区分"过期重试"与"同一请求的成功重试"（第十三轮 P2-1）。**
+         *
+         *   `run.approvalSeq` 是**已通过的次数**。客户端审批第 N 个节点时传 N。
+         *
+         *   两种「序号已经追上」的情形，含义完全不同：
+         *
+         *     A) **同一次审批的重复提交**（网络超时后客户端重发）
+         *        第一次成功了 → approvalSeq 从 N-1 变成 N
+         *        重试时传的仍是 N → `approvalSeq >= expected` 成立
+         *        但这次审批**已经生效**了，用户其实成功了。
+         *
+         *     B) **上一个节点的迟到重试**（真正要防的）
+         *        节点 N 早已通过，worker 已走到节点 N+1 并再次挂起
+         *        此时传 N 就是过期请求，绝不能放行节点 N+1。
+         *
+         *   两者的区分点：**run 当前的状态**。
+         *     · 情形 A：run 已不等待审批（QUEUED/RUNNING/SUCCEEDED/FAILED）
+         *       → 本次是重复提交，返回成功幂等结果（走到下面的 status 映射）
+         *     · 情形 B：run 又变成 AWAITING_APPROVAL（在等下一个节点）
+         *       → 本次是过期重试，必须拒绝
+         *
+         *   早期只判断序号，把 A 也拒成 409 ——
+         *   用户看到「已处理完成」，会以为审批失败而去找人重试。
+         */
+        const isWaitingAgain = run.status === 'AWAITING_APPROVAL';
+        if (run.approvalSeq >= expectedApprovalSeq && isWaitingAgain) {
           throw new AppError(
             'APPROVAL_ALREADY_DECIDED',
             `第 ${expectedApprovalSeq} 次审批已经处理完成（当前已进行到第 ${run.approvalSeq + 1} 次），本次请求是过期重试`,

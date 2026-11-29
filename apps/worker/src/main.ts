@@ -2,7 +2,7 @@ import { getEnv, QUEUE_NAMES } from '@orbit/config';
 import { prisma } from '@orbit/db';
 import { type Job, Worker } from 'bullmq';
 import { logger } from './logger.js';
-import { type AgentRunJob, agentRunProcessor } from './processors/agent-run.js';
+import { type AgentRunJob, agentRunProcessor, reapOrphanedRun } from './processors/agent-run.js';
 import { type BillingRunJob, billingRunProcessor } from './processors/billing-run.js';
 import { type DocumentIngestJob, documentIngestProcessor } from './processors/document-ingest.js';
 import { type UsageRollupJob, usageRollupProcessor } from './processors/usage-rollup.js';
@@ -50,6 +50,26 @@ function attachEvents<T>(worker: Worker<T>, queueName: string): void {
       },
       isFinal ? 'job failed permanently' : 'job failed, will retry',
     );
+
+    /**
+     * ⚠️ **agent-run 最终失败时必须清理孤儿运行（第十三轮 P1-5）。**
+     *
+     *   `agent-run` 的队列配置是 `attempts: 1`（不自动重试）。
+     *   若 `failRun` 的 4 次重试（约 3.5s）也没能把状态写进去
+     *   （数据库中断超过这个窗口），job 就此结束，而 run **仍是 RUNNING**：
+     *   前端永远转圈、费用已产生、没有任何机制会再碰它。
+     *
+     *   这里是最后一个还知道 runId 的地方 —— job.data 里带着它。
+     */
+    if (queueName === QUEUE_NAMES.AGENT_RUN && isFinal && job) {
+      const data = job.data as AgentRunJob;
+      // 不 await：failed 回调是同步的，也不该阻塞队列消费
+      void reapOrphanedRun({
+        runId: data.runId,
+        tenantId: data.tenantId,
+        reason: `Worker 未能写入终态：${error.message}`,
+      });
+    }
   });
 
   worker.on('error', (error: Error) => {

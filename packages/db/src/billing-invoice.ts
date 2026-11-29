@@ -353,8 +353,26 @@ export async function generateInvoice(
         ? -1
         : Number(tenant.plan_token_limit);
 
+  /**
+   * 超额 token 量。
+   *
+   * ⚠️ **判据是 `>= 0`，不是 `> 0`（第十三轮 P2-3）。**
+   *
+   *   语义约定（与 `quota.ts` 的 `normalizePlanLimits` 一致）：
+   *     · 缺省 → 用套餐默认
+   *     · -1   → 不限，不收超额
+   *     · 0    → **额度为 0**：任何用量都算超额
+   *
+   *   早期写的是 `contractTokenLimit > 0` —— 于是额度 0 被当成"没有额度"，
+   *   `overageTokens` 恒为 0：客户合同额度是 0（试用、纯 BYO、
+   *   或明确约定"全部按量计费"）时，**整月的用量一分超额费都不收**。
+   *   这与上面注释里写的语义完全相反。
+   *
+   *   现在用 `>= 0`：额度 0 时 `platformTokens - 0` 全量计入超额。
+   *   负数（只有 -1 有意义）仍然不收。
+   */
   const overageTokens =
-    contractTokenLimit > 0 && usage.platformTokens > contractTokenLimit
+    contractTokenLimit >= 0 && usage.platformTokens > contractTokenLimit
       ? usage.platformTokens - contractTokenLimit
       : 0;
 

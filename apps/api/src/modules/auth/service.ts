@@ -13,7 +13,7 @@ import {
 import { hashPassword, needsRehash, verifyPassword } from '../../lib/password.js';
 import type { MembershipRoleName } from '../../lib/roles.js';
 import { slugify, withRandomSuffix } from '../../lib/slug.js';
-import { loadTenantMembership } from '../../middleware/tenant.js';
+import { loadTenantMembershipWithTx } from '../../middleware/tenant.js';
 import type { LoginInput, RegisterInput, SessionResponse } from './schemas.js';
 
 /**
@@ -417,9 +417,17 @@ export async function refresh(token: string, meta: AuthMeta): Promise<RefreshRes
     if (claimed.count !== 1) return null;
 
     // 角色以数据库为准（用户可能已被降权/移出租户）
+    /**
+     * ⚠️ **必须用 `...WithTx` 版本（第十三轮 P1-2）。**
+     *
+     *   这里已经在 `prisma.$transaction` 内 —— 若调普通的
+     *   `loadTenantMembership`，它内部会再 `withTenant()` 开一个新事务，
+     *   一次刷新就占**两条连接**。并发刷新打满连接池后 P2028 超时，
+     *   而此时旧 token 已撤销、新 token 未签发 → 用户被迫重新登录。
+     */
     let tenant: { id: string; role: MembershipRoleName } | null = null;
     if (session.tenantId) {
-      const membership = await loadTenantMembership(session.tenantId, session.userId);
+      const membership = await loadTenantMembershipWithTx(tx, session.tenantId, session.userId);
       if (membership) {
         tenant = { id: membership.tenantId, role: membership.role };
       }

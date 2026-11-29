@@ -257,7 +257,24 @@ export interface RepoReader {
 export function createRepoReader(repoRoot: string): RepoReader {
   return {
     read(relPath: string): string {
-      return readFileSync(join(repoRoot, relPath.replaceAll('/', '\\')), 'utf8');
+      /**
+       * ⚠️ **不要手动把 `/` 换成 `\\`（第十三轮 P1-1）。**
+       *
+       *   早期写的是 `relPath.replaceAll('/', '\\')` —— 那是 Windows 专用写法。
+       *   在 Ubuntu CI 上，反斜杠不是分隔符，于是拼出：
+       *
+       *     /home/runner/work/orbit/apps\api\src\modules\chat\service.ts
+       *
+       *   这是一个**字面包含反斜杠的文件名**，`readFileSync` 直接 ENOENT，
+       *   整个 `pnpm check:invariants` 崩掉 —— 把 CI 完全阻断。
+       *
+       *   Windows 上永远发现不了：`path.join` 会把 `/` 自动归一成 `\`，
+       *   两种写法结果一样。这正是"本地全绿、CI 全红"的典型成因。
+       *
+       *   正确做法：交给 `path.join` 处理分隔符 —— 它按当前平台选择，
+       *   传入的 posix 风格相对路径在 Windows 上也会被正确解析。
+       */
+      return readFileSync(join(repoRoot, relPath), 'utf8');
     },
   };
 }

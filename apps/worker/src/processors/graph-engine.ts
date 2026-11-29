@@ -193,6 +193,24 @@ export interface NodeExecution {
     priced?: boolean;
     credentialSource?: 'PLATFORM' | 'BYO';
     occurredAt?: Date;
+    /**
+     * 检索节点的**查询 embedding** 用量（第十三轮 P2-2）。
+     *
+     * ⚠️ 早期完全没有：`retrieve` 节点调 `gateway.embed()` 拿向量，
+     * 把 `usage` 与 `costUsd` 直接丢弃 —— 每次检索都在花钱，一分不记。
+     *
+     * 与 LLM token 分开字段而不是混进 inputTokens：
+     *   - 两者计价单位不同（embedding 用 `embeddingPerMtok`）
+     *   - `priced` 语义也不同（LLM 看 input/output 单价，
+     *     embedding 只看 `embeddingPerMtok`）
+     * 混在一起会让"配了对话价但没配嵌入价"的模型被误判为已定价。
+     */
+    embedding?: {
+      tokens: number;
+      costUsd: number;
+      model: string;
+      priced: boolean;
+    };
   };
 }
 

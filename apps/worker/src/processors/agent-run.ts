@@ -192,11 +192,32 @@ async function executeRetrieve(
    *   放到事务外后，事务里只剩纯 SQL。
    */
   let queryVector: number[] | undefined;
+  /**
+   * 查询 embedding 的计费信息（第十三轮 P2-2）。
+   *
+   * ⚠️ 早期这里只取 `embeddings[0]`，`usage` 与 `costUsd` **直接丢弃** ——
+   *   每次检索都在花平台的钱，却一分钱都不记：
+   *     - 看板的模型成本少了这一块
+   *     - 账单不发这部分超额费
+   *     - 配额也不算（用户可以用检索绕过额度）
+   *
+   *   注意 `priced`：价格表没配这个 embedding 模型时 `costUsd` 也是 0，
+   *   与"模型免费"无法区分。必须把结论一起带下去（与 chat 侧同源）。
+   */
+  let embeddingUsage:
+    | { tokens: number; costUsd: number; model: string; priced: boolean }
+    | undefined;
   try {
     const embedResult = await getGateway().embed('embed', [query], {
       dimensions: PLATFORM_EMBEDDING_DIMENSIONS,
     });
     queryVector = embedResult.embeddings[0];
+    embeddingUsage = {
+      tokens: embedResult.usage.inputTokens,
+      costUsd: embedResult.costUsd,
+      model: embedResult.model,
+      priced: embedResult.priced,
+    };
   } catch (error) {
     // 向量算不出来不阻断：关键词路仍可返回结果
     logger.warn(
@@ -251,6 +272,24 @@ async function executeRetrieve(
           score: chunk.score,
         })),
       },
+      /**
+       * 有 embedding 用量时才带 `usage` —— 否则下游记账会写出一条
+       * "0 token 的 LLM 记录"（那会让 `run_steps` 里多出无意义的行）。
+       */
+      ...(embeddingUsage && embeddingUsage.tokens > 0
+        ? {
+            usage: {
+              // 检索节点没有 LLM 调用，token 与成本都记 0
+              inputTokens: 0,
+              outputTokens: 0,
+              provider: 'PLATFORM',
+              model: embeddingUsage.model,
+              costUsd: 0,
+              priced: embeddingUsage.priced,
+              embedding: embeddingUsage,
+            },
+          }
+        : {}),
     };
   } catch (error) {
     // 检索失败不阻断：LLM 节点可以无上下文回答
@@ -976,6 +1015,40 @@ async function persistStep(
         { unitCostUsd: costUsd / quantity, costUsd, priced: usage.priced ?? false },
       );
     }
+
+    /**
+     * 检索节点的查询 embedding 用量（第十三轮 P2-2）。
+     *
+     * ⚠️ 早期完全没有这条 —— `retrieve` 节点花掉的 embedding 成本
+     *   在看板、账单、配额里**全都看不见**。
+     *   与 chat 侧（`run:<id>:embedding`）同样是"单独一条事件"，
+     *   因为它的计价单位与 LLM token 不同。
+     *
+     * 幂等键按 step 维度：同一步骤重试不会重复计费。
+     */
+    if (usage.embedding && usage.embedding.tokens > 0) {
+      const { tokens, costUsd, model, priced } = usage.embedding;
+      await recordUsageEvent(
+        tx,
+        {
+          tenantId,
+          projectId,
+          runId,
+          kind: 'EMBEDDING_TOKENS',
+          quantity: tokens,
+          provider: usage.provider,
+          model,
+          credentialSource: usage.credentialSource ?? 'PLATFORM',
+          occurredAt: usage.occurredAt ?? new Date(),
+          idempotencyKey: `run-step:${step.id}:embedding`,
+        },
+        {
+          unitCostUsd: tokens > 0 ? costUsd / tokens : 0,
+          costUsd,
+          priced,
+        },
+      );
+    }
   });
 }
 
@@ -997,6 +1070,83 @@ function mapStepKind(
       return 'APPROVAL';
     case 'transform':
       return 'TRANSFORM';
+  }
+}
+
+/**
+ * 清理「孤儿运行」：job 已最终失败，但 run 还停在 RUNNING。
+ *
+ * ── 为什么需要这个（第十三轮 P1-5）──
+ *
+ *   `failRun` 的 4 次重试（约 3.5s）只覆盖**瞬时**中断。
+ *   如果数据库不可用超过这个窗口，`failRun` 抛 `RunPersistError`，
+ *   BullMQ 把 job 记为 failed —— 但 **run 状态没被改过，仍是 RUNNING**。
+ *
+ *   而 `agent-run` 的队列配置是 `attempts: 1`（不自动重试），
+ *   所以不会有"下一次 job 来救它"：
+ *     - 前端一直显示"运行中"并反复轮询
+ *     - 已消耗的 token 计入了费用，但这次运行永远不会结束
+ *     - 没有任何机制会再碰它
+ *
+ * ── 为什么放在 worker 的 failed 事件里 ──
+ *
+ *   那是**唯一还能知道 runId 的地方**：job.data 里有 runId/tenantId，
+ *   而 job 失败后会留在 failed 集合里，事件回调仍然收到它。
+ *   比"定期扫描 RUNNING 超时"更精确 —— 不需要猜超时阈值。
+ *
+ * ── 设计取舍 ──
+ *
+ *   这里**只尝试一次**，失败就记 error 日志（含 runId）。
+ *   不在这里做长重试：failed 回调是同步的、且队列可能整体不可用；
+ *   已经有 `RunPersistError` 的日志与 job failed 记录作为线索，
+ *   再叠一层重试只会延长 worker 关停时间。
+ *
+ *   真正的兜底是**运维可见**：日志里带 runId，可直接据此补一条 FAILED。
+ */
+export async function reapOrphanedRun(params: {
+  runId: string;
+  tenantId: string;
+  reason: string;
+}): Promise<void> {
+  try {
+    await withTenant(params.tenantId, async (tx) => {
+      /**
+       * 条件更新：只在**仍为 RUNNING** 时改。
+       *
+       * 用 updateMany + 条件而不是 update：
+       *   - 若 run 已被别处结束（审批拒绝、用户取消），不该覆盖它的终态
+       *   - 若 run 已是 FAILED，重复清理是幂等的
+       */
+      const updated = await tx.run.updateMany({
+        where: { id: params.runId, tenantId: params.tenantId, status: 'RUNNING' },
+        data: {
+          status: 'FAILED',
+          errorCode: 'WORKER_LOST',
+          errorMessage: params.reason.slice(0, 1000),
+          endedAt: new Date(),
+        },
+      });
+
+      if (updated.count === 1) {
+        logger.warn(
+          { runId: params.runId, tenantId: params.tenantId },
+          '已将孤儿运行标记为 FAILED（job 最终失败但状态仍是 RUNNING）',
+        );
+      }
+    });
+  } catch (error) {
+    /**
+     * 清理也失败 —— 此时确实只能靠人工。
+     * 日志必须带齐 runId/tenantId，否则无从补救。
+     */
+    logger.error(
+      {
+        err: error instanceof Error ? error.message : String(error),
+        runId: params.runId,
+        tenantId: params.tenantId,
+      },
+      '清理孤儿运行失败：该 run 仍停在 RUNNING，需人工改为 FAILED',
+    );
   }
 }
 
