@@ -131,9 +131,12 @@ describe('P2-f 前提: .env 必须配 RUNTIME_DATABASE_URL', () => {
     expect(example).toMatch(/RUNTIME_DATABASE_URL=postgresql:\/\/orbit_app/);
   });
 
-  it('开发环境的 .env 也要配（否则永远测不出 RLS 的 bug）', () => {
-    // 早期 .env 缺这一项 → 开发/测试一律退回 owner 连接
-    // → row_security_active = false → RLS 从未被真实验证过
+  // CI 里没有也不该有 .env（它不进 git）——这条断言守护的是**本地开发机**：
+  // 本地 .env 缺这一项 → 开发/测试一律退回 owner 连接
+  // → row_security_active = false → RLS 从未被真实验证过。
+  // CI 侧的 RLS 验证由「数据库层验证（真实 PG 语义）」job 承担，
+  // 强跑这条只会 ENOENT 误红（master 因此连续红了一周）。
+  it.skipIf(!!process.env.CI)('开发环境的 .env 也要配（否则永远测不出 RLS 的 bug）', () => {
     const env = read('.env');
     expect(env).toMatch(/RUNTIME_DATABASE_URL=postgresql:\/\/orbit_app/);
   });
