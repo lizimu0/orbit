@@ -264,7 +264,7 @@ export function DashboardView() {
       />
 
       {isDemo ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#f3dfb5] bg-[#fdf5e6] px-4 py-3 text-xs text-[#8a5010]">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-border bg-warning-soft px-4 py-3 text-xs text-warning">
           <span className="inline-flex items-center gap-2">
             <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
             <span>

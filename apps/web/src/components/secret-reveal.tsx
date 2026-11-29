@@ -38,7 +38,7 @@ export function SecretReveal({
 
   return (
     <div className="space-y-4">
-      <div className="flex items-start gap-2.5 rounded-xl border border-[#f3dfb5] bg-[#fdf5e6] px-3.5 py-2.5 text-[#8a5010]">
+      <div className="flex items-start gap-2.5 rounded-xl border border-warning-border bg-warning-soft px-3.5 py-2.5 text-warning">
         <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
         <p className="text-xs font-medium leading-relaxed">
           这是唯一一次显示完整密钥，关闭或离开页面后将无法再次查看。

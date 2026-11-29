@@ -36,8 +36,8 @@ export function useToast(): ToastContextValue {
 
 const VARIANT_CLASSES: Record<ToastVariant, string> = {
   default: 'border-border bg-card text-foreground',
-  success: 'border-[#cbe6d6] bg-[#f4fbf7] text-[#185437]',
-  error: 'border-[#f5cfcb] bg-[#fef5f4] text-[#9c2f24]',
+  success: 'border-success-border bg-[#f4fbf7] text-[#185437]',
+  error: 'border-destructive-border bg-destructive-soft text-[#9c2f24]',
 };
 
 /** 最多同时保留的 toast 数量，超出时挤掉最旧的 */

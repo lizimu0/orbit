@@ -3,13 +3,15 @@
 @source "../../../../packages/ui/src";
 
 @theme {
+  /* 前三个 var(--font-*) 由 next/font 在根布局注入（latin 子集），其余为本地中文回退 */
   --font-sans:
-    "Inter", "SF Pro Text", "Segoe UI Variable Text", "PingFang SC", "Hiragino Sans GB",
+    var(--font-inter), "SF Pro Text", "Segoe UI Variable Text", "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --font-serif:
-    "Newsreader", "Georgia", "Charter", "Noto Serif SC", "Source Han Serif SC", "Songti SC",
-    "STSong", serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", ui-monospace, Consolas, monospace;
+    var(--font-newsreader), "Georgia", "Charter", "Noto Serif SC", "Source Han Serif SC",
+    "Songti SC", "STSong", serif;
+  --font-mono:
+    var(--font-jetbrains-mono), "Cascadia Code", "SF Mono", ui-monospace, Consolas, monospace;
 
   --color-brand-50: #fdf5f1;
   --color-brand-100: #f9e7de;
@@ -51,6 +53,23 @@
   --color-paper: #f4f1ea;
   --color-destructive: #c43e32;
   --color-destructive-foreground: #ffffff;
+  --color-destructive-soft: #fef5f4;
+  --color-destructive-border: #f5cfcb;
+  /* 徽章/小字场景需要比主色更深的红 */
+  --color-destructive-emphasis: #b33a2e;
+
+  /* 状态色语义 token：成功 / 警告 / 信息三套的软底、边框与文字色。
+     此前这些 hex 散落在 20+ 处页面里且存在近重复色（两个琥珀文字、两种错误软底），
+     收敛到这里保证一致性与可换肤。 */
+  --color-success: #1e6b45;
+  --color-success-soft: #ecf6f0;
+  --color-success-border: #cbe6d6;
+  --color-warning: #9a5b13;
+  --color-warning-soft: #fdf5e6;
+  --color-warning-border: #f3dfb5;
+  --color-info: #2b5682;
+  /* info 软底复用既有 --color-slate-soft(#eef3f8) */
+  --color-info-border: #cfe0f0;
 
   --radius-card: 0.875rem;
   --radius-panel: 1.125rem;

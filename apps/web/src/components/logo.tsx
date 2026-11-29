@@ -18,7 +18,7 @@ export function Logo({ className, withText = true, size = 'md', ...props }: Logo
     <span className={cn('inline-flex items-center gap-2.5 font-semibold', className)} {...props}>
       <span
         className={cn(
-          'relative grid place-items-center bg-ink text-[#faf9f5] shadow-[0_1px_2px_rgba(25,24,21,0.16)]',
+          'relative grid place-items-center bg-ink text-primary-foreground shadow-[0_1px_2px_rgba(25,24,21,0.16)]',
           iconBoxSize,
         )}
       >

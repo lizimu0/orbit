@@ -97,7 +97,7 @@ function ProductPreview() {
           </span>
         </div>
         <div className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
-          <span className="size-1.5 rounded-full bg-[#1e6b45]" />
+          <span className="size-1.5 rounded-full bg-success" />
           <span>多租户运行时就绪</span>
         </div>
       </div>
@@ -144,7 +144,7 @@ function ProductPreview() {
 
             <div className="space-y-3">
               <div className="flex items-center gap-2">
-                <span className="grid size-6 place-items-center rounded-md bg-ink text-[#faf9f5]">
+                <span className="grid size-6 place-items-center rounded-md bg-ink text-primary-foreground">
                   <Sparkles className="size-3.5 text-accent" aria-hidden="true" />
                 </span>
                 <span className="text-xs font-medium text-foreground">Orbit 助手</span>
@@ -175,7 +175,7 @@ function ProductPreview() {
 
           <div className="mt-5 flex items-center justify-between rounded-xl border border-border bg-background px-3.5 py-2.5 text-xs text-muted-foreground">
             <span>输入问题，结合已选知识库进行问答…</span>
-            <span className="rounded-md bg-ink px-2 py-0.5 text-[11px] font-medium text-[#faf9f5]">
+            <span className="rounded-md bg-ink px-2 py-0.5 text-[11px] font-medium text-primary-foreground">
               发送
             </span>
           </div>
@@ -198,7 +198,7 @@ function ProductPreview() {
               >
                 <div className="flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-foreground">
-                    <CheckCircle2 className="size-3 text-[#1e6b45]" aria-hidden="true" />
+                    <CheckCircle2 className="size-3 text-success" aria-hidden="true" />
                     {step.name}
                   </span>
                   <span className="font-mono text-[10px] text-muted-foreground">{step.time}</span>
@@ -387,7 +387,7 @@ export default function HomePage() {
 
         {/* 安全治理与 CTA */}
         <section id="security" className="px-5 pb-20 sm:px-8 sm:pb-24">
-          <div className="mx-auto max-w-[1200px] overflow-hidden rounded-[22px] bg-ink px-7 py-12 text-[#faf9f5] sm:px-12 sm:py-14">
+          <div className="mx-auto max-w-[1200px] overflow-hidden rounded-[22px] bg-ink px-7 py-12 text-primary-foreground sm:px-12 sm:py-14">
             <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-center">
               <div className="max-w-2xl">
                 <div className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.14em] text-brand-300">
@@ -397,11 +397,11 @@ export default function HomePage() {
                 <h2 className="mt-4 font-serif text-3xl font-medium leading-tight tracking-[-0.02em] sm:text-4xl">
                   给业务加上智能，不必给数据风险留后门。
                 </h2>
-                <p className="mt-4 text-sm leading-7 text-[#faf9f5]/75">
+                <p className="mt-4 text-sm leading-7 text-primary-foreground/75">
                   全表 FORCE RLS 多租户强隔离、Argon2id 密码与 JWT 轮换会话、不可变合规审计日志及
                   CSV 安全导出，从第一天起作为系统底座内建其中。
                 </p>
-                <div className="mt-6 flex flex-wrap gap-x-6 gap-y-2 text-xs text-[#faf9f5]/70">
+                <div className="mt-6 flex flex-wrap gap-x-6 gap-y-2 text-xs text-primary-foreground/70">
                   <span className="inline-flex items-center gap-1.5">
                     <Lock className="size-3.5 text-brand-300" aria-hidden="true" />
                     信封加密 BYOK
@@ -427,7 +427,7 @@ export default function HomePage() {
                 <Button
                   variant="ghost"
                   size="lg"
-                  className="text-[#faf9f5]/85 hover:bg-white/10 hover:text-[#faf9f5]"
+                  className="text-primary-foreground/85 hover:bg-white/10 hover:text-primary-foreground"
                   asChild
                 >
                   <Link href="/login">已有账号，前往登录</Link>

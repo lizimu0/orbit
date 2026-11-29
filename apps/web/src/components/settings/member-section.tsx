@@ -338,7 +338,7 @@ function InviteLink({ token }: { token: string }) {
       <code className="min-w-0 flex-1 break-all font-mono text-[11px] text-foreground">{link}</code>
       <Button size="sm" variant="outline" onClick={() => void copy()} className="shrink-0">
         {copied ? (
-          <Check className="size-3.5 text-[#1e6b45]" aria-hidden="true" />
+          <Check className="size-3.5 text-success" aria-hidden="true" />
         ) : (
           <Copy className="size-3.5" aria-hidden="true" />
         )}

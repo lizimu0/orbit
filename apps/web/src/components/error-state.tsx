@@ -33,7 +33,7 @@ export function ErrorState({
     return (
       <Card className={cn('border-border bg-card', className)}>
         <CardContent className="flex flex-col items-center gap-3 px-6 py-14 text-center">
-          <span className="grid size-11 place-items-center rounded-2xl border border-[#f5cfcb] bg-[#fef5f4] text-destructive">
+          <span className="grid size-11 place-items-center rounded-2xl border border-destructive-border bg-destructive-soft text-destructive">
             <CloudOff className="size-5" aria-hidden="true" />
           </span>
           <div className="space-y-1">
@@ -64,7 +64,7 @@ export function ErrorState({
     <div
       role="alert"
       className={cn(
-        'flex flex-col items-start gap-3 rounded-xl border border-[#f5cfcb] bg-[#fef5f4] p-4',
+        'flex flex-col items-start gap-3 rounded-xl border border-destructive-border bg-destructive-soft p-4',
         className,
       )}
     >

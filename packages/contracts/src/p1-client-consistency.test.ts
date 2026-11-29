@@ -78,7 +78,7 @@ describe('P1-12: 三个管理页的搜索都要防竞态', () => {
        * 逐字搜索会连发多次请求，慢的旧响应可能覆盖新结果 ——
        * 用户看到的列表与输入的查询不符，且没有任何错误提示。
        */
-      const src = read(`apps/web/src/app/admin/${page}/page.tsx`);
+      const src = read(`apps/web/src/app/admin/${page}/${page}-view.tsx`);
       expect(src).toMatch(/useLatestRequest/);
       expect(src).toMatch(/await latestRequest\(/);
       // 必须检查 null（表示结果已过时）

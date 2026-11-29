@@ -31,32 +31,32 @@ describe('竞态防护：所有「可切换参数」的页面都必须有守卫'
    */
   const PAGES_WITH_SWITCHABLE_PARAMS = [
     {
-      file: 'apps/web/src/app/(dashboard)/usage/page.tsx',
+      file: 'apps/web/src/app/(dashboard)/usage/usage-view.tsx',
       param: 'days',
       why: '时间范围 7/30/90 天切换',
     },
     {
-      file: 'apps/web/src/app/(dashboard)/audit/page.tsx',
+      file: 'apps/web/src/app/(dashboard)/audit/audit-view.tsx',
       param: 'action / from / to',
       why: '三个筛选器',
     },
     {
-      file: 'apps/web/src/app/admin/page.tsx',
+      file: 'apps/web/src/app/admin/overview-view.tsx',
       param: 'days',
       why: '平台统计的时间范围',
     },
     {
-      file: 'apps/web/src/app/admin/tenants/page.tsx',
+      file: 'apps/web/src/app/admin/tenants/tenants-view.tsx',
       param: 'status / planTier / q',
       why: '筛选 + 搜索',
     },
     {
-      file: 'apps/web/src/app/admin/users/page.tsx',
+      file: 'apps/web/src/app/admin/users/users-view.tsx',
       param: 'q / adminsOnly',
       why: '搜索 + 仅管理员',
     },
     {
-      file: 'apps/web/src/app/admin/audit/page.tsx',
+      file: 'apps/web/src/app/admin/audit/audit-view.tsx',
       param: 'platformOnly',
       why: '平台事件过滤',
     },
@@ -78,7 +78,7 @@ describe('竞态防护：所有「可切换参数」的页面都必须有守卫'
      * `loadDocs(id)` 的旧响应若晚到，会把 A 库的文档写进正在显示 B 库的界面。
      * 用 ref 记录"当前应该显示哪个库"，返回时比对。
      */
-    const src = read('apps/web/src/app/(dashboard)/knowledge/page.tsx');
+    const src = read('apps/web/src/app/(dashboard)/knowledge/knowledge-view.tsx');
     expect(src).toMatch(/currentBaseRef/);
     expect(src).toMatch(/currentBaseRef\.current === knowledgeBaseId/);
     // 切到未选中时必须置空，否则在途请求仍会写进来
@@ -96,9 +96,9 @@ describe('竞态防护：所有「可切换参数」的页面都必须有守卫'
 
 describe('竞态防护：调用方必须检查 null', () => {
   const files = [
-    'apps/web/src/app/(dashboard)/usage/page.tsx',
-    'apps/web/src/app/(dashboard)/audit/page.tsx',
-    'apps/web/src/app/admin/page.tsx',
+    'apps/web/src/app/(dashboard)/usage/usage-view.tsx',
+    'apps/web/src/app/(dashboard)/audit/audit-view.tsx',
+    'apps/web/src/app/admin/overview-view.tsx',
   ];
 
   for (const file of files) {

@@ -46,7 +46,7 @@ export const DropdownMenuItem = React.forwardRef<
       'relative flex cursor-pointer select-none items-center gap-2 rounded-lg px-2.5 py-2 text-sm',
       'outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
       destructive
-        ? 'text-destructive data-[highlighted]:bg-[#fdeeec]'
+        ? 'text-destructive data-[highlighted]:bg-destructive-soft'
         : 'text-foreground data-[highlighted]:bg-muted',
       inset && 'pl-8',
       className,

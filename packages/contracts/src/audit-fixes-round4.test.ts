@@ -168,7 +168,7 @@ describe('P2-3: 三个管理页的 loadMore 都要防筛选竞态', () => {
        * 切换筛选时若有 loadMore 在飞，它返回后会把旧条件结果 append 到新列表、
        * 并用旧 nextCursor 覆盖新游标 → 列表混着两种条件的数据。
        */
-      const src = read(`apps/web/src/app/admin/${page}/page.tsx`);
+      const src = read(`apps/web/src/app/admin/${page}/${page}-view.tsx`);
       expect(src, `${page} 缺少 filterKeyRef`).toMatch(/filterKeyRef/);
       expect(src, `${page} 加载返回时未校验条件`).toMatch(/filterKeyRef\.current !== startedWith/);
     });

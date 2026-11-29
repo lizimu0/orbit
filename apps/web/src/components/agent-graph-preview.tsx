@@ -77,7 +77,7 @@ export function AgentGraphPreview({ graph, className }: { graph: AgentGraph; cla
                         className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-card px-1.5 py-0.5 font-mono text-[10px]"
                       >
                         {edge.when ? (
-                          <span className={edge.when === 'true' ? 'text-[#1e6b45]' : 'text-accent'}>
+                          <span className={edge.when === 'true' ? 'text-success' : 'text-accent'}>
                             {edge.when}
                           </span>
                         ) : null}

@@ -199,7 +199,7 @@ describe('P3-1: 只有标题的 Markdown 不能切出零片段', () => {
 });
 
 describe('P3-2: 租户列表要支持游标分页', () => {
-  const page = read('apps/web/src/app/admin/tenants/page.tsx');
+  const page = read('apps/web/src/app/admin/tenants/tenants-view.tsx');
 
   it('使用 nextCursor 并支持加载更多', () => {
     expect(page).toMatch(/setCursor\(result\.nextCursor\)/);

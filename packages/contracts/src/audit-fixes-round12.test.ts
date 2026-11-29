@@ -97,7 +97,7 @@ describe('P1-3: 上一审批的迟到重试不能放行下一审批', () => {
 
   it('前端与服务端都传/校验了这个字段', () => {
     const webApi = read('apps/web/src/lib/agent-api.ts');
-    const webPage = read('apps/web/src/app/(dashboard)/runs/page.tsx');
+    const webPage = read('apps/web/src/app/(dashboard)/runs/runs-view.tsx');
     const runRoutes = read('apps/api/src/modules/agents/routes.ts');
     // 前端必须传
     expect(webApi).toMatch(/expectedApprovalSeq: number;/);

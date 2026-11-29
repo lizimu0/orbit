@@ -24,7 +24,9 @@ import { renderMarkdown } from '@/lib/markdown';
  */
 
 export const metadata: Metadata = {
-  title: '文档 · Orbit',
+  // ⚠️ 标题不能再带「· Orbit」—— (dashboard) 布局的模板 `%s · Orbit` 会自动补后缀，
+  // 手写一遍会变成「文档 · Orbit · Orbit」。
+  title: '文档',
   description: '产品定义、架构设计、计费与安全、部署指南等全部项目文档。',
 };
 

@@ -21,7 +21,7 @@ export default function GlobalError({
 
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-6 text-center text-foreground">
-      <span className="grid size-12 place-items-center rounded-2xl border border-[#f5cfcb] bg-[#fef5f4] text-destructive">
+      <span className="grid size-12 place-items-center rounded-2xl border border-destructive-border bg-destructive-soft text-destructive">
         <AlertTriangle className="size-5" aria-hidden="true" />
       </span>
       <h1 className="mt-5 font-serif text-2xl font-medium tracking-[-0.02em]">页面出现了异常</h1>

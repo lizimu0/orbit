@@ -227,7 +227,7 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
         >
           {copied ? (
             <>
-              <Check className="size-3 text-[#1e6b45]" aria-hidden="true" />
+              <Check className="size-3 text-success" aria-hidden="true" />
               已复制
             </>
           ) : (

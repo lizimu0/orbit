@@ -47,7 +47,12 @@ function useCurrentNav(): { label: string; href: string } {
   const match = NAV_ITEMS.find(
     (item) => pathname === item.href || pathname.startsWith(`${item.href}/`),
   );
-  return { label: match?.label ?? '控制台', href: match?.href ?? '/dashboard' };
+  if (match) return { label: match.label, href: match.href };
+  // /docs 不在主导航里，但面包屑仍应给出准确位置而不是笼统的「控制台」
+  if (pathname === '/docs' || pathname.startsWith('/docs/')) {
+    return { label: '开发文档', href: '/docs' };
+  }
+  return { label: '控制台', href: '/dashboard' };
 }
 
 function TenantSwitcher({ session }: { session: DashboardSession | null }) {
@@ -140,7 +145,7 @@ function SidebarUserMenu({ user, compact = false }: { user: ApiUser | null; comp
       <DropdownMenuTrigger asChild>
         {compact ? (
           <Button variant="ghost" size="icon-sm" aria-label="用户菜单" className="rounded-lg">
-            <span className="grid size-7 place-items-center rounded-lg bg-ink text-xs font-medium text-[#faf9f5]">
+            <span className="grid size-7 place-items-center rounded-lg bg-ink text-xs font-medium text-primary-foreground">
               {initial}
             </span>
           </Button>
@@ -149,7 +154,7 @@ function SidebarUserMenu({ user, compact = false }: { user: ApiUser | null; comp
             type="button"
             className="flex w-full items-center gap-2.5 rounded-xl border border-transparent px-2.5 py-2 text-left transition-colors hover:border-border hover:bg-card"
           >
-            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-ink text-xs font-medium text-[#faf9f5]">
+            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-ink text-xs font-medium text-primary-foreground">
               {initial}
             </span>
             <span className="min-w-0 flex-1">
