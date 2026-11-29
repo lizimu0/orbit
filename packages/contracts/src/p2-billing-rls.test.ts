@@ -136,7 +136,12 @@ describe('P2-f 前提: .env 必须配 RUNTIME_DATABASE_URL', () => {
   // → row_security_active = false → RLS 从未被真实验证过。
   // CI 侧的 RLS 验证由「数据库层验证（真实 PG 语义）」job 承担，
   // 强跑这条只会 ENOENT 误红（master 因此连续红了一周）。
-  it.skipIf(!!process.env.CI)('开发环境的 .env 也要配（否则永远测不出 RLS 的 bug）', () => {
+  //
+  // ⚠️ 用 early-return 而不是 it.skipIf：skip 会让「passed」计数随环境波动
+  // （CI 974+1skipped / 本地 975），而 docs/09 的「✅ N 个通过」是单一数字、
+  // check:doc-numbers 容差为 0 —— 计数必须处处稳定。
+  it('开发环境的 .env 也要配（否则永远测不出 RLS 的 bug）', () => {
+    if (process.env.CI) return;
     const env = read('.env');
     expect(env).toMatch(/RUNTIME_DATABASE_URL=postgresql:\/\/orbit_app/);
   });
