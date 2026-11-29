@@ -233,7 +233,26 @@ export async function register(input: RegisterInput, meta: AuthMeta): Promise<Re
         data: { tenantId: tenant.id, userId: user.id, role: 'OWNER', status: 'ACTIVE' },
       });
 
-      // FREE 档试用订阅：状态 TRIALING，14 天后转 ACTIVE（由 billing 任务处理）
+      /**
+       * 试用订阅：FREE 档 + TRIALING。
+       *
+       * ── 到期后发生什么（第十四轮修正）──
+       *
+       *   早期注释写「14 天后转 ACTIVE（由 billing 任务处理）」——
+       *   两句都不对，而且当时**根本没有那个任务**：
+       *
+       *     · 周期实际是**一个月**（`currentPeriodEnd` 见上方 periodEnd 计算）
+       *     · 到期后是**降级到 FREE + ACTIVE**，不是"转成正式订阅"
+       *     · 早期完全没有任务处理它 → 租户永远停在 TRIALING → **永远不收月租**
+       *
+       *   现在由 `daily-trial-expiry`（每日 04:07）执行
+       *   `downgradeExpiredTrials()`：过期的 TRIALING → FREE + ACTIVE，
+       *   数据保留，只是超出 FREE 限额的部分不能再新增。
+       *
+       * ⚠️ 已知的产品缺口：注册档位本来就是 FREE，
+       *    所以"试用"与"正式"其实没有差别（见 docs/09 §4.3）。
+       *    真正的试用应当给更高档位（如 PRO），到期再降回 FREE。
+       */
       await tx.subscription.create({
         data: {
           tenantId: tenant.id,

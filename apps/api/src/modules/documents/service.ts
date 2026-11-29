@@ -49,13 +49,27 @@ async function loadKnowledgeBase(
 }
 
 /**
- * 配额校验：知识库总字节数不得超过套餐上限。
+ * **单知识库**的容量上限（与套餐配额是两个维度）。
  *
- * TODO(M4): 接入 Plan.limits.kbBytes 做真实配额。当前是固定值占位，
- * 并且用「已有文档字节数求和」而非计数器——文档量上万后会变慢，
- * 届时需要在 usage_daily 里维护 STORAGE_BYTES 汇总。
+ * ── 与套餐配额的关系（第十四轮澄清）──
+ *
+ *   早期注释写「TODO(M4): 接入 Plan.limits.kbBytes 做真实配额，当前是固定值占位」——
+ *   那句话已经过时：**套餐配额在路由层已经生效**
+ *   （`documents/routes.ts` 调 `assertResourceQuota(tenantId, 'kbBytes', ...)`）。
+ *
+ *   这里保留的是**另一条独立约束**：单个知识库不超过 512 MB。
+ *   两者不是替代关系：
+ *     · 套餐配额  → 整个租户的总容量（FREE 50MB / PRO 5GB …）
+ *     · 单库上限  → 防止一个知识库吃掉全部额度
+ *
+ *   ⚠️ 已知的产品缺口：套餐额度大于 512MB 时（PRO/TEAM），
+ *      用户会看到"配额还有但传不进去"。要么把它做成可配置，
+ *      要么按套餐档位放大 —— 目前是固定值，属于有意的保守限制。
+ *
+ *   另一条已知限制：用「已有文档字节数求和」而非计数器，
+ *   文档量上万后会变慢，届时需要在 usage_daily 里维护 STORAGE_BYTES 汇总。
  */
-const KB_BYTES_LIMIT = 512 * 1024 * 1024; // 500MB 占位
+const KB_BYTES_LIMIT = 512 * 1024 * 1024; // 单库 512 MB
 
 async function assertQuota(
   tx: TenantTx,
