@@ -69,8 +69,9 @@ describe('MemoryRateLimitStore：窗口语义', () => {
      * 这是自伤 DoS，且只在生产（Redis store）暴露，开发用内置 LocalStore 测不出。
      */
     const store = new MemoryRateLimitStore();
-    const a = store.child({ path: '/v1/tenants', method: 'POST', prefix: '' } as never);
-    const b = store.child({ path: '/v1/auth/login', method: 'POST', prefix: '' } as never);
+    // ⚠️ 必须按插件真实调用形状传参：v10 传的是合并参数对象，路由信息在 routeInfo.url
+    const a = store.child({ routeInfo: { url: '/v1/tenants', method: 'POST' } });
+    const b = store.child({ routeInfo: { url: '/v1/auth/login', method: 'POST' } });
 
     expect(a).not.toBe(store);
     expect(b).not.toBe(store);
@@ -79,8 +80,8 @@ describe('MemoryRateLimitStore：窗口语义', () => {
 
   it('不同路由的计数互不影响', () => {
     const store = new MemoryRateLimitStore();
-    const tenants = store.child({ path: '/v1/tenants', method: 'POST', prefix: '' } as never);
-    const login = store.child({ path: '/v1/auth/login', method: 'POST', prefix: '' } as never);
+    const tenants = store.child({ routeInfo: { url: '/v1/tenants', method: 'POST' } });
+    const login = store.child({ routeInfo: { url: '/v1/auth/login', method: 'POST' } });
 
     // 在 login 上打满 3 次
     for (let i = 0; i < 3; i += 1) {
@@ -201,12 +202,37 @@ describe('RedisRateLimitStore：原子计数', () => {
      */
     const { redis } = makeFakeRedis({});
     const store = configureStore(redis);
-    const child = store.child({ path: '/v1/auth/login', method: 'POST', prefix: '' } as never);
+    const child = store.child({ routeInfo: { url: '/v1/auth/login', method: 'POST' } });
 
     expect(child).not.toBe(store);
     // 不同路由的子实例彼此也不同
-    const other = store.child({ path: '/v1/tenants', method: 'POST', prefix: '' } as never);
+    const other = store.child({ routeInfo: { url: '/v1/tenants', method: 'POST' } });
     expect(child).not.toBe(other);
+  });
+
+  it('child() 的命名空间必须来自 routeInfo（插件 v10 的真实契约）', async () => {
+    /**
+     * ⚠️ 回归测试：早期按 `routeOptions.path` 直读，但 @fastify/rate-limit v10
+     * 传的是 `mergeParams(..., { routeInfo })` —— path 在 routeInfo.url 上。
+     * `undefined.replaceAll` → 生产 API 启动即崩溃重启循环；
+     * 开发环境走内置 LocalStore，永远测不出。
+     *
+     * 这里行为级锁定：key 必须按 routeInfo.url + method 命名空间隔离。
+     */
+    const { redis, evalCalls } = makeFakeRedis({});
+    const store = configureStore(redis);
+    const login = store.child({ routeInfo: { url: '/v1/auth/login', method: 'POST' } });
+
+    await incrAsync(login, 'user:1');
+    expect(evalCalls[0]?.key).toBe('orbit:rl:POST_v1_auth_login:user:1');
+  });
+
+  it('child() 在 routeInfo 缺失时不崩溃（createRateLimit 装饰器路径传空对象）', () => {
+    const { redis } = makeFakeRedis({});
+    const store = configureStore(redis);
+    // 插件 index.js:193：`store.child(mergeParams(global, options, { routeInfo: {} }))`
+    expect(() => store.child({ routeInfo: {} })).not.toThrow();
+    expect(() => store.child({})).not.toThrow();
   });
 
   it('PTTL 返回 -1（无过期）时归一化为 0', async () => {

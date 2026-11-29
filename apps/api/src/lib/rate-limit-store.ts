@@ -1,5 +1,4 @@
 import type { FastifyRateLimitOptions } from '@fastify/rate-limit';
-import type { RouteOptions } from 'fastify';
 import type { Redis } from 'ioredis';
 
 /**
@@ -104,6 +103,31 @@ interface StoreDeps {
   redis: Redis;
   prefix: string;
   onDegrade: DegradeHandler;
+}
+
+/**
+ * @fastify/rate-limit v10 传给 child() 的参数形状：合并后的限流配置 +
+ * `{ routeInfo: routeOptions }`。routeInfo 可能缺失（createRateLimit
+ * 装饰器路径传 `{ routeInfo: {} }`），全部字段必须容错。
+ *
+ * ⚠️ 插件的 .d.ts 声明还停留在旧契约（`child(routeOptions: RouteOptions &
+ * { path; prefix })`），与运行时行为不一致。顶层保留 path/method 可选字段
+ * 既是为了过类型检查，也是防御：万一插件未来改回传 routeOptions 本身。
+ */
+export interface RateLimitChildParams {
+  routeInfo?: {
+    method?: string | string[];
+    /** fastify v5 的路径字段（插件自带 RedisStore 读的就是它） */
+    url?: string;
+    /** 兼容旧写法/防御性读取 */
+    path?: string;
+  };
+  /** 旧契约字段：插件类型声明层面仍要求兼容 */
+  method?: string | string[];
+  path?: string;
+  prefix?: string;
+  /** 防御：万一插件未来把 fastify v5 的 url 放到顶层 */
+  url?: string;
 }
 
 /**
@@ -225,14 +249,24 @@ export class RedisRateLimitStore {
    * 实测从未暴露的原因：开发环境 `createRateLimitStore` 返回 null，
    * 走插件内置的 LocalStore（它自己正确处理了 child），只有生产才用 Redis。
    *
+   * ⚠️ v10 的调用契约：child() 收到的不是 routeOptions 本身，而是**合并后的
+   * 限流参数对象**，路由信息嵌在 `routeInfo` 里（插件 index.js 的 onRoute hook：
+   * `store.child(mergeParams(global, config.rateLimit, { routeInfo }))`），
+   * 且 fastify v5 的路径字段是 `url` 不是 `path`（插件自带 RedisStore 也是
+   * 这么读的）。早期按 `routeOptions.path` 直读 → `undefined.replaceAll` →
+   * 生产 API 注册第一条带 rateLimit 配置的路由即崩溃、重启循环。
+   * 开发环境走 LocalStore 测不出，只有真实部署才暴露。
+   *
    * 子实例共享同一个 Redis 连接与前缀基座，只是 key 的命名空间不同。
    */
-  child(routeOptions: RouteOptions & { path: string; prefix: string }): RedisRateLimitStore {
+  child(params: RateLimitChildParams): RedisRateLimitStore {
     // 用 method + 规范化路径作为命名空间。
     // 只取 path 不够：同一 path 的不同 method 可能有不同限额。
-    const method = (routeOptions.method ?? 'ALL').toString().toUpperCase();
+    // routeInfo 缺失时退回顶层字段（旧契约 / createRateLimit 装饰器路径）
+    const info = params.routeInfo ?? params;
+    const method = (info.method ?? 'ALL').toString().toUpperCase();
     // 路径里的 ':' 是参数占位符，替换成 '_' 避免与 key 分隔符混淆
-    const path = routeOptions.path.replaceAll('/', '_').replaceAll(':', '');
+    const path = (info.url ?? info.path ?? '').replaceAll('/', '_').replaceAll(':', '');
 
     const scoped = new RedisRateLimitStore();
     scoped.prefix = `${this.prefix}${method}${path}:`;
@@ -278,9 +312,10 @@ export class MemoryRateLimitStore {
    * 正常浏览产生的请求把建租户/登录的配额耗尽（自伤 DoS）。
    * 内存 store 也必须分组，否则开发环境测不出、生产才炸。
    */
-  child(routeOptions: RouteOptions & { path: string; prefix: string }): MemoryRateLimitStore {
-    const method = (routeOptions.method ?? 'ALL').toString().toUpperCase();
-    const path = routeOptions.path.replaceAll('/', '_').replaceAll(':', '');
+  child(params: RateLimitChildParams): MemoryRateLimitStore {
+    const info = params.routeInfo ?? params;
+    const method = (info.method ?? 'ALL').toString().toUpperCase();
+    const path = (info.url ?? info.path ?? '').replaceAll('/', '_').replaceAll(':', '');
     const scoped = new MemoryRateLimitStore();
     scoped.scope = `${method}${path}:`;
     return scoped;
