@@ -30,9 +30,25 @@ function escapeHtml(input: string): string {
  *
  * 只放行三类：站内绝对路径 `/xxx`、锚点 `#xxx`、http/https 绝对地址。
  * `javascript:`、`data:`、`file:` 等一律丢弃（返回 null，调用方渲染成纯文本）。
+ *
+ * ── ⚠️ 为什么必须显式排除 `//`（第十四轮）──
+ *
+ *   早期写的是 `href.startsWith('/')` —— 它把 `//evil.example/x` 也放行了。
+ *   但浏览器把 `//` 开头解释为**协议相对 URL**（protocol-relative），
+ *   会带上当前站点的协议去访问外部域名：
+ *
+ *     '/docs'            → https://orbit.example/docs   （站内）
+ *     '//evil.example/x' → https://evil.example/x       （**外站**）
+ *     '///evil.example/x'→ https://evil.example/x       （外站，多余斜杠被折叠）
+ *
+ *   更糟的是这些链接会被当作"站内"，因而不加 `rel="noopener"`。
+ *
+ *   现在先挡掉 `//` 开头，再判断站内。多余的 `///` 同理拦下。
  */
 function safeHref(raw: string): string | null {
   const href = raw.trim();
+  // 协议相对（// 或更多斜杠开头）→ 会被浏览器解析成外站，必须拒绝
+  if (/^\/{2,}/.test(href)) return null;
   if (href.startsWith('/') || href.startsWith('#')) return href;
   if (/^https?:\/\//i.test(href)) return href;
   return null;

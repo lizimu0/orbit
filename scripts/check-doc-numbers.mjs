@@ -74,25 +74,95 @@ const actualFiles = filesMatch ? Number(filesMatch[1]) : null;
 // ── 2) 读文档里的声明 ──
 const doc = readFileSync(DOC, 'utf8');
 
-const claimedTestsMatch = /✅\s+(\d+)\s+个通过/.exec(doc);
-if (!claimedTestsMatch) fail('docs/09 中找不到「✅ N 个通过」形式的断言');
-const claimedTests = Number(claimedTestsMatch[1]);
+/**
+ * ⚠️ **必须校验文档里的每一处声明，不能只看第一处（第十四轮）。**
+ *
+ *   早期用 `/✅\s+(\d+)\s+个通过/.exec(doc)` —— 只取**第一个**匹配。
+ *   于是 docs/09 里同时存在 975 / 973 / 657 三个不同的测试数，
+ *   脚本却一直绿：它只核对了 :42 那处，后面的 :83、:61 从未被检查。
+ *
+ *   同一份文档内部自相矛盾，比"数字过时"更糟 —— 读者不知道该信哪个。
+ *
+ *   现在把所有匹配都收集起来，逐个比对，并报出具体行号。
+ */
+function findAll(source, pattern) {
+  const re = new RegExp(
+    pattern.source,
+    pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`,
+  );
+  const out = [];
+  let m = re.exec(source);
+  while (m !== null) {
+    out.push({
+      value: Number(m[1]),
+      line: source.slice(0, m.index).split('\n').length,
+      raw: m[0],
+    });
+    if (m[0].length === 0) re.lastIndex += 1;
+    m = re.exec(source);
+  }
+  return out;
+}
 
-const claimedFilesMatch = /(\d+)\s*个测试文件/.exec(doc);
-const claimedFiles = claimedFilesMatch ? Number(claimedFilesMatch[1]) : null;
+const claimedTestsAll = findAll(doc, /✅\s+(\d+)\s+个通过/);
+if (claimedTestsAll.length === 0) fail('docs/09 中找不到「✅ N 个通过」形式的断言');
 
-// ── 3) 比对 ──
+const claimedFilesAll = findAll(doc, /(\d+)\s*个测试文件/);
+const claimedFiles = claimedFilesAll.length > 0 ? claimedFilesAll[0].value : null;
+
+/**
+ * 文档里还用了**别的写法**描述测试数，同样必须核对。
+ *
+ * 实测发现三种并存：
+ *   :42   ✅ 975 个通过              ← 上面那个模式管的
+ *   :83   Tests 973 passed (973)     ← 粘贴的 vitest 摘要
+ *   :61   （657 单测 + 119 项集成验证）← 叙述性引用
+ *
+ * 只核对第一种，另外两种就永远不会被发现 —— 而这正是
+ * docs/09 里 975/973/657 三个数字并存的原因。
+ */
+const otherClaims = [
+  ...findAll(doc, /\bTests\s+(\d+)\s+passed/i).map((c) => ({ ...c, kind: 'Tests N passed' })),
+  ...findAll(doc, /(\d+)\s*单测/).map((c) => ({ ...c, kind: 'N 单测' })),
+].filter((c) => !Number.isNaN(c.value));
+
+// ── 3) 比对（逐处）──
 console.log(`\n实际: 测试 ${actualTests} 个${actualFiles ? `，文件 ${actualFiles} 个` : ''}`);
 console.log(
-  `文档: 测试 ${claimedTests} 个${claimedFiles !== null ? `，文件 ${claimedFiles} 个` : ''}`,
+  `文档: 测试 ${claimedTestsAll.length} 处声明 → ${claimedTestsAll.map((c) => `${c.value}(:${c.line})`).join(', ')}`,
 );
+if (otherClaims.length > 0) {
+  console.log(
+    `      其他写法 ${otherClaims.length} 处 → ${otherClaims.map((c) => `${c.value}(:${c.line}, ${c.kind})`).join(', ')}`,
+  );
+}
 
 const problems = [];
 
-if (Math.abs(actualTests - claimedTests) > TEST_COUNT_TOLERANCE) {
+/** 所有"文档声称的测试数"，含三种写法 */
+const allTestClaims = [
+  ...claimedTestsAll.map((c) => ({ value: c.value, line: c.line, kind: '✅ N 个通过' })),
+  ...otherClaims,
+];
+
+for (const claim of allTestClaims) {
+  if (Math.abs(actualTests - claim.value) > TEST_COUNT_TOLERANCE) {
+    problems.push(
+      `docs/09:${claim.line} 测试数不一致：写 ${claim.value}（${claim.kind}），` +
+        `实际 ${actualTests}（差 ${actualTests - claim.value}）`,
+    );
+  }
+}
+
+/**
+ * 同一份文档内部必须自洽：出现多个不同数字说明有人只更新了一处。
+ * 这比"与实际不符"更容易被忽视 —— 因为它看起来"有一部分是对的"。
+ */
+const distinctTestClaims = [...new Set(allTestClaims.map((c) => c.value))];
+if (distinctTestClaims.length > 1) {
   problems.push(
-    `测试数不一致：文档 ${claimedTests}，实际 ${actualTests}` +
-      `（差 ${actualTests - claimedTests}）`,
+    `docs/09 内部自相矛盾：测试数出现 ${distinctTestClaims.join(' / ')} 等写法` +
+      `（行号 ${allTestClaims.map((c) => c.line).join(', ')}）`,
   );
 }
 

@@ -286,6 +286,19 @@ async function prepareContext(params: {
     return { systemPrompt: '你是 Orbit 的 AI 助手。请准确、简洁地回答用户问题。', citations: [] };
   }
 
+  /**
+   * 查询 embedding 的用量。
+   *
+   * ⚠️ **必须声明在 try 之外（第十四轮）。**
+   *
+   *   向量是在事务外算的 —— 即使后面的检索失败，那笔 embedding
+   *   费用**已经产生**。所以 catch 分支也需要能读到它并带回给调用方，
+   *   否则平台为这次检索付了钱、账上一分没有。
+   *
+   *   早期它声明在 try 内部，catch 访问不到，只能在失败时丢弃用量。
+   */
+  let embeddingUsage: PreparedContext['embeddingUsage'];
+
   try {
     /**
      * ⚠️ **先在事务外算好查询向量（P1-7）。**
@@ -299,7 +312,6 @@ async function prepareContext(params: {
      *   失败也不影响关键词路（向量是可选增强）。
      */
     let queryVector: number[] | undefined;
-    let embeddingUsage: PreparedContext['embeddingUsage'];
     if (params.knowledgeBaseIds.length > 0 && params.query.trim().length > 0 && params.embedQuery) {
       try {
         const embedded = await params.embedQuery(params.query);
@@ -387,6 +399,20 @@ async function prepareContext(params: {
       systemPrompt: '你是 Orbit 的 AI 助手。请准确、简洁地回答用户问题。',
       citations: [],
       retrievalError: '知识库检索失败，本次回答未使用文档',
+      /**
+       * ⚠️ **查询 embedding 已经发生，必须把用量带出去（第十四轮）。**
+       *
+       *   向量是在**事务外**算的（见上面的 try/catch），也就是说
+       *   检索失败时，那次 embedding API 调用**已经扣过钱了**。
+       *
+       *   早期这里直接 return，不带 `embeddingUsage` ——
+       *   调用方看到没有用量就不写 EMBEDDING_TOKENS 事件：
+       *     平台为这次检索付了费，账上却一分没有。
+       *
+       *   注意与"向量本身算失败"的区别：那种情况下
+       *   `embeddingUsage` 是 undefined（没花钱），这里自然也不会带。
+       */
+      ...(embeddingUsage ? { embeddingUsage } : {}),
     };
   }
 }
@@ -671,6 +697,127 @@ async function persistAssistantTurn(params: {
 }
 
 // ---------------------------------------------------------------------------
+// 补记计费（落库失败时的退路）
+// ---------------------------------------------------------------------------
+
+/**
+ * 只写计费事实，不写 message、不动 run 终态。
+ *
+ * 用于 `persistAssistantTurn` 整体失败的场景：答案已经发给用户，
+ * 成本已经发生，但业务落库没成功。此时**收入凭证的优先级最高** ——
+ * 消息可以补、run 状态可以修，但 usage_events 缺失就是实实在在的漏账。
+ *
+ * 幂等键与正常路径一致（`run:<id>:input` 等），所以即使主路径
+ * 其实是"部分成功"（比如事务回滚前已写入），也不会重复计费。
+ */
+async function recordUsageWithoutPersist(params: {
+  tenantId: string;
+  projectId: string;
+  runId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  model: string;
+  provider: string;
+  credentialLabel: string;
+  embeddingUsage?: EmbeddingUsage;
+}): Promise<void> {
+  await getTenantRunner()(
+    params.tenantId,
+    async (tx: TenantTx) => {
+      const isByo = isByoLabel(params.credentialLabel);
+      const credentialSource = isByo ? ('BYO' as const) : ('PLATFORM' as const);
+      const pricing = await getPriceResolver()(params.provider, params.model, new Date(), tx);
+
+      const cached = Math.min(params.cachedInputTokens, params.inputTokens);
+      const uncached = Math.max(params.inputTokens - cached, 0);
+
+      // 输入 / 输出 / 缓存三段，与正常路径同口径
+      if (uncached > 0) {
+        await recordUsage(
+          tx,
+          {
+            tenantId: params.tenantId,
+            projectId: params.projectId,
+            runId: params.runId,
+            kind: 'LLM_INPUT_TOKENS',
+            quantity: uncached,
+            provider: params.provider,
+            model: params.model,
+            credentialSource,
+            idempotencyKey: `run:${params.runId}:input`,
+          },
+          { pricing },
+        );
+      }
+      if (cached > 0) {
+        await recordUsage(
+          tx,
+          {
+            tenantId: params.tenantId,
+            projectId: params.projectId,
+            runId: params.runId,
+            kind: 'LLM_CACHED_TOKENS',
+            quantity: cached,
+            provider: params.provider,
+            model: params.model,
+            credentialSource,
+            idempotencyKey: `run:${params.runId}:cached`,
+          },
+          { pricing },
+        );
+      }
+      if (params.outputTokens > 0) {
+        await recordUsage(
+          tx,
+          {
+            tenantId: params.tenantId,
+            projectId: params.projectId,
+            runId: params.runId,
+            kind: 'LLM_OUTPUT_TOKENS',
+            quantity: params.outputTokens,
+            provider: params.provider,
+            model: params.model,
+            credentialSource,
+            idempotencyKey: `run:${params.runId}:output`,
+          },
+          { pricing },
+        );
+      }
+      if (params.embeddingUsage && params.embeddingUsage.inputTokens > 0) {
+        const tokens = params.embeddingUsage.inputTokens;
+        const costUsd = params.embeddingUsage.costUsd;
+        await recordUsageEvent(
+          tx,
+          {
+            tenantId: params.tenantId,
+            projectId: params.projectId,
+            runId: params.runId,
+            kind: 'EMBEDDING_TOKENS',
+            quantity: tokens,
+            provider: params.provider,
+            model: params.embeddingUsage.model,
+            credentialSource,
+            idempotencyKey: `run:${params.runId}:embedding`,
+          },
+          {
+            unitCostUsd: tokens > 0 ? costUsd / tokens : 0,
+            costUsd,
+            priced: params.embeddingUsage.priced === true,
+          },
+        );
+      }
+
+      logger.warn(
+        { runId: params.runId, inputTokens: params.inputTokens, outputTokens: params.outputTokens },
+        '已在落库失败后补记计费（message 与 run 终态仍缺失，需人工修）',
+      );
+    },
+    { timeoutMs: 15_000 },
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 主流程
 // ---------------------------------------------------------------------------
 
@@ -853,18 +1000,35 @@ export async function* runChat(
     // 输出 token 按实际发出的文本估算
     outputTokens = estimateTokens(text);
     /**
-     * 输入侧按**已知的提示词与检索上下文**估算。
+     * 输入侧按**实际发出的 messages** 估算。
      *
-     * PreparedContext 只暴露 systemPrompt + citations，没有原始 user 文本，
-     * 所以这里估算的是「系统提示 + 引用片段」——
-     * 会略低于真实输入（少了用户消息本身），但足以避免"完全不记账"。
-     * 宁可低估也不漏计：后续若能拿到 usage，真实值会覆盖估算。
+     * ── 为什么必须用 chatMessages（第十四轮修正）──
+     *
+     *   早期版本估算的是 `systemPrompt + citations`，有两个错误：
+     *
+     *   1. **漏算用户消息与历史**：真实请求是
+     *      `system(prompt) + 全部历史消息`，而那个估算只数了 system。
+     *      多轮对话时低估非常严重 —— 第 10 轮时历史可能有几千 token。
+     *
+     *   2. **检索上下文被算了两次**：`systemPrompt` 已经通过
+     *      `{{context}}` 替换包含了检索到的片段（见 prepareContext），
+     *      再把 `citations` 的 snippet 加一遍就是重复计算。
+     *
+     *   现在直接对「真正发给模型的 messages」求和 —— 与网关实际发送的
+     *   内容一一对应，不重不漏。`chatMessages` 就在本函数作用域内，
+     *   不需要额外拼接。
+     *
+     *   这是**保守估算**：真实 tokenizer 的结果通常略低于
+     *   `estimateTokens`（按字符数/4 近似），所以宁可略偏高也不漏计。
      */
-    const citationsText = prepared.citations.map((c) => c.snippet).join('\n');
-    inputTokens = estimateTokens(prepared.systemPrompt) + estimateTokens(citationsText);
+    inputTokens = chatMessages.reduce(
+      (sum, message) =>
+        sum + estimateTokens(typeof message.content === 'string' ? message.content : ''),
+      0,
+    );
     logger.warn(
       { runId, inputTokens, outputTokens, aborted },
-      '供应商未上报 usage（流被中断），已按估算计费',
+      '供应商未上报 usage（流被中断），已按实际发送的 messages 估算计费',
     );
   }
 
@@ -889,6 +1053,47 @@ export async function* runChat(
   } catch (error) {
     // 落库失败不应该让用户看到错误：内容已经发出去了
     logger.error({ err: error, runId }, '问答落库失败');
+
+    /**
+     * ⚠️ **消息写不进去，但计费必须补上（第十四轮）。**
+     *
+     *   早期这里只打日志就结束了。后果是：
+     *     答案已经通过 SSE 发给用户（模型确实被调用了、钱确实花了），
+     *     但 message / usage_events / run 成本**全部丢失**：
+     *       - 看板的模型成本偏低
+     *       - 配额不扣，用户可以靠"让落库失败"绕过额度
+     *       - 账单少收这一笔
+     *
+     *   落库失败通常是瞬时问题（连接池、约束冲突），重试成分很大。
+     *   这里做一次**只写计费**的尝试：不写 message、不写 run 终态，
+     *   只把 usage_events 补上 —— 那是收入凭证，优先级最高。
+     *
+     *   仍然失败就记 error（带齐 runId/tenantId 与 token 数，可人工补录）。
+     *   不再二次重试：本函数处于流收尾路径，拖长会占住连接。
+     */
+    await recordUsageWithoutPersist({
+      tenantId: ctx.tenantId,
+      projectId: ctx.projectId,
+      runId,
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      model,
+      provider: providerKind,
+      credentialLabel,
+      embeddingUsage: prepared.embeddingUsage,
+    }).catch((fallbackError: unknown) => {
+      logger.error(
+        {
+          err: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+          runId,
+          tenantId: ctx.tenantId,
+          inputTokens,
+          outputTokens,
+        },
+        '补记计费也失败：该次问答的成本完全丢失，需人工补录',
+      );
+    });
   }
 
   if (inputTokens > 0 || outputTokens > 0) {

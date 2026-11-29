@@ -86,6 +86,32 @@ describe('renderMarkdown：XSS 防护（关键）', () => {
     expect(html).not.toContain('file://');
   });
 
+  it('协议相对地址 // 被丢弃（浏览器会解析成外站）', () => {
+    /**
+     * ── 为什么必须单独测这条（第十四轮）──
+     *
+     *   `href.startsWith('/')` 会放行 `//evil.example/x`，但浏览器把它
+     *   解释为**协议相对 URL**，会带上当前站点的协议去访问外部域名：
+     *
+     *     '/docs'            → https://orbit.example/docs   （站内）
+     *     '//evil.example/x' → https://evil.example/x       （**外站**）
+     *
+     *   更糟的是它被当作"站内"，因而不加 rel="noopener"。
+     *
+     *   原有测试只覆盖了 javascript:/data:/file:，没测协议相对 ——
+     *   这正是漏洞长期存在的原因。
+     */
+    const html = renderMarkdown('[x](//evil.example/x)');
+    expect(html).not.toContain('evil.example');
+    expect(html).not.toContain('href="//');
+  });
+
+  it('三个及以上斜杠同样被丢弃', () => {
+    // `///evil.example` 浏览器会折叠成 `//evil.example`，同样指向外站
+    const html = renderMarkdown('[x](///evil.example/x)');
+    expect(html).not.toContain('evil.example');
+  });
+
   it('http/https 链接保留并加 noopener', () => {
     const html = renderMarkdown('[官网](https://example.com)');
     expect(html).toContain('href="https://example.com"');

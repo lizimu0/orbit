@@ -27,7 +27,7 @@
 Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / SDK）、
 以及企业化能力（审计日志、成员角色）。
 
-**代码规模**：280 个 TS/TSX 文件，50,285 行（其中测试 10,527 行，66 个测试文件）。
+**代码规模**：296 个 TS/TSX 文件，50,860 行（其中测试 10,706 行，67 个测试文件）。
 
 > 数字用 `git ls-files | grep -E '\.(ts|tsx)$'` 与逐文件行数统计得出；
 > 测试数取 `pnpm test` 的实际输出。更新文档时请一并核对这三处，
@@ -39,12 +39,12 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 
 | 类别                | 状态            | 证据                                          |
 | ------------------- | --------------- | --------------------------------------------- |
-| 单元测试            | ✅ 975 个通过   | `pnpm test`                                   |
+| 单元测试            | ✅ 986 个通过   | `pnpm test`                                   |
 | 类型检查            | ✅ 12/12 包通过 | `pnpm typecheck`（strict 模式）               |
 | Lint                | ✅ 0 error      | `pnpm lint`（biome，只读模式）                |
 | 构建                | ✅ 4/4 产物     | `pnpm build`                                  |
-| 数据库层验证        | ✅ 29 项        | `pnpm --filter @orbit/db verify:db`           |
-| 问答链路            | ✅ 11 项        | `pnpm --filter @orbit/api verify:chat`        |
+| 数据库层验证        | ✅ 33 项        | `pnpm --filter @orbit/db verify:db`           |
+| 问答链路            | ✅ 13 项        | `pnpm --filter @orbit/api verify:chat`        |
 | SDK 契约            | ✅ 17 项        | `pnpm --filter @orbit/sdk verify:sdk`         |
 | Agent 运行时        | ✅ 16 项        | `pnpm --filter @orbit/worker verify:agent`    |
 | 审批挂起/恢复       | ✅ 20 项        | `pnpm --filter @orbit/worker verify:approval` |
@@ -58,7 +58,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 | **Webhook 端到端**  | ✅ 已验证       | 投递成功 + 接收方独立验签通过                 |
 | **压力测试**        | ❌ **未做**     | 无容量数据                                    |
 
-**核心结论**：逻辑层面覆盖较充分（657 单测 + 119 项集成验证），
+**核心结论**：逻辑层面覆盖较充分（986 单测 + 125 项集成验证），
 **运行时环境也已实测**（真实容器、真实 PostgreSQL/Redis、真实模型调用、干净部署）。
 
 仍未验证的少数项见 §6。
@@ -80,7 +80,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 以上结果在交付时实际跑过一次，命令与输出一一对应：
 
 ```
-单元测试      Test Files 66 passed (66) | Tests 973 passed (973)
+单元测试      Test Files 67 passed (67) | Tests 986 passed (986)
 类型检查      PASS 12/12
 Lint          exit 0
 构建          Tasks: 4 successful, 4 total
@@ -320,8 +320,8 @@ pnpm lint
 pnpm build
 
 # 六个集成验证脚本
-pnpm --filter @orbit/db run verify:db          # 29 项
-pnpm --filter @orbit/api run verify:chat       # 11 项
+pnpm --filter @orbit/db run verify:db          # 33 项
+pnpm --filter @orbit/api run verify:chat       # 13 项
 pnpm --filter @orbit/sdk run verify:sdk        # 17 项
 pnpm --filter @orbit/worker run verify:agent   # 16 项
 pnpm --filter @orbit/worker run verify:approval # 20 项
