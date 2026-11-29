@@ -1,0 +1,51 @@
+# =============================================================================
+# 统一换行符为 LF
+#
+# ── 为什么需要这个 ──
+#
+#   仓库里没有 .gitattributes 时，换行符取决于每个人的 `core.autocrlf`：
+#     · Windows 开发者（autocrlf=true）→ 检出得到 CRLF
+#     · Linux CI                     → 得到 LF
+#
+#   而 `biome check` 的 `lineEnding: "lf"` 会因此**只在 Windows 上失败**：
+#     Formatter would have printed the following content:
+#     - # 标题␍        ← ␍ 是 CR
+#
+#   结果是「本地 lint 红、CI 绿」—— 最消耗信任的一类不一致。
+#   第十二轮就踩过：在 Windows 工作树里跑 lint 报 14 个 format 错误，
+#   设 `core.autocrlf=false` 后立刻 exit 0，代码本身没有任何问题。
+#
+#   写上 `* text=auto eol=lf` 后，无论平台如何，检出与提交都用 LF。
+#   这让人**不需要知道 autocrlf 是什么**也能得到一致结果。
+#
+# ── 为什么是 `eol=lf` 而不是 `text=auto` ──
+#
+#   只写 `text=auto` 时，Git 会按平台决定检出用哪个换行符
+#   （Windows 上仍是 CRLF），问题只解决了一半。
+#   `eol=lf` 强制指定检出为 LF，才真正做到"处处一致"。
+# =============================================================================
+
+* text=auto eol=lf
+
+# ── 二进制文件不能做换行符转换 ──
+# 否则 Git 会试图"修正"它们的内容，导致文件损坏。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.iso binary
+
+# ── 特定平台的脚本保持原样 ──
+# Windows 的 .bat / .cmd / .ps1 需要 CRLF 才能被正确解析（尤其 .bat）。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
