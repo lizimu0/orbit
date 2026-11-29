@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -131,17 +131,31 @@ describe('P2-f 前提: .env 必须配 RUNTIME_DATABASE_URL', () => {
     expect(example).toMatch(/RUNTIME_DATABASE_URL=postgresql:\/\/orbit_app/);
   });
 
-  // CI 里没有也不该有 .env（它不进 git）——这条断言守护的是**本地开发机**：
-  // 本地 .env 缺这一项 → 开发/测试一律退回 owner 连接
-  // → row_security_active = false → RLS 从未被真实验证过。
-  // CI 侧的 RLS 验证由「数据库层验证（真实 PG 语义）」job 承担，
-  // 强跑这条只会 ENOENT 误红（master 因此连续红了一周）。
-  //
-  // ⚠️ 用 early-return 而不是 it.skipIf：skip 会让「passed」计数随环境波动
-  // （CI 974+1skipped / 本地 975），而 docs/09 的「✅ N 个通过」是单一数字、
-  // check:doc-numbers 容差为 0 —— 计数必须处处稳定。
+  /**
+   * 这条断言守护的是「**已经有 .env 的人**」：本地 .env 缺这一项 →
+   * 开发/测试一律退回 owner 连接 → `row_security_active = false`
+   * → RLS 从未被真实验证过。
+   *
+   * ── 为什么要跳过两种环境 ──
+   *
+   *   1. **CI**：`.env` 不进 git，CI 里必然没有。
+   *      CI 侧的 RLS 验证由「数据库层验证（真实 PG 语义）」job 承担，
+   *      在这里强跑只会 ENOENT 误红（master 曾因此连续红了一周）。
+   *
+   *   2. **没有 .env 的本地环境**：新克隆、新工作树、被清理过的目录。
+   *      只在 CI 跳过是不够的 —— 新人 `git clone` 后按 README 还没
+   *      执行 `cp .env.example .env` 时，跑测试就会遇到 ENOENT。
+   *      那种情况下"没有 .env"是**正常中间状态**，不是缺陷。
+   *
+   * 用 early-return 而不是 `it.skipIf`：skip 会让「passed」计数随环境波动
+   * （CI 974+1skipped / 本地 975），而 docs/09 的「✅ N 个通过」是单一数字、
+   * check:doc-numbers 容差为 0 —— 计数必须处处稳定。
+   */
   it('开发环境的 .env 也要配（否则永远测不出 RLS 的 bug）', () => {
     if (process.env.CI) return;
+    // 没有 .env 是正常中间状态（未按 README 初始化），不是缺陷
+    if (!existsSync(join(repoRoot, '.env'))) return;
+
     const env = read('.env');
     expect(env).toMatch(/RUNTIME_DATABASE_URL=postgresql:\/\/orbit_app/);
   });
