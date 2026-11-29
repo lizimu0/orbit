@@ -8,6 +8,7 @@ import { ForbiddenError, ServiceUnavailableError, UnauthorizedError } from '../l
 import { verifyAccessToken } from '../lib/jwt.js';
 import { logger } from '../lib/logger.js';
 import { type MembershipRoleName, roleRank } from '../lib/roles.js';
+import { assertTenantRateLimit } from '../lib/tenant-rate-limit.js';
 
 /**
  * 认证中间件（两条并行的凭据路径）。
@@ -206,6 +207,7 @@ export const authenticate: preHandlerHookHandler = async (request: FastifyReques
     }
 
     setApiKeyIdentity(request, apiKey);
+    await assertTenantRateLimit(request);
     return;
   }
 
@@ -224,6 +226,23 @@ export const authenticate: preHandlerHookHandler = async (request: FastifyReques
     ...(claims.tenantId !== undefined ? { tenantId: claims.tenantId } : {}),
     ...(claims.role !== undefined ? { role: claims.role } : {}),
   });
+
+  /**
+   * ⚠️ **租户级限流必须在这里做（第十四轮）。**
+   *
+   *   全局限流（`security.ts`）在 `onRequest` 阶段按 **IP** 计数 ——
+   *   那时还没有租户上下文，拿不到套餐。
+   *   套餐里的 `rateLimitPerMin`（30/300/1200/6000）因此从未被执行。
+   *
+   *   这两个维度不能互相替代：
+   *     · IP 限流   → 防单点滥用 / 爬虫
+   *     · 租户限流 → 兑现"你买的额度"
+   *   同一租户的多用户共用出口 IP 时，IP 限流会让他们互相挤占；
+   *   反过来换个 IP 就能绕过 IP 限流。
+   *
+   *   放在身份设置之后、业务逻辑之前：此时已知租户，且未产生实际开销。
+   */
+  await assertTenantRateLimit(request);
 };
 
 /**

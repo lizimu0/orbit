@@ -196,7 +196,23 @@ export async function register(input: RegisterInput, meta: AuthMeta): Promise<Re
       { email: input.email, existingUserId: existing.id },
       '注册请求命中已存在邮箱（可能为账号枚举）',
     );
-    throw new ConflictError('该邮箱无法用于注册，请更换邮箱或直接登录', { field: 'email' });
+    /**
+     * ⚠️ **文案不能暗示"这个邮箱已存在"（第十四轮）。**
+     *
+     *   早期是「该邮箱已注册，请直接登录」—— 那是把答案直接告诉对方：
+     *   只有"已存在"才会建议去登录，枚举者一眼就能分辨。
+     *
+     *   现在改成对"占用"与"格式不合格"都成立的措辞：既可换邮箱，
+     *   也可用已有账号登录 —— 两条路径对**任何**输入都是合理建议，
+     *   不构成"存在与否"的信号。
+     *
+     * 仍然可枚举的部分：状态码 409 与成功的 201 不同。
+     * 彻底消除需要邮箱验证流程（注册一律返回"已发送验证邮件"），
+     * 而本仓库没有发信能力 —— 该缺口记录在 docs/09 §4.3。
+     */
+    throw new ConflictError('该邮箱无法用于注册，请更换邮箱或用已有账号登录', {
+      field: 'email',
+    });
   }
 
   const now = new Date();
