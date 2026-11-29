@@ -94,10 +94,62 @@ if (actualFiles !== null && claimedFiles !== null) {
   }
 }
 
+/**
+ * ── 4) AGENTS.md 与 README 里的同类数字 ──
+ *
+ * ── 为什么必须一起校验 ──
+ *
+ *   `AGENTS.md` 会被 AI 协作者自动加载，里面的数字是"事实基线"。
+ *   它曾经写着 653 个测试（实际 958）、20 个页面（实际 21）——
+ *   而当时的 CI 只校验 `docs/09`，所以这个错误活了很久没人发现。
+ *
+ *   一个会误导后续所有工作的事实错误，比代码注释写错严重得多。
+ *   既然要校验，就把这类"数字事实"全覆盖。
+ */
+const AGENTS = join(repoRoot, 'AGENTS.md');
+const README = join(repoRoot, 'README.md');
+
+try {
+  const agents = readFileSync(AGENTS, 'utf8');
+
+  // 「pnpm test  # N 个单元测试」
+  const agentsTests = /pnpm test\s+#\s*(\d+)\s*个单元测试/.exec(agents);
+  if (agentsTests && Number(agentsTests[1]) !== actualTests) {
+    problems.push(`AGENTS.md 测试数不一致：写 ${agentsTests[1]}，实际 ${actualTests}`);
+  }
+
+  // 「web/  Next.js（N 个页面：...）」
+  const { readdirSync } = await import('node:fs');
+  const countPages = (dir) => {
+    let n = 0;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.next') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) n += countPages(full);
+      else if (entry.name === 'page.tsx') n += 1;
+    }
+    return n;
+  };
+  const actualPages = countPages(join(repoRoot, 'apps', 'web', 'src', 'app'));
+
+  for (const [name, source] of [
+    ['AGENTS.md', agents],
+    ['README.md', readFileSync(README, 'utf8')],
+  ]) {
+    const m = /(\d+)\s*个页面/.exec(source);
+    if (m && Number(m[1]) !== actualPages) {
+      problems.push(`${name} 页面数不一致：写 ${m[1]}，实际 ${actualPages}`);
+    }
+  }
+} catch (error) {
+  // 文件缺失不是本脚本的职责
+  if (error.code !== 'ENOENT') throw error;
+}
+
 if (problems.length > 0) {
   console.error('\n文档数字与实际不符：');
   for (const p of problems) console.error(`  - ${p}`);
-  fail(`请更新 ${DOC.replace(repoRoot, '.')} 后重试。`);
+  fail('请更新对应文档后重试（docs/09 / AGENTS.md / README.md）。');
 }
 
 console.log('\n✅ 文档数字与实际一致');
