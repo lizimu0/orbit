@@ -145,6 +145,10 @@ export {
   listBillableTenants,
   type TenantBillingRow,
 } from './billing-invoice.js';
+export {
+  downgradeExpiredTrials,
+  type TrialExpiryResult,
+} from './subscription-lifecycle.js';
 export { currentTenantId, type TenantTx, withBypass, withTenant } from './tenant-context.js';
 export {
   __clearPriceCache,

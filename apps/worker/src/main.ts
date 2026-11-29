@@ -144,6 +144,24 @@ async function main(): Promise<void> {
     { name: 'monthly-billing', data: {} },
   );
 
+  /**
+   * ⚠️ **试用到期降级必须每天跑，不能只在每月 1 号（第十四轮）。**
+   *
+   *   月度出账任务里顺带做降级是不够的：试用到期是**任意日期**发生的，
+   *   若只在 1 号处理，一个 5 号到期的试用会多享受近一个月免费额度。
+   *
+   *   这里单独挂一个每日任务，复用同一个队列（都属订阅/账务生命周期）。
+   *   时间选 04:07 —— 避开出账（03:17）与整点高峰，且错开 rollup 的 5 分。
+   *
+   *   幂等：`downgradeExpiredTrials` 只处理 TRIALING + 已过期的行，
+   *   一天跑多次也不会重复降级。
+   */
+  await getQueue(QUEUE_NAMES.BILLING_RUN).upsertJobScheduler(
+    'daily-trial-expiry',
+    { pattern: '7 4 * * *' },
+    { name: 'daily-trial-expiry', data: { onlyTrialExpiry: true } },
+  );
+
   logger.info(
     { queues: Object.values(QUEUE_NAMES), env: env.NODE_ENV },
     'orbit worker 已启动，开始消费队列',

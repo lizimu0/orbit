@@ -1,4 +1,9 @@
-import { generateInvoice, lastMonthStart, listBillableTenants } from '@orbit/db';
+import {
+  downgradeExpiredTrials,
+  generateInvoice,
+  lastMonthStart,
+  listBillableTenants,
+} from '@orbit/db';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
 
@@ -20,6 +25,15 @@ export interface BillingRunJob {
   tenantId?: string;
   /** 干跑：只计算不写库（核对金额用） */
   dryRun?: boolean;
+  /**
+   * 只做试用到期降级，**跳过出账**。
+   *
+   * 每日调度（`daily-trial-expiry`）用它：试用到期是任意日期发生的，
+   * 每天都要处理；但出账只在每月 1 号跑一次。
+   * 若每日任务也走出账流程，会变成"每天给所有租户算一遍账"——
+   * 幂等（同周期已有账单跳过）能防重复写入，但白跑一遍重 SQL 没意义。
+   */
+  onlyTrialExpiry?: boolean;
 }
 
 export async function billingRunProcessor(job: Job<BillingRunJob>): Promise<void> {
@@ -29,6 +43,41 @@ export async function billingRunProcessor(job: Job<BillingRunJob>): Promise<void
     : lastMonthStart();
 
   log.info({ periodStart: periodStart.toISOString(), dryRun: job.data.dryRun }, 'billing-run 开始');
+
+  /**
+   * ⚠️ **先处理试用到期降级，再出账（第十四轮）。**
+   *
+   *   顺序不能反：`generateInvoice` 按订阅的当前档位算钱。
+   *   若先出账后降级，过期试用的租户会被按试用档位出账，
+   *   而它其实已经该按 FREE 算了。
+   *
+   *   幂等：只处理 `TRIALING` 且 `currentPeriodEnd <= now` 的行，
+   *   重复执行时它们已是 ACTIVE，条件不再命中。
+   */
+  try {
+    const expiry = await downgradeExpiredTrials(new Date(), job.data.dryRun === true);
+    if (expiry.downgraded > 0) {
+      log.warn(
+        { downgraded: expiry.downgraded, dryRun: job.data.dryRun },
+        '试用到期降级到 FREE（不清空数据，仅限制增量）',
+      );
+    }
+  } catch (error) {
+    /**
+     * 降级失败**不阻断出账** —— 两者是独立的账务动作。
+     * 阻断会让所有客户的账单都出不来，代价远大于"试用户晚一天降级"。
+     */
+    log.error(
+      { err: error instanceof Error ? error.message : String(error) },
+      '试用到期降级失败，继续出账',
+    );
+  }
+
+  // 每日试用到期的任务到此为止：它不该跑出账（那是每月 1 号的事）
+  if (job.data.onlyTrialExpiry === true) {
+    log.info('本次仅处理试用到期降级，跳过出账');
+    return;
+  }
 
   const all = await listBillableTenants();
   const tenants = job.data.tenantId ? all.filter((tenant) => tenant.id === job.data.tenantId) : all;
