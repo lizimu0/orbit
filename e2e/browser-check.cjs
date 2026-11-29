@@ -304,11 +304,14 @@ async function main() {
   } finally {
     await browser.close();
     server.kill();
-    // Windows 上 shell 启动的进程需要额外清理子进程
-    try {
-      spawn('taskkill', ['/pid', String(server.pid), '/f', '/t'], { stdio: 'ignore' });
-    } catch {
-      // 忽略
+    // ⚠️ taskkill 只在 Windows 存在；且 spawn 的 ENOENT 是异步 'error' 事件，
+    // try/catch 根本挡不住 —— Linux CI 上 32/32 全过后仍因此崩溃 exit 1。
+    // 必须限定平台，并显式吞掉 error 事件。
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/pid', String(server.pid), '/f', '/t'], { stdio: 'ignore' }).on(
+        'error',
+        () => {},
+      );
     }
   }
 
