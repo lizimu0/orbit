@@ -86,23 +86,24 @@ describe('P1-8: 队列重试策略不能一刀切', () => {
 describe('P1-8: webhook 入队失败不能回滚 READY 文档', () => {
   const ingest = read('apps/worker/src/processors/document-ingest.ts');
 
-  it('入队在 try 之外，且逐条 catch', () => {
+  it('入队在 try 之外，且失败不抛出', () => {
     /**
      * 早期入队在同一个 try 里：Redis 抖动 → 抛错 → 外层 catch
      * 把**已 READY 的文档改成 FAILED**，并让 BullMQ 重试整篇文档
      *（重新付一次 embedding 费用）。
+     *
+     * 第十三轮起入队统一走 `pending.enqueueAll()`：它内部隔离单条失败、
+     * 返回 `{ enqueued, failed }` 而不是抛错 —— 正好满足"入队失败不影响文档"。
      */
-    expect(ingest).toMatch(/let deliveryIds: string\[\] = \[\]/);
-    // 入队循环必须带 .catch
-    const idx = ingest.indexOf('for (const deliveryId of deliveryIds)');
-    expect(idx).toBeGreaterThan(0);
-    const block = ingest.slice(idx, idx + 600);
-    expect(block).toMatch(/\.catch\(/);
+    expect(ingest).toMatch(/let pending: PendingDeliveryIds = EMPTY_PENDING_DELIVERIES/);
+    expect(ingest).toMatch(/pending\.enqueueAll\(/);
+    // 失败项只记录，不抛
+    expect(ingest).toMatch(/for \(const item of indexedEnqueue\.failed\)/);
   });
 
-  it('deliveryIds 在 try 外声明（跨作用域传递）', () => {
-    const declIdx = ingest.indexOf('let deliveryIds: string[] = []');
-    const assignIdx = ingest.indexOf('deliveryIds = innerDeliveryIds');
+  it('pending 在 try 外声明（跨作用域传递）', () => {
+    const declIdx = ingest.indexOf('let pending: PendingDeliveryIds = EMPTY_PENDING_DELIVERIES');
+    const assignIdx = ingest.indexOf('pending = innerPending');
     expect(declIdx).toBeGreaterThan(0);
     expect(assignIdx).toBeGreaterThan(declIdx);
   });

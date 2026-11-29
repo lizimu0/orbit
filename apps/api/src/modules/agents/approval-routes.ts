@@ -316,7 +316,8 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
             runId,
             status: 'FAILED' as const,
             deduplicated: false,
-            deliveryIds: rejectedBroadcast.deliveryIds,
+            // 带出事务的「待入队」容器（只能消费，不能读 id）
+            pending: rejectedBroadcast.pending,
             // 拒绝也是"这次审批已决定"，序号同样前进
             approvalSeq: run.approvalSeq + 1,
           };
@@ -372,7 +373,7 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
             runId,
             status: 'SUCCEEDED' as const,
             deduplicated: false,
-            deliveryIds: succeededBroadcast.deliveryIds,
+            pending: succeededBroadcast.pending,
             approvalSeq: run.approvalSeq + 1,
           };
         }
@@ -431,9 +432,9 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
       /**
        * ⚠️ **审批终态的 Webhook 必须在这里入队（P2-3）。**
        *
-       *   `broadcastEvent` 只写 `webhook_delivery`（status=PENDING）并返回 id，
-       *   **它不负责投递** —— 见 `webhook-broadcast.ts` 的模块注释：
-       *   "deliveryIds 必须在事务提交后才入队"。
+       *   `broadcastEvent` 只写 `webhook_delivery`（status=PENDING），
+       *   **它不负责投递** —— 且返回的 `pending` 只能消费、不能读 id，
+       *   所以"忘了入队"现在连编译都过不去（见 `PendingDeliveryIds`）。
        *
        *   早期两处 `await broadcastEvent(...)` 都丢弃了返回值：
        *     - 拒绝（run.failed）
@@ -441,26 +442,32 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
        *   于是这两种终态的 delivery 行**永远停在 PENDING**：
        *   订阅了 run.failed / run.succeeded 的外部系统收不到任何通知，
        *   而且数据库里有记录、看起来"已经发了" —— 比完全不写还难排查。
-       *
-       *   Worker 侧（`agent-run.ts`）一直是正确的，只有审批路径漏了。
        */
-      if (!result.deduplicated && 'deliveryIds' in result && Array.isArray(result.deliveryIds)) {
-        for (const deliveryId of result.deliveryIds) {
-          await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
-            .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
-            .catch((error: unknown) => {
-              // 与 agent-run.ts 一致：入队失败不能让整个审批失败
-              // （run 状态已提交、审批已生效），但必须留下可补投的日志。
-              request.log.error(
-                {
-                  err: error instanceof Error ? error.message : String(error),
-                  deliveryId,
-                  tenantId,
-                  runId,
-                },
-                '审批终态 Webhook 入队失败（delivery 已记录，需人工补投）',
-              );
-            });
+      const pending = 'pending' in result ? result.pending : undefined;
+      if (!result.deduplicated && pending !== undefined) {
+        const { failed } = await pending.enqueueAll((deliveryId) =>
+          // 不 catch：交给 enqueueAll 统一收集，一条失败不影响其余投递
+          getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
+            'deliver',
+            { deliveryId, tenantId },
+            { jobId: `wh_${deliveryId}` },
+          ),
+        );
+
+        /**
+         * 入队失败不能让整个审批失败（run 状态已提交、审批已生效），
+         * 但必须留下可补投的日志 —— 含 deliveryId，可据此人工补投。
+         */
+        for (const item of failed) {
+          request.log.error(
+            {
+              err: item.error instanceof Error ? item.error.message : String(item.error),
+              deliveryId: item.deliveryId,
+              tenantId,
+              runId,
+            },
+            '审批终态 Webhook 入队失败（delivery 已记录，需人工补投）',
+          );
         }
       }
 

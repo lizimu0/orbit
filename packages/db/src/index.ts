@@ -160,7 +160,11 @@ export {
 export {
   type BroadcastResult,
   broadcastEvent,
+  /** 空容器：本次没有广播事件但仍需返回同类型时用 */
+  EMPTY_PENDING_DELIVERIES,
   hasSubscribers,
+  /** 只能消费、不能读 id 的待入队容器（见 webhook-broadcast.ts 的说明） */
+  type PendingDeliveryIds,
   signPayload,
   verifySignature,
   type WebhookEnvelope,

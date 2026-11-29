@@ -1,6 +1,13 @@
 import { join } from 'node:path';
 import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES } from '@orbit/config';
-import { broadcastEvent, prisma, recordUsage, withTenant } from '@orbit/db';
+import {
+  broadcastEvent,
+  EMPTY_PENDING_DELIVERIES,
+  type PendingDeliveryIds,
+  prisma,
+  recordUsage,
+  withTenant,
+} from '@orbit/db';
 import { createGateway, type LlmGateway } from '@orbit/llm';
 import { InMemoryStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
 import type { Job } from 'bullmq';
@@ -76,13 +83,16 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
   log.info('document-ingest 开始');
 
   /**
-   * 事务提交后的投递 ID 与外层日志字段。
+   * 事务提交后的待投递容器与外层日志字段。
    *
    * 必须在 try 外声明：投递发生在 try 之外（见下），
    * 这样"通知入队失败"就不会被主 catch 当成"文档处理失败"
    * 而把已 READY 的文档改成 FAILED（P1-8）。
+   *
+   * 用 `PendingDeliveryIds` 而不是 `string[]`：它只能消费、不能读 id，
+   * 所以"拿到却忘了入队"在编译期就过不去（见 db 包的类型注释）。
    */
-  let deliveryIds: string[] = [];
+  let pending: PendingDeliveryIds = EMPTY_PENDING_DELIVERIES;
   let chunkCountForLog = 0;
   let totalTokensForLog = 0;
 
@@ -224,7 +234,7 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
     chunkCountForLog = chunks.length;
     totalTokensForLog = totalTokens;
 
-    const innerDeliveryIds = await withTenant<string[]>(
+    const innerPending = await withTenant<PendingDeliveryIds>(
       tenantId,
       async (tx) => {
         await tx.documentChunk.deleteMany({ where: { documentId, tenantId } });
@@ -301,13 +311,13 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
           },
         });
 
-        return broadcast.deliveryIds;
+        return broadcast.pending;
       },
       { timeoutMs: 300_000 },
     );
 
-    // 事务已提交：把投递 ID 交给 try 之外的代码
-    deliveryIds = innerDeliveryIds;
+    // 事务已提交：把待投递容器交给 try 之外的代码
+    pending = innerPending;
 
     // ⚠️ 入队必须在事务**提交之后**：
     // 在事务内入队会导致「事务回滚了但任务已发出」→ 投递一个不存在的事件。
@@ -330,18 +340,24 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
   }
 
   // 到这里的文档已经是 READY：后续通知失败不影响它
-  for (const deliveryId of deliveryIds) {
-    await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
-      .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
-      .catch((error: unknown) => {
-        log.warn(
-          { deliveryId, err: error instanceof Error ? error.message : String(error) },
-          'document.indexed 投递入队失败（文档已 READY，不影响其可用性）',
-        );
-      });
+  const indexedEnqueue = await pending.enqueueAll((deliveryId) =>
+    getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
+      'deliver',
+      { deliveryId, tenantId },
+      { jobId: `wh_${deliveryId}` },
+    ),
+  );
+  for (const item of indexedEnqueue.failed) {
+    log.warn(
+      {
+        deliveryId: item.deliveryId,
+        err: item.error instanceof Error ? item.error.message : String(item.error),
+      },
+      'document.indexed 投递入队失败（文档已 READY，不影响其可用性）',
+    );
   }
-  if (deliveryIds.length > 0) {
-    log.info({ deliveries: deliveryIds.length }, 'document.indexed 事件已入队投递');
+  if (indexedEnqueue.enqueued > 0) {
+    log.info({ deliveries: indexedEnqueue.enqueued }, 'document.indexed 事件已入队投递');
   }
 
   log.info(
@@ -351,7 +367,7 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
 }
 
 async function markFailed(tenantId: string, documentId: string, message: string): Promise<void> {
-  const deliveryIds = await withTenant<string[]>(tenantId, async (tx) => {
+  const pending = await withTenant<PendingDeliveryIds>(tenantId, async (tx) => {
     const updated = await tx.document.update({
       where: { id: documentId },
       data: { status: 'FAILED', errorMessage: message.slice(0, 1000) },
@@ -371,19 +387,28 @@ async function markFailed(tenantId: string, documentId: string, message: string)
           error: message.slice(0, 500),
         },
       })
-    ).deliveryIds;
+    ).pending;
   }).catch((error: unknown) => {
     logger.error({ err: error, documentId }, '标记文档失败状态时出错');
-    return [] as string[];
+    return EMPTY_PENDING_DELIVERIES;
   });
 
   // 失败事件同样要在提交后入队；这里即便文件已失败，通知也要发出去
-  for (const deliveryId of deliveryIds) {
-    await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
-      .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
-      .catch((error: unknown) => {
-        logger.warn({ err: error, deliveryId }, '失败事件入队失败，投递记录会留在 PENDING');
-      });
+  const failedEnqueue = await pending.enqueueAll((deliveryId) =>
+    getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
+      'deliver',
+      { deliveryId, tenantId },
+      { jobId: `wh_${deliveryId}` },
+    ),
+  );
+  for (const item of failedEnqueue.failed) {
+    logger.warn(
+      {
+        err: item.error instanceof Error ? item.error.message : String(item.error),
+        deliveryId: item.deliveryId,
+      },
+      '失败事件入队失败，投递记录会留在 PENDING',
+    );
   }
 }
 

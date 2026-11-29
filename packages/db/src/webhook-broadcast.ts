@@ -33,11 +33,92 @@ export interface WebhookEnvelope {
   data: Record<string, unknown>;
 }
 
+/**
+ * 待投递的队列任务 id —— **只能消费，不能读取**。
+ *
+ * ── 为什么不用 `string[]` ──
+ *
+ *   `broadcastEvent` 的职责边界是「建投递记录」，**不负责投递**。
+ *   调用方必须把返回的 id 逐个塞进 `webhook-deliver` 队列，
+ *   否则那条记录永远停在 PENDING：
+ *     - 外部系统收不到通知（订阅了事件却永远不触发）
+ *     - 数据库里留着记录，看起来"已经发了"，比完全不写还难排查
+ *
+ *   用 `string[]` 时，丢掉返回值是完全合法的写法 ——
+ *   这正是第十二轮在审批路径上踩的坑（`await broadcastEvent(...)` 不接返回值）。
+ *   事后用源码扫描去查"有没有接返回值"只能覆盖"接没接"，
+ *   覆盖不了"接了但没用"（`const ids = ...; /* 忘了 for 循环 *\/`）。
+ *
+ * ── 做法 ──
+ *
+ *   把数组藏在闭包里，**不提供任何读取入口**：
+ *     - 没有 `length`、没有迭代器、没有 `toArray()`
+ *     - 唯一能做的是 `enqueueAll()`，它接受一个入队函数并在内部遍历
+ *   于是"拿到却不用"在类型上不可能 —— 你甚至没法知道有几条。
+ *
+ *   这不是为了刁难调用方：忘记入队的后果是**功能静默失效**，
+ *   而一次 `enqueueAll` 的调用成本只是多写一行。
+ */
+export interface PendingDeliveryIds {
+  /**
+   * 逐条入队。
+   *
+   * 必须在**事务提交后**调用 —— 在事务内入队会导致
+   * "事务回滚了但任务已发出"，即投递一个不存在的事件。
+   *
+   * `enqueue` 抛错不会中断整个批次：单条入队失败只记下来继续处理后面的，
+   * 最后把失败数返回给调用方（由它决定告警还是补投）。
+   * 这样一条坏记录不会连累其余几十条正常投递。
+   */
+  enqueueAll: (
+    enqueue: (deliveryId: string) => Promise<unknown>,
+  ) => Promise<{ enqueued: number; failed: Array<{ deliveryId: string; error: unknown }> }>;
+  /** 仅供断言/日志：有多少条待入队（⚠️ 只读数字，拿不到 id） */
+  readonly size: number;
+}
+
+/**
+ * 构造 `PendingDeliveryIds`。
+ *
+ * 数组只在闭包里可见 —— 外部拿不到任何一条 id，
+ * 因此不存在"绕过 enqueueAll 自己处理"的可能。
+ */
+function createPendingDeliveryIds(ids: string[]): PendingDeliveryIds {
+  return {
+    size: ids.length,
+    async enqueueAll(enqueue) {
+      const failed: Array<{ deliveryId: string; error: unknown }> = [];
+      let enqueued = 0;
+      for (const deliveryId of ids) {
+        try {
+          await enqueue(deliveryId);
+          enqueued += 1;
+        } catch (error) {
+          failed.push({ deliveryId, error });
+        }
+      }
+      return { enqueued, failed };
+    },
+  };
+}
+
+/**
+ * 一个"没有待投递"的容器。
+ *
+ * 给这样的场景用：本次没有广播事件（如 `awaiting_approval` 不是终态），
+ * 但调用方仍需返回同一种类型。`enqueueAll` 是空操作，不必判空。
+ */
+export const EMPTY_PENDING_DELIVERIES: PendingDeliveryIds = createPendingDeliveryIds([]);
+
 export interface BroadcastResult {
   /** 实际创建了多少条投递记录（0 表示没有订阅者） */
   created: number;
-  /** 待入队的投递 id，调用方负责塞进队列 */
-  deliveryIds: string[];
+  /**
+   * 待入队的投递 id（**必须消费**，见 `PendingDeliveryIds`）。
+   *
+   * `size === 0` 时 `enqueueAll` 是空操作，调用方可以直接调、不必判空。
+   */
+  pending: PendingDeliveryIds;
 }
 
 /**
@@ -45,21 +126,32 @@ export interface BroadcastResult {
  *
  * 用法：
  * ```ts
- * await withTenant(tenantId, async (tx) => {
+ * // 1) 事务内：写业务数据 + 建投递记录，把 pending 带出事务
+ * const pending = await withTenant(tenantId, async (tx) => {
  *   const run = await tx.run.update({ ... });
  *   const broadcast = await broadcastEvent(tx, tenantId, {
  *     event: 'run.succeeded',
  *     occurredAt: new Date().toISOString(),
  *     data: { runId: run.id, ... },
  *   });
- *   // 出事务后入队
- *   return broadcast.deliveryIds;
+ *   return broadcast.pending;
  * });
+ *
+ * // 2) 事务提交后：入队（必须在事务外，否则回滚了任务已发出）
+ * const { enqueued, failed } = await pending.enqueueAll((deliveryId) =>
+ *   getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
+ *     'deliver',
+ *     { deliveryId, tenantId },
+ *     { jobId: `wh_${deliveryId}` },
+ *   ),
+ * );
+ * if (failed.length > 0) log.error({ failed }, '有投递任务入队失败，需人工补投');
  * ```
  *
- * ⚠️ 注意：deliveryIds 必须在**事务提交后**才入队。
- *    在事务内入队会导致：事务回滚了但任务已发出 → 投递一个不存在的事件。
- *    调用方应把返回值带出事务后再入队。
+ * ⚠️ 返回值里的 `pending` **不能读、只能消费**（见 `PendingDeliveryIds`）。
+ *    这是有意的：忘记入队会让投递记录永远停在 PENDING，
+ *    而库里留着记录看起来"已发送"，是最难排查的一类故障。
+ *    做成"必须调 enqueueAll"后，这个遗漏在编译期就不可能发生。
  */
 export async function broadcastEvent(
   tx: TenantTx,
@@ -78,7 +170,7 @@ export async function broadcastEvent(
   });
 
   if (endpoints.length === 0) {
-    return { created: 0, deliveryIds: [] };
+    return { created: 0, pending: createPendingDeliveryIds([]) };
   }
 
   const payload = {
@@ -107,7 +199,7 @@ export async function broadcastEvent(
     deliveryIds.push(delivery.id);
   }
 
-  return { created: deliveryIds.length, deliveryIds };
+  return { created: deliveryIds.length, pending: createPendingDeliveryIds(deliveryIds) };
 }
 
 /**

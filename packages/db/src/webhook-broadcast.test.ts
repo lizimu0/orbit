@@ -249,7 +249,8 @@ describe('broadcastEvent：事件扇出', () => {
     const result = await broadcastEvent(tx, 'tA', envelope);
 
     expect(result.created).toBe(2);
-    expect(result.deliveryIds).toHaveLength(2);
+    // id 现在不可读（只能消费），用 size 断言条数 —— 这正是设计意图
+    expect(result.pending.size).toBe(2);
     expect(deliveries).toHaveLength(2);
   });
 
@@ -263,6 +264,52 @@ describe('broadcastEvent：事件扇出', () => {
 
     expect(result.created).toBe(1);
     expect(deliveries[0]?.endpointId).toBe('ep1');
+  });
+
+  it('enqueueAll 真的逐条入队（数量与 pending.size 一致）', async () => {
+    const { tx } = makeFakeTx([
+      { id: 'ep1', events: ['document.indexed'] },
+      { id: 'ep2', events: ['document.indexed'] },
+      { id: 'ep3', events: ['document.indexed'] },
+    ]);
+
+    const result = await broadcastEvent(tx, 'tA', envelope);
+    const seen: string[] = [];
+    const outcome = await result.pending.enqueueAll(async (deliveryId) => {
+      seen.push(deliveryId);
+    });
+
+    expect(outcome.enqueued).toBe(3);
+    expect(outcome.failed).toHaveLength(0);
+    expect(seen).toHaveLength(3);
+    // 每条 id 都是真实创建出来的投递
+    expect(new Set(seen).size).toBe(3);
+  });
+
+  it('单条入队失败不中断整批，失败项被收集', async () => {
+    /**
+     * 这是 `enqueueAll` 的核心价值：一条坏记录不该连累其余投递。
+     * 早期调用方各自写 `for ... await ...catch`，行为不一致 ——
+     * 有的 catch 后继续，有的直接抛出中断整批。
+     */
+    const { tx } = makeFakeTx([
+      { id: 'ep1', events: ['document.indexed'] },
+      { id: 'ep2', events: ['document.indexed'] },
+      { id: 'ep3', events: ['document.indexed'] },
+    ]);
+
+    const result = await broadcastEvent(tx, 'tA', envelope);
+    const attempted: string[] = [];
+    const outcome = await result.pending.enqueueAll(async (deliveryId) => {
+      attempted.push(deliveryId);
+      // 让第二条失败
+      if (attempted.length === 2) throw new Error('redis 抖动');
+    });
+
+    expect(attempted, '失败后仍继续处理后续条目').toHaveLength(3);
+    expect(outcome.enqueued).toBe(2);
+    expect(outcome.failed).toHaveLength(1);
+    expect(outcome.failed[0]?.error).toBeInstanceOf(Error);
   });
 
   it('events 为空的端点订阅全部事件（用户期望：不选就是全要）', async () => {
@@ -280,7 +327,7 @@ describe('broadcastEvent：事件扇出', () => {
     const result = await broadcastEvent(tx, 'tA', envelope);
 
     expect(result.created).toBe(0);
-    expect(result.deliveryIds).toEqual([]);
+    expect(result.pending.size).toBe(0);
     expect(deliveries).toHaveLength(0);
   });
 

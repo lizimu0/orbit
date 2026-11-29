@@ -81,57 +81,56 @@ const BROADCAST_CALLERS = [
 ];
 
 /**
- * 不变量：`broadcastEvent()` 的 `deliveryIds` 必须带出事务并入队。
+ * 不变量：`broadcastEvent()` 产生的待投递容器必须被 `enqueueAll()` 消费。
  *
- * ── 为什么 ──
+ * ── 为什么类型层不够（这是实测出来的边界）──
  *
- *   `broadcastEvent` **只写 `webhook_delivery`（status=PENDING），不负责投递**。
- *   调用方必须把 `deliveryIds` 在事务提交后逐个入队，否则那条 delivery
- *   永远停在 PENDING —— 外部系统收不到通知，而数据库里"看起来已经发了"，
- *   比完全不写还难排查。
+ *   第十三轮把返回值改成 `PendingDeliveryIds`：id 藏在闭包里、不可读，
+ *   看起来"只能消费"。但实测发现它只挡住了**"完全不用"**：
  *
- *   第十二轮发现审批路径两处都丢弃了返回值。这类"返回值必须被用"
- *   的约束没法靠类型系统表达（Promise 被 await 但不接收完全合法）。
+ *     · `const p = broadcast.pending;` 然后什么都不做
+ *        → 靠 `noUnusedLocals` 报「变量未使用」（不是 brand 的功劳）
+ *     · `void p;`  → **编译器认为"已使用"**，
+ *        若同时删掉不再需要的导入，编译**完全通过**，而投递永远不发生
+ *
+ *   也就是说 brand 保证的是"**读不到 id**"（所以不可能自己处理），
+ *   保证不了"**一定会调 enqueueAll**"。
+ *
+ *   后者只能靠这条规则。两层各有盲区，合起来才完整：
+ *     - 类型：防"拿到却读不到 → 自己瞎处理"
+ *     - 源码扫描：防"拿到但一次都没消费"
+ *
+ * ── 判据 ──
+ *
+ *   在每个含 `broadcastEvent(` 的文件里，必须出现 `enqueueAll(`。
+ *   按**文件**而不是按调用点判：一个文件里两处广播可能合并到一次入队
+ *   （审批路径就是把 pending 带出事务后统一处理），
+ *   要求"每处调用点各消费一次"会误报。
  */
 export const broadcastResultMustBeUsed: Invariant = {
-  name: 'broadcastEvent() 的返回值必须被使用',
+  name: 'broadcastEvent() 的 pending 必须被 enqueueAll 消费',
   why:
-    'broadcastEvent 只写 PENDING 记录、不投递；丢弃 deliveryIds 会让 webhook 永远不发出，' +
+    'broadcastEvent 只写 PENDING 记录、不投递；不调 enqueueAll 会让 webhook 永远发不出，' +
     '而库里留着记录看起来"已发送"，是最难排查的一类故障',
   files: BROADCAST_CALLERS,
   check(file, source): Violation[] {
-    const out: Violation[] = [];
-    for (const m of findMatches(source, /broadcastEvent\s*\(/)) {
-      // 取调用所在的"语句前缀"：从上一个分号/换行起到调用点
-      const stmtStart = Math.max(
-        source.lastIndexOf(';', m.index),
-        source.lastIndexOf('\n', m.index - 1),
-      );
-      const prefix = source.slice(stmtStart + 1, m.index);
-      /**
-       * 允许的形态：
-       *   const x = await broadcastEvent(...)
-       *   return (await broadcastEvent(...)).deliveryIds
-       *   const { deliveryIds } = await broadcastEvent(...)
-       * 都以"赋值/返回"开头；裸 `await broadcastEvent(...)` 是违规。
-       */
-      const takesResult = /=\s*(await\s+)?$|return\s*\(?\s*(await\s+)?$|\(\s*(await\s+)?$/.test(
-        prefix,
-      );
-      if (takesResult) continue;
+    // 没有广播调用的文件不用管
+    if (!/broadcastEvent\s*\(/.test(source)) return [];
 
-      // 再确认后续是否真用到了 deliveryIds（跨行 return 的情况已由上面的 return 覆盖）
-      const after = source.slice(m.index, m.index + 1200);
-      if (/\)\s*\.deliveryIds|\)\.deliveryIds/.test(after)) continue;
+    if (/\.enqueueAll\s*\(/.test(source)) return [];
 
-      out.push({
+    // 找到第一处调用的行号，报告在那里
+    const first = findMatches(source, /broadcastEvent\s*\(/)[0];
+    return [
+      {
         file,
-        line: m.line,
-        snippet: lineAt(source, m.line),
-        reason: '返回值未被接收 → deliveryIds 不会入队，webhook 永远停在 PENDING',
-      });
-    }
-    return out;
+        line: first?.line ?? 1,
+        snippet: first ? lineAt(source, first.line) : 'broadcastEvent(',
+        reason:
+          '本文件有广播事件但从未调用 enqueueAll —— 投递记录会永远停在 PENDING' +
+          '（注意：仅靠类型挡不住 "void pending" 这种写法）',
+      },
+    ];
   },
 };
 

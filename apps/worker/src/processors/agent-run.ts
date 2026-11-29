@@ -1,5 +1,12 @@
 import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES } from '@orbit/config';
-import { broadcastEvent, lookupPrice, recordUsageEvent, withTenant } from '@orbit/db';
+import {
+  broadcastEvent,
+  EMPTY_PENDING_DELIVERIES,
+  lookupPrice,
+  type PendingDeliveryIds,
+  recordUsageEvent,
+  withTenant,
+} from '@orbit/db';
 import {
   computeCompletionCost,
   createGateway,
@@ -726,10 +733,10 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
    * 落库阶段同样需要兜底：`executeGraph` 成功但写终态失败时，
    * run 仍停在 RUNNING（因为认领那一步已提交）。
    */
-  let deliveryIds: string[];
+  let pending: PendingDeliveryIds;
   let totals: { inputTokens: number; outputTokens: number; costUsd: number };
   try {
-    ({ deliveryIds, totals } = await withTenant(tenantId, async (tx) => {
+    ({ pending, totals } = await withTenant(tenantId, async (tx) => {
       // 从已落库的步骤汇总，审批前后的调用都计入整次运行。
       const { _sum } = await tx.runStep.aggregate({
         where: { tenantId, runId },
@@ -778,7 +785,8 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
       });
 
       // 终态才广播事件（awaiting_approval 不是终态，审批后还会继续）
-      if (result.status === 'awaiting_approval') return { deliveryIds: [], totals };
+      if (result.status === 'awaiting_approval')
+        return { pending: EMPTY_PENDING_DELIVERIES, totals };
 
       const event = result.status === 'succeeded' ? 'run.succeeded' : 'run.failed';
       const broadcast = await broadcastEvent(tx, tenantId, {
@@ -796,7 +804,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
           ...(result.errorMessage ? { error: result.errorMessage } : {}),
         },
       });
-      return { deliveryIds: broadcast.deliveryIds, totals };
+      return { pending: broadcast.pending, totals };
     }));
   } catch (error) {
     /**
@@ -817,25 +825,35 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
     return;
   }
 
-  for (const deliveryId of deliveryIds) {
-    await getQueue(QUEUE_NAMES.WEBHOOK_DELIVER)
-      .add('deliver', { deliveryId, tenantId }, { jobId: `wh_${deliveryId}` })
-      .catch((error: unknown) => {
-        // 入队失败必须记录：delivery 行已写入（在业务事务内），
-        // 但没有队列任务就不会被投递 —— 表现为「Webhook 静默不触发」，
-        // 是最难排查的一类故障。
-        //
-        // 不抛出：run 本身已成功，不能因为通知失败把运行标记为失败。
-        // 但必须留下可被告警捕获的日志（含 deliveryId，可据此补投）。
-        log.error(
-          {
-            err: error instanceof Error ? error.message : String(error),
-            deliveryId,
-            tenantId,
-          },
-          'Webhook 投递任务入队失败（delivery 已记录，需人工补投）',
-        );
-      });
+  /**
+   * 把待投递任务入队。
+   *
+   * ⚠️ `pending` 只能消费、不能读 id（见 `PendingDeliveryIds`），
+   *   所以"忘了入队"在编译期就不可能 —— 早期这处在审批路径上漏过，
+   *   导致 delivery 永远停在 PENDING 而库里看起来"已发送"。
+   *
+   * 单条失败不中断整个批次（`enqueueAll` 内部已隔离），
+   * 失败项统一记录：delivery 行已写入（在业务事务内），
+   * 但没有队列任务就不会被投递 —— 表现为「Webhook 静默不触发」。
+   * 不抛出：run 本身已成功，不能因为通知失败把运行标记为失败。
+   */
+  const enqueueResult = await pending.enqueueAll((deliveryId) =>
+    getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
+      'deliver',
+      { deliveryId, tenantId },
+      { jobId: `wh_${deliveryId}` },
+    ),
+  );
+
+  for (const item of enqueueResult.failed) {
+    log.error(
+      {
+        err: item.error instanceof Error ? item.error.message : String(item.error),
+        deliveryId: item.deliveryId,
+        tenantId,
+      },
+      'Webhook 投递任务入队失败（delivery 已记录，需人工补投）',
+    );
   }
 
   log.info(

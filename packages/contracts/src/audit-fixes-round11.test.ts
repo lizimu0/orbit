@@ -248,10 +248,21 @@ describe('P2-3: 审批终态的 Webhook 必须投递', () => {
     expect(routes).toMatch(/const succeededBroadcast = await broadcastEvent/);
   });
 
-  it('事务外入队 WEBHOOK_DELIVER', () => {
-    expect(routes).toMatch(/for \(const deliveryId of result\.deliveryIds\)/);
+  it('事务外通过 enqueueAll 入队 WEBHOOK_DELIVER', () => {
+    /**
+     * 第十三轮起 `broadcastEvent` 返回的 `pending` **只能消费、不能读 id**，
+     * 所以入队从 "for 循环遍历数组" 变成 "调一次 enqueueAll"。
+     * 语义不变：必须在事务提交后入队，且带上 wh_ jobId。
+     */
+    expect(routes).toMatch(/pending\.enqueueAll\(/);
     expect(routes).toMatch(/QUEUE_NAMES\.WEBHOOK_DELIVER/);
     expect(routes).toMatch(/jobId: `wh_\$\{deliveryId\}`/);
+  });
+
+  it('入队失败逐条记录（不中断整批）', () => {
+    // enqueueAll 内部已隔离单条失败，调用方只负责把 failed 记下来
+    expect(routes).toMatch(/for \(const item of failed\)/);
+    expect(routes).toMatch(/需人工补投/);
   });
 });
 

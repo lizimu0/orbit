@@ -186,46 +186,66 @@ describe('B2. 每条不变量都能抓到植入的违规', () => {
     expect(v.length).toBe(0);
   });
 
-  it('broadcastEvent 返回值被丢弃 → 报', () => {
+  it('有广播但从不 enqueueAll → 报', () => {
     const broken = `
-      await broadcastEvent(tx, tenantId, {
+      const broadcast = await broadcastEvent(tx, tenantId, {
         event: 'run.succeeded',
         data: { runId },
       });
+      return broadcast.pending;
     `;
     const v = violationsOf(
-      'broadcastEvent() 的返回值必须被使用',
+      'broadcastEvent() 的 pending 必须被 enqueueAll 消费',
       'apps/api/src/modules/agents/approval-routes.ts',
       broken,
     );
     expect(v.length).toBe(1);
   });
 
-  it('broadcastEvent 赋值给变量 → 不报', () => {
-    const ok = `
+  it('**void pending 这种假消费也要报**（类型层挡不住它）', () => {
+    /**
+     * 这是实测出来的真实漏洞：
+     * `void pending;` 让编译器认为变量"已使用"，
+     * 若同时删掉不再需要的导入，`tsc` 完全通过 —— 而投递永远不发生。
+     *
+     * brand 类型只能保证"读不到 id"，保证不了"一定会消费"。
+     * 这条规则补的正是那个缺口。
+     */
+    const broken = `
       const broadcast = await broadcastEvent(tx, tenantId, { event: 'x', data: {} });
-      return broadcast.deliveryIds;
+      void broadcast.pending;
     `;
     const v = violationsOf(
-      'broadcastEvent() 的返回值必须被使用',
+      'broadcastEvent() 的 pending 必须被 enqueueAll 消费',
+      'apps/worker/src/processors/agent-run.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+  });
+
+  it('调用了 enqueueAll → 不报', () => {
+    const ok = `
+      const broadcast = await broadcastEvent(tx, tenantId, { event: 'x', data: {} });
+      await broadcast.pending.enqueueAll((id) => queue.add('deliver', { id }));
+    `;
+    const v = violationsOf(
+      'broadcastEvent() 的 pending 必须被 enqueueAll 消费',
       'apps/api/src/modules/agents/approval-routes.ts',
       ok,
     );
     expect(v.length).toBe(0);
   });
 
-  it('跨行 return (await broadcastEvent(...)).deliveryIds → 不报', () => {
+  it('文件内多处广播、合并成一次入队 → 不报（按文件判，不按调用点）', () => {
     const ok = `
-      return (
-        await broadcastEvent(tx, tenantId, {
-          event: 'x',
-          data: {},
-        })
-      ).deliveryIds;
+      const a = await broadcastEvent(tx, tenantId, { event: 'x', data: {} });
+      const b = await broadcastEvent(tx, tenantId, { event: 'y', data: {} });
+      const pending = combine(a.pending, b.pending);
+      await pending.enqueueAll((id) => queue.add('deliver', { id }));
     `;
     const v = violationsOf(
-      'broadcastEvent() 的返回值必须被使用',
-      'apps/worker/src/processors/document-ingest.ts',
+      'broadcastEvent() 的 pending 必须被 enqueueAll 消费',
+      'apps/api/src/modules/agents/approval-routes.ts',
       ok,
     );
     expect(v.length).toBe(0);
