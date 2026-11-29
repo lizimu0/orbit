@@ -57,6 +57,7 @@ try {
 // /\s+/ 匹配不到 → 永远报「无法解析测试数」。
 // 这一步在 CI 静默坏了很久，因为 verify job 在更早的单元测试步骤就挂了，
 // 根本走不到这里。
+// biome-ignore lint/suspicious/noControlCharactersInRegex: 剥 ANSI 转义序列就必须匹配 ESC(0x1b) 控制字符本身，有意为之。
 const plain = output.replace(/\x1b\[[0-9;]*m/g, '');
 // 有失败时格式是「Tests  2 failed | 973 passed (975)」——
 // 失败计数插在 Tests 与 passed 之间，用 [^\n]*? 跳过它，锁定 passed 前的数字。
