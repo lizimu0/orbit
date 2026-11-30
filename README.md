@@ -48,7 +48,7 @@ pnpm dev
 ## 验证
 
 ```bash
-pnpm test              # 1067 个单元测试
+pnpm test              # 1104 个单元测试
 pnpm typecheck         # 12 个包的类型检查
 pnpm lint              # biome（只读，有问题会失败）
 pnpm build             # 4 个产物

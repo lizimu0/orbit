@@ -359,18 +359,41 @@ async function buildUsageSnapshot(
  * 调用时机：**执行模型调用之前**。
  * 如果放在之后，用户拿不到结果却被告知超额——既浪费算力又体验更差。
  */
-export async function assertQuota(
-  tenantId: string,
-  estimatedTokens: number,
-  now: Date = new Date(),
+export interface AssertQuotaOptions {
   /**
    * Redis 里已经计入的在途预扣（含本次）。
    *
    * 大于 0 时用它，不再把 estimatedTokens 加第二次：
    * INCR 的返回值已经包含本次占用量。并发的另一个请求会看到这个数。
    */
-  heldTokens = 0,
+  heldTokens?: number;
+  /**
+   * 是否检查「本月运行次数」（`runsPerMonth`）。
+   *
+   * ⚠️ **续跑必须传 false（复审 P1）。**
+   *
+   *   `runsPerMonth` 计的是**新建 run 的次数**。而审批通过后的续跑
+   *   是**同一个 run 接着跑**，不产生新行 —— 却会走同一个 holdQuota 路径。
+   *
+   *   后果（实测）：
+   *     · 次数已用尽的租户，连「批准自己早已创建好的挂起运行」都会被 402
+   *     · 每续跑一次就消耗一个名额（数据库里根本没多出 run），
+   *       等于**凭空扣掉用户的运行配额**
+   *     · 一个含 5 个审批节点的 Agent，一次运行会被扣 5 次名额
+   *
+   *   默认 true（新建 run 的路径行为不变）。
+   */
+  checkRunCount?: boolean;
+}
+
+export async function assertQuota(
+  tenantId: string,
+  estimatedTokens: number,
+  now: Date = new Date(),
+  options: AssertQuotaOptions = {},
 ): Promise<void> {
+  const heldTokens = options.heldTokens ?? 0;
+  const checkRunCount = options.checkRunCount ?? true;
   const snapshot = await getUsageSnapshot(tenantId, now);
   const tokensCharged = heldTokens > 0 ? heldTokens : estimatedTokens;
 
@@ -399,6 +422,7 @@ export async function assertQuota(
   }
 
   if (
+    checkRunCount &&
     !isUnlimited(snapshot.limits.runsPerMonth) &&
     snapshot.runsUsed >= snapshot.limits.runsPerMonth
   ) {

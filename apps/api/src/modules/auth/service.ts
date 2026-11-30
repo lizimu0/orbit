@@ -730,14 +730,36 @@ export async function resetPassword(token: string, password: string): Promise<vo
    *     · 用户点两次「重置」会收到两封邮件，两封都有效 ——
    *       "改密后其他链接应失效"这个最基本的预期不成立
    *
-   *   时间比较留 1 秒容差：`setIssuedAt()` 只保留到秒，
-   *   而 `passwordChangedAt` 是毫秒精度。若改密与签发发生在同一秒内，
-   *   严格比较会把**合法的新链接**误判为旧链接。
+   * ⚠️ **容差方向只能是"让合法链接通过"，不能是"让已用链接通过"（复审 P1）。**
+   *
+   *   上一版：`if (issuedMs < changedMs - 1000) reject`
+   *   即"签发时间早于改密时刻 1 秒以上才拒绝"。这留了一个 1 秒的**放行窗口**：
+   *
+   *     改密发生在 T，`passwordChangedAt = T`
+   *     某链接 `iat = T - 0.5s`（早于改密，本该失效）
+   *     → T - 0.5s < T - 1s 为假 → **通过校验**
+   *
+   *   攻击者只要在受害者改密前 1 秒内拿到链接（或促成一次改密），
+   *   就能在改密后继续使用它 —— 恰恰破坏了一次性保证。
+   *
+   *   正确语义：链接有效当且仅当 `iat >= passwordChangedAt`。
+   *   容差只能加在**判断方向有利**的一侧：
+   *     · `setIssuedAt()` 截断到秒（向下取整），所以真实 iat 可能比
+   *       签发时刻早最多 999ms → 同一秒内"改密后立刻重置"的合法新链接
+   *       会被误判为旧链接
+   *     · 因此把 `passwordChangedAt` **向下取整到秒**来比较，
+   *       而不是把阈值往后挪一秒
+   *
+   *   取整后的判据：`floor(iat) < floor(changedAt)` 才拒绝。
+   *   这样：
+   *     · 同一秒内签发/改密 → 秒数相同 → 通过（合法的新链接）
+   *     · 改密前一秒及更早 → 秒数更小 → 拒绝（已用/旧链接）
+   *   任何"早于改密时刻"的链接都不会因为容差而漏过。
    */
   if (user.passwordChangedAt) {
-    const issuedMs = claims.issuedAt.getTime();
-    const changedMs = user.passwordChangedAt.getTime();
-    if (issuedMs < changedMs - 1000) {
+    const issuedSecond = Math.floor(claims.issuedAt.getTime() / 1000);
+    const changedSecond = Math.floor(user.passwordChangedAt.getTime() / 1000);
+    if (issuedSecond < changedSecond) {
       throw new UnauthorizedError('链接已失效（密码已被修改），请重新申请', {
         reason: 'reset_token_consumed',
       });
@@ -745,8 +767,43 @@ export async function resetPassword(token: string, password: string): Promise<vo
   }
 
   const passwordHash = await hashPassword(password);
-  await prisma.user.update({
-    where: { id: user.id },
+
+  /**
+   * ⚠️ **校验与写入必须原子（复审 P1）。**
+   *
+   *   上一版：先读 `passwordChangedAt` 校验 token 是否已失效，
+   *   再 `hashPassword`（argon2id，几十毫秒），最后才 `update` 写入新的
+   *   `passwordChangedAt`。**校验和消费之间隔着一次昂贵的哈希**。
+   *
+   *   两个并发请求带同一个 token 同时到达：
+   *     A 读到 passwordChangedAt = null → 通过校验
+   *     B 读到 passwordChangedAt = null → 通过校验（A 还没写）
+   *     A 哈希完 → 写入（passwordChangedAt = T1）
+   *     B 哈希完 → 写入（passwordChangedAt = T2），**密码被 B 覆盖**
+   *
+   *   一次性就失效了：攻击者与被攻击者各设一次密码，谁最后写谁生效。
+   *   这不是理论问题 —— 用户双击提交、前端重试、邮件客户端预取链接
+   *   都会制造并发。
+   *
+   *   修复用条件更新（compare-and-swap）：把"校验时看到的
+   *   `passwordChangedAt` 值"作为 where 条件的一部分。
+   *     · 命中 1 行 → 本次抢到了，密码生效
+   *     · 命中 0 行 → 期间已被别的请求消费 → 拒绝，且**不改密码**
+   *
+   *   `updateMany` 的 where 里可以写 `passwordChangedAt: null` 或具体时间，
+   *   这正是 Prisma 表达 CAS 的方式（`update({ where: { id } })` 做不到）。
+   */
+  const expectedChangedAt = user.passwordChangedAt;
+  const applied = await prisma.user.updateMany({
+    where: {
+      id: user.id,
+      /**
+       * CAS：只有 `passwordChangedAt` 仍是"我们校验时看到的那个值"才写入。
+       * Prisma 对 null 用 `{ equals: null }` 之外的形式会类型报错，
+       * 这里直接写 null 表示 IS NULL。
+       */
+      passwordChangedAt: expectedChangedAt,
+    },
     data: {
       passwordHash,
       emailVerifiedAt: new Date(),
@@ -757,6 +814,13 @@ export async function resetPassword(token: string, password: string): Promise<vo
       passwordChangedAt: new Date(),
     },
   });
+
+  if (applied.count !== 1) {
+    throw new UnauthorizedError('链接已失效（密码已被修改），请重新申请', {
+      reason: 'reset_token_consumed',
+    });
+  }
+
   await revokeAllSessions(user.id);
 }
 

@@ -165,3 +165,50 @@ export const PLATFORM_EMBEDDING_DIMENSIONS = 1536;
  *   而续跑恰恰是真正花钱的那一段（审批节点之后往往才是昂贵的下游步骤）。
  */
 export const RUN_ESTIMATED_TOKENS = 2_000;
+
+/**
+ * `agent-run` worker 的 BullMQ 锁租期（毫秒）。
+ *
+ * ⚠️ **必须与 `apps/worker/src/main.ts` 的 Worker 配置同源。**
+ *
+ *   这个值不只影响"什么时候续锁"，它还决定了**stalled 重投的最早时刻**：
+ *   BullMQ 判定 job 失联后（锁过期 + stalledInterval 检测），才会把同一个
+ *   job 重新投递。而 `agent-run.ts` 的认领逻辑要用"startedAt 距今多久"
+ *   来判断这次重投是不是崩溃遗留 —— 那个判据必须**基于真实锁租期**推导，
+ *   不能拍脑袋写个 10 分钟。
+ *
+ *   实测过的错误（复审 P1）：
+ *     锁租期 120s，但接管窗口写成 10 分钟。
+ *     → job 在 ~2-3 分钟时被重投（锁过期后），而 run 的 startedAt 才过了 3 分钟，
+ *       没有超过 10 分钟阈值 → **认领失败 → 重投白跑 → run 永久停在 RUNNING**。
+ *     讽刺的是：这个"修 P1-6 的补丁"引入了新的卡死路径。
+ */
+export const AGENT_RUN_LOCK_DURATION_MS = 120_000;
+
+/**
+ * 判定"这次重投是否可以接管 RUNNING"的阈值（毫秒）。
+ *
+ * ── 判据应该是「锁已过期」，而不是「开始时间很早」──
+ *
+ *   BullMQ 重投一个 stalled job 的必要条件是**锁已过期**：
+ *
+ *     t0                  worker 认领，写 startedAt 并开始续锁
+ *     t0 + lockDuration   锁过期（worker 没续上 = 已崩溃/被隔离）
+ *     之后                经一次 stalled 检测（默认 30s）被重新投递
+ *
+ *   所以「重投到达时，run.startedAt 至少已经过了 lockDuration」是**必然成立**的。
+ *   用 `startedAt < now - lockDuration` 作判据即可，多留的余量毫无必要。
+ *
+ * ⚠️ 实测教训（我在这一个参数上错了三次）：
+ *   1. 写死 10 分钟 —— 真实重投在 2~3 分钟，合法重投全被挡住，run 永久 RUNNING
+ *   2. 改成 2 倍锁租期（4 分钟）—— 3 分钟的重投仍然接不住
+ *   3. 改成 lockDuration + 2 × stalledInterval（3 分钟）—— 3.5 分钟能过，
+ *      但**边界仍在赌**：只要重投恰好早于阈值一点，就又是一次卡死
+ *
+ *   现在直接取 **lockDuration 本身**：
+ *     · 锁一旦过期，BullMQ 才可能重投 —— 所以这是"必然已过"的下界
+ *     · 只有 `startedAt + lockDuration <= now` 才认领，
+ *       而这个条件在重投到达时**一定**成立
+ *   不用再加任何余量：加了会让"刚好过期就重投"的正常情形落空。
+ */
+export const AGENT_RUN_STALE_AFTER_MS = AGENT_RUN_LOCK_DURATION_MS;

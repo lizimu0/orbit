@@ -1,4 +1,4 @@
-import { getEnv, QUEUE_NAMES } from '@orbit/config';
+import { AGENT_RUN_LOCK_DURATION_MS, getEnv, QUEUE_NAMES } from '@orbit/config';
 import { prisma } from '@orbit/db';
 import { type Job, Worker } from 'bullmq';
 import { logger } from './logger.js';
@@ -111,7 +111,7 @@ async function main(): Promise<void> {
   const agentWorker = new Worker<AgentRunJob>(QUEUE_NAMES.AGENT_RUN, agentRunProcessor, {
     connection,
     concurrency: 8,
-    lockDuration: 120_000,
+    lockDuration: AGENT_RUN_LOCK_DURATION_MS,
   });
   attachEvents(agentWorker, QUEUE_NAMES.AGENT_RUN);
   workers.push(agentWorker);

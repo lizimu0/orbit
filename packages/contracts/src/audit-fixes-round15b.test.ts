@@ -228,9 +228,11 @@ describe('P1-5 改密后旧重置链接必须失效', () => {
   });
 
   it('改密时写入 passwordChangedAt', () => {
-    const idx = service.indexOf('export async function resetPassword');
-    const fn = service.slice(idx, idx + 2000);
+    // ⚠️ 已从 update 改成条件 updateMany（CAS），且函数变长 → 不再用固定窗口
+    const start = service.indexOf('export async function resetPassword');
+    const fn = service.slice(start);
     expect(fn).toMatch(/passwordChangedAt:\s*new Date\(\)/);
+    expect(fn).toMatch(/updateMany/);
   });
 
   it('verifyPurposeToken 返回 issuedAt，且缺 iat 时拒绝（不放行）', () => {
@@ -268,7 +270,9 @@ describe('P1-6 stalled 重投必须能接管 RUNNING', () => {
 
   it('仍有遗弃判定窗口，不能无条件认领 RUNNING', () => {
     // 无条件认领会让两个 worker 并行跑同一个 run（重复计费 + 重复副作用）
-    expect(agentRun).toMatch(/STALE_RUNNING_MS/);
+    // ⚠️ 阈值已改为 AGENT_RUN_STALE_AFTER_MS（= 2 倍锁租期，见 round15c）：
+    //    第一版写死 10 分钟而锁租期只有 2 分钟，合法重投会被挡住。
+    expect(agentRun).toMatch(/AGENT_RUN_STALE_AFTER_MS/);
     const idx = agentRun.indexOf('tx.run.updateMany(');
     const block = agentRun.slice(idx, idx + 600);
     expect(block).not.toMatch(/status:\s*\{\s*in:\s*\[[^\]]*'RUNNING'/);
@@ -283,7 +287,7 @@ describe('P1-7 审批续跑必须过额度闸门', () => {
   const approval = stripComments(read('apps/api/src/modules/agents/approval-routes.ts'));
   const configConstants = stripComments(read('packages/config/src/constants.ts'));
 
-  it('审批主流程在事务之前 holdQuota', () => {
+  it('额度闸门在写 QUEUED 之前（402 时状态不变）', () => {
     /**
      * Agent 的开销主要在审批节点**之后**（那正是要人审的原因）。
      * 旧行为不查额度：额度耗尽的租户点一次「通过」就绕过 POST /runs 的闸门。
@@ -292,21 +296,16 @@ describe('P1-7 审批续跑必须过额度闸门', () => {
      *   第一版把 holdQuota 放进 enqueueResume（事务提交之后）。
      *   实测后果：402 时 run 已被改成 QUEUED、approvalSeq 也前进了，
      *   而没有任何任务入队 → run 永久卡在 QUEUED。
-     *   所以必须"先预扣，再进事务"，让 402 发生在任何写入之前。
+     *
+     * ⚠️ 第二版改成事务外的顶层 holdQuota —— 又变成 reject / 审批即终点
+     *   也白扣 2000 token。现在用惰性 ensureHold()（见 round15c）。
+     *   真正要守的不变量是：**预扣发生在写 QUEUED 之前**。
      */
-    const holdIdx = approval.indexOf('const approvalHold = await holdQuota');
-    // 从 handler 开始找，避免命中 enqueueResume 里那个 withTenant
-    const handlerIdx = approval.indexOf(
-      'async (request) => {',
-      approval.indexOf("'/runs/:runId/approval'"),
-    );
-    const txIdx = approval.indexOf(
-      'const result = await withTenant(tenantId, async (tx)',
-      handlerIdx > 0 ? handlerIdx : 0,
-    );
+    const holdIdx = approval.indexOf('await ensureHold()');
+    const queuedIdx = approval.indexOf("status: 'QUEUED',");
     expect(holdIdx).toBeGreaterThan(0);
-    expect(txIdx).toBeGreaterThan(0);
-    expect(holdIdx).toBeLessThan(txIdx);
+    expect(queuedIdx).toBeGreaterThan(0);
+    expect(holdIdx).toBeLessThan(queuedIdx);
   });
 
   it('预扣随 job 交给 worker 释放', () => {
@@ -318,8 +317,9 @@ describe('P1-7 审批续跑必须过额度闸门', () => {
   });
 
   it('未提交审批时释放预扣（402 不留幽灵额度）', () => {
+    // ⚠️ 必须兼容"根本没预扣"（reject / 审批即终点）—— 那种情况 held 为 null
     expect(approval).toMatch(/approvalCommitted/);
-    expect(approval).toMatch(/if \(!approvalCommitted\) await approvalHold\.release\(\)/);
+    expect(approval).toMatch(/if \(!approvalCommitted && held\) await held\.release\(\)/);
   });
 
   it('估算下限与 POST /runs 共用同一常量（避免两处口径漂移）', () => {

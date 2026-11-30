@@ -1,4 +1,8 @@
-import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES } from '@orbit/config';
+import {
+  AGENT_RUN_STALE_AFTER_MS,
+  PLATFORM_EMBEDDING_DIMENSIONS,
+  QUEUE_NAMES,
+} from '@orbit/config';
 import {
   broadcastEvent,
   EMPTY_PENDING_DELIVERIES,
@@ -671,16 +675,26 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
      *   两个 worker 并行执行同一个 run（重复计费、重复副作用）。
      *
      *   用 `startedAt` 做**遗弃判定**：真正在跑的 job 会持续续期 BullMQ 锁，
-     *   而 job 一旦 stalled，锁过期（lockDuration=300s）后才可能被重投。
-     *   因此「startedAt 早于 STALE_RUNNING_MS」只可能是崩溃遗留，
-     *   此刻的重投就是它的合法继承人。
+     *   所以"startedAt 很早"只可能是崩溃遗留。
      *
-     *   窗口取约 2 倍 lockDuration：留出锁过期 + 重投延迟的余量；
+     * ⚠️ **阈值必须基于真实锁租期，不能拍脑袋（复审 P1）。**
+     *
+     *   第一版写死 10 分钟，而 `agent-run` 的 lockDuration 实际是 120 秒。
+     *   BullMQ 在锁过期 + 一次 stalled 检测后就会重投 —— 大约 2~3 分钟，
+     *   此时 run 的 startedAt 才过了 3 分钟，**没超过 10 分钟阈值**
+     *   → 认领失败 → 重投白跑 → **run 永久停在 RUNNING**。
+     *
+     *   讽刺的是：这个本该修「重投无法接管」的补丁，自己又造了一条卡死路径。
+     *
+     *   现在阈值 = `AGENT_RUN_STALE_AFTER_MS`（2 倍锁租期，定义在 @orbit/config，
+     *   与 Worker 的 lockDuration 同源）。这样：
+     *     · 合法重投（锁刚过期一两次）→ startedAt 已超阈值 → 可接管
+     *     · 正常执行中（持续续锁）→ 即便跑很久，它也**不会被重投**，
+     *       所以这里根本不会同时对同一个 run 发生两次认领
      *   同时 FAILED / SUCCEEDED / AWAITING_APPROVAL **一律不认领** ——
      *   那些是已经有结论的状态，重投不能覆盖它们。
      */
-    const STALE_RUNNING_MS = 10 * 60 * 1000;
-    const staleBefore = new Date(Date.now() - STALE_RUNNING_MS);
+    const staleBefore = new Date(Date.now() - AGENT_RUN_STALE_AFTER_MS);
 
     const claimed = await tx.run.updateMany({
       where: {
@@ -688,7 +702,7 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
         tenantId,
         OR: [
           { status: 'QUEUED' },
-          // 崩溃遗留：仍是 RUNNING，但开始时间已远超锁租期
+          // 崩溃遗留：仍是 RUNNING，但开始时间已超过锁租期的 2 倍
           { status: 'RUNNING', startedAt: { lt: staleBefore } },
         ],
       },

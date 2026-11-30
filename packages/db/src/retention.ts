@@ -51,6 +51,42 @@ function graceCutoff(now: Date): Date {
   return new Date(now.getTime() - DOWNGRADE_GRACE_DAYS * 24 * 60 * 60 * 1000);
 }
 
+/**
+ * 该订阅此刻是否处于「降级保护窗口」。
+ *
+ * ⚠️ **必须同时判断档位仍是 FREE（复审 P1）。**
+ *
+ *   第一版只判断 `downgradedAt` 是否在窗口内：
+ *
+ *     if (downgradedAt > graceSince) skip;
+ *
+ *   但 `downgradedAt` **永远不会被清空**（只有降级时写入）。
+ *   于是出现两种错误：
+ *
+ *     1. **刚升级回付费档的租户被误删数据（真正的危险）**
+ *        降级 → `downgradedAt = T`，7 天后窗口过期，
+ *        租户早就升级成 PRO（保留 90 天），但这里按 **PRO 的 90 天** 算 cutoff
+ *        并删除 90 天前的文档 —— 而那个租户在降级前是 FREE，
+ *        它的内容本来只有 7 天的"存活记录"，升级后用户预期是"我的东西都在"。
+ *        更直接的问题是：`downgradedAt` 的语义已被污染，
+ *        任何依赖它的判断都不再可信。
+ *
+ *     2. 升级后 7 天内的租户被**跳过**清理（方向上"安全"，但同样错误：
+ *        PRO 的 90 天策略没被执行，存储无限增长）。
+ *
+ *   修复：窗口只在「档位仍是 FREE」时生效。一旦升级，保护窗口立即失效 ——
+ *   这是正确语义：保护的是"降级后无路可走"的处境，
+ *   用户已经付钱了就不需要这个缓冲。
+ *
+ *   配合 `subscription-lifecycle.ts` 在升级时把 `downgradedAt` 置 null，
+ *   双重保证（即使某条路径漏了清空，这里也不会误判）。
+ */
+function inDowngradeGrace(planTier: string, downgradedAt: Date | null, graceSince: Date): boolean {
+  if (planTier !== 'FREE') return false;
+  if (downgradedAt === null) return false;
+  return downgradedAt > graceSince;
+}
+
 export interface RetentionPurgeResult {
   documents: number;
   conversations: number;
@@ -91,21 +127,51 @@ export async function purgeByRetention(
      *
      *   保护窗口内不清理，让用户有机会升级回来或导出内容。
      *   干跑（dryRun）同样跳过 —— 否则核对报告会显示一堆"即将删除"的误导数字。
+     *
+     *   ⚠️ 判断条件见 `inDowngradeGrace()`：**必须同时确认档位仍是 FREE**。
+     *      只判断 `downgradedAt` 会误伤刚升级回付费档的租户（复审 P1）。
      */
     const graceSince = graceCutoff(now);
 
-    for (const subscription of subscriptions) {
-      if (subscription.downgradedAt && subscription.downgradedAt > graceSince) {
+    for (const candidate of subscriptions) {
+      /**
+       * ⚠️ **必须重读当前档位，不能用手里的快照（复审 P1）。**
+       *
+       *   `subscriptions` 是在事务开头一次性 `findMany` 出来的**快照**。
+       *   但清理是逐租户的，一个来回要几百毫秒 —— 期间用户完全可能：
+       *
+       *     · 从 FREE 付款升级到 PRO（保留期 7 天 → 90 天）
+       *     · 从 PRO 降级到 FREE（90 天 → 7 天）
+       *
+       *   用快照算 cutoff 的后果是**按错误的保留期删数据**：
+       *     快照说 FREE(7 天)、实际已是 PRO(90 天)
+       *     → 把用户刚付费保住的 30 天旧文档删了
+       *     这是不可逆的数据丢失，而用户刚付过钱。
+       *
+       *   而且这个任务每小时跑一次，降级与清理在同一轮里：
+       *   上一轮 `downgradeExpiredTrials()` 刚改完档位，本轮快照才刚读到 ——
+       *   一旦有人在这两步之间完成升级，这里就会用降级后的 FREE 去删。
+       *
+       *   重读成本是每租户一次索引查询（主键），可忽略；
+       *   换来的是"删之前看到的一定是此刻的真实档位"。
+       */
+      const current = await tx.subscription.findUnique({
+        where: { tenantId: candidate.tenantId },
+        select: { planTier: true, downgradedAt: true },
+      });
+      if (!current) continue; // 期间被删除
+
+      if (inDowngradeGrace(current.planTier, current.downgradedAt, graceSince)) {
         skippedInGrace += 1;
         continue;
       }
 
-      const days = retentionDays(limitsByTier.get(subscription.planTier), subscription.planTier);
+      const days = retentionDays(limitsByTier.get(current.planTier), current.planTier);
       if (days < 0) continue;
       const cutoff = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
 
       const expiredDocs = await tx.document.findMany({
-        where: { tenantId: subscription.tenantId, createdAt: { lt: cutoff } },
+        where: { tenantId: candidate.tenantId, createdAt: { lt: cutoff } },
         select: { id: true, storageKey: true },
       });
       documents += expiredDocs.length;
@@ -116,7 +182,7 @@ export async function purgeByRetention(
       // 会话行创建后不会再被 update，不能用 updatedAt。
       // 保留「创建已过期、且没有更新的消息」的会话；还在聊的不删。
       const staleConversations = {
-        tenantId: subscription.tenantId,
+        tenantId: candidate.tenantId,
         createdAt: { lt: cutoff },
         messages: { none: { createdAt: { gte: cutoff } } },
       };

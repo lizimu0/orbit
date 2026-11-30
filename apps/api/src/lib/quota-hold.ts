@@ -5,7 +5,7 @@ import {
 } from '@orbit/config';
 import { AppError } from './errors.js';
 import { logger } from './logger.js';
-import { assertQuota } from './quota.js';
+import { type AssertQuotaOptions, assertQuota } from './quota.js';
 import { getReadyRateLimitRedis } from './rate-limit-redis.js';
 
 /**
@@ -85,10 +85,18 @@ export async function holdQuota(
   tenantId: string,
   estimatedTokens: number,
   now: Date = new Date(),
+  /**
+   * 透传给 `assertQuota` 的选项。
+   *
+   * ⚠️ 续跑（审批通过后接着跑）必须传 `checkRunCount: false`：
+   *   它不新建 run，检查 `runsPerMonth` 等于凭空扣一个运行名额。
+   */
+  options: AssertQuotaOptions = {},
 ): Promise<QuotaHold> {
+  const checkRunCount = options.checkRunCount ?? true;
   const tokens = Math.max(0, Math.ceil(estimatedTokens));
   if (tokens === 0) {
-    await assertQuota(tenantId, 0, now);
+    await assertQuota(tenantId, 0, now, { checkRunCount });
     return noopHold();
   }
 
@@ -106,7 +114,7 @@ export async function holdQuota(
       await redis.expire(key, QUOTA_HOLD_TTL_SECONDS);
     }
     try {
-      await assertQuota(tenantId, tokens, now, held);
+      await assertQuota(tenantId, tokens, now, { heldTokens: held, checkRunCount });
     } catch (error) {
       await releaseHold(key, tokens);
       throw error;
@@ -127,7 +135,7 @@ export async function holdQuota(
       { err: error instanceof Error ? error.message : String(error), tenantId },
       '配额预扣 Redis 不可用，退回只读检查',
     );
-    await assertQuota(tenantId, tokens, now);
+    await assertQuota(tenantId, tokens, now, { checkRunCount });
     return noopHold();
   }
 }

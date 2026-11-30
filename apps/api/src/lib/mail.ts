@@ -1,4 +1,5 @@
-import { connect } from 'node:net';
+import { connect, type Socket } from 'node:net';
+import { type TLSSocket, connect as tlsConnect } from 'node:tls';
 import { env } from './env.js';
 import { logger } from './logger.js';
 
@@ -26,6 +27,9 @@ import { logger } from './logger.js';
  *   若确实需要开发期链接，设 `MAIL_LOG_BODY=1` 显式开启，且**生产默认关闭**。
  */
 const logBodyInDev = process.env.MAIL_LOG_BODY === '1' && env.NODE_ENV !== 'production';
+
+/** TLS 握手 + SMTP 往返的总超时。比纯明文宽松，握手本身就要若干往返。 */
+const SMTP_TIMEOUT_MS = 10_000;
 
 export async function sendMail(input: {
   to: string;
@@ -66,6 +70,38 @@ function mailbox(value: string): string {
   return (wrapped?.[1] ?? value).trim();
 }
 
+/** 能否接受"明文连接"：只允许本地回环（开发机的 Mailpit 没有证书）。 */
+function isLoopback(host: string): boolean {
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+/**
+ * SMTP 发送一条纯文本邮件。
+ *
+ * ── ⚠️ 必须支持 TLS（复审 P1）──
+ *
+ *   早期这里只有 `connect()` —— **明文 TCP**，无 STARTTLS、无隐式 TLS：
+ *
+ *     · `AUTH LOGIN` 的用户名与密码是 **base64（不是加密）**，明文过网
+ *     · 邮件正文（含一次性重置链接）同样明文
+ *     · 任何在链路中间的人（同网段、运营商、被劫持的 DNS）都能读到
+ *
+ *   这不是"安全性偏低"，而是**凭据直接泄露**：拿到 SMTP 凭据就能冒充平台
+ *   发任意邮件；拿到重置链接就能接管账号。
+ *   主流服务商（SES / SendGrid / 企业邮箱）也都强制 TLS，
+ *   明文连接通常直接被拒（`530 Must issue a STARTTLS command first`）。
+ *
+ * ── 三种连接模式 ──
+ *
+ *   1. `SMTP_SECURE=true` 或端口 465 → **隐式 TLS**（SMTPS，建连即握手）
+ *   2. EHLO 宣告 `STARTTLS` → **升级为 TLS** 后再认证与发信
+ *   3. 都不成立：
+ *        · 回环地址（localhost/127.0.0.1/::1）→ 允许明文 + warn
+ *        · 其他主机 → **拒绝发送**（宁可发不出去，也不明文送凭据）
+ *
+ *   第 3 条的取舍：开发机没有证书是常态，强制 TLS 会让本地完全无法调试；
+ *   但"允许明文"必须是**显式且只对回环**的，不能靠默认值偷偷放行。
+ */
 function smtpSend(input: {
   host: string;
   port: number;
@@ -88,57 +124,265 @@ function smtpSend(input: {
     '.',
   ].join('\r\n');
 
+  const implicitTls = env.SMTP_SECURE || input.port === 465;
+
   return new Promise((resolve, reject) => {
-    const socket = connect({ host: input.host, port: input.port });
-    let step = 0;
+    let socket: Socket | TLSSocket;
+    let encrypted = false;
+    let settled = false;
     let buffer = '';
+
     const timer = setTimeout(() => {
-      socket.destroy();
-      reject(new Error(`SMTP 连接超时 ${input.host}:${input.port}`));
-    }, 2_000);
+      finish(new Error(`SMTP 超时 ${input.host}:${input.port}`));
+    }, SMTP_TIMEOUT_MS);
+    timer.unref?.();
 
-    const commands = [
-      `EHLO orbit`,
-      ...(input.user && input.password
-        ? [
-            'AUTH LOGIN',
-            Buffer.from(input.user).toString('base64'),
-            Buffer.from(input.password).toString('base64'),
-          ]
-        : []),
-      `MAIL FROM:<${from}>`,
-      `RCPT TO:<${input.to}>`,
-      'DATA',
-      body,
-      'QUIT',
-    ];
-
-    const fail = (error: Error) => {
+    function finish(error?: Error): void {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       socket.destroy();
-      reject(error);
-    };
+      if (error) reject(error);
+      else resolve();
+    }
 
-    socket.on('error', fail);
-    socket.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
-      if (!buffer.includes('\n')) return;
-      const line = buffer.trim();
-      buffer = '';
-      const code = Number(line.slice(0, 3));
-      if (code >= 400) {
-        fail(new Error(`SMTP ${line}`));
+    /** 把明文 socket 升级成 TLS；失败则整体失败 */
+    function upgradeToTls(plain: Socket): void {
+      const secured = tlsConnect({
+        socket: plain,
+        servername: input.host,
+        // rejectUnauthorized 保持默认 true —— 关掉它等于"加密但不认证"，
+        // 中间人照样能冒充服务端。证书有问题就该失败，而不是降级。
+      });
+      secured.once('secureConnect', () => {
+        encrypted = true;
+        socket = secured;
+        attach(secured);
+        // RFC 3207：STARTTLS 成功后客户端必须丢弃之前的 EHLO 状态，重新 EHLO
+        resetToEhlo();
+        secured.write('EHLO orbit\r\n');
+      });
+      secured.once('error', (error: Error) => finish(error));
+    }
+
+    /**
+     * 会话状态机。
+     *
+     * 用「等哪个响应 → 发哪条命令」的显式阶段推进，而不是把命令串进数组
+     * 按下标走 —— 因为 STARTTLS 会让流程分叉（要额外一次往返并重置阶段），
+     * 数组下标模型表达不了。
+     */
+    type Phase =
+      | 'greeting'
+      | 'ehlo'
+      | 'starttls'
+      | 'afterTlsEhlo'
+      | 'auth'
+      | 'authUser'
+      | 'authPass'
+      | 'mailFrom'
+      | 'rcptTo'
+      | 'data'
+      | 'body'
+      | 'quit'
+      | 'done';
+
+    let phase: Phase = 'greeting';
+    /** EHLO 响应里是否宣告了 STARTTLS（多行响应要拼完整才能判断） */
+    let ehloBuffer = '';
+    let startTlsOffered = false;
+
+    function resetToEhlo(): void {
+      phase = 'afterTlsEhlo';
+      ehloBuffer = '';
+    }
+
+    function advance(): void {
+      switch (phase) {
+        case 'greeting':
+          // 220 ready → 打招呼
+          phase = 'ehlo';
+          ehloBuffer = '';
+          socket.write('EHLO orbit\r\n');
+          return;
+        case 'ehlo': {
+          /**
+           * 走到这里说明 EHLO 的**最后一行**已经收齐（续行已在消费层
+           * 累积进 `ehloBuffer` 并被 `continue` 跳过），
+           * 所以能力列表是完整的，可以直接判断 STARTTLS。
+           */
+          if (/STARTTLS/i.test(ehloBuffer)) startTlsOffered = true;
+          ehloBuffer = '';
+
+          if (!encrypted && startTlsOffered) {
+            phase = 'starttls';
+            socket.write('STARTTLS\r\n');
+            return;
+          }
+          assertSafeTransport();
+          beginAuthOrMail();
+          return;
+        }
+        case 'starttls':
+          // 220 → 升级
+          upgradeToTls(socket as Socket);
+          phase = 'afterTlsEhlo';
+          return;
+        case 'afterTlsEhlo':
+          /**
+           * STARTTLS 建成后重新 EHLO 的响应。
+           *
+           * 这里**不应**再升级（已经加密了）—— `encrypted` 为 true，
+           * 下面 if 的条件不成立，直接进入认证/发信。
+           * `ehloBuffer` 仍需清空，避免内容串到下一次判断。
+           */
+          startTlsOffered = /STARTTLS/i.test(ehloBuffer);
+          ehloBuffer = '';
+          assertSafeTransport();
+          beginAuthOrMail();
+          return;
+        case 'auth':
+          phase = 'authUser';
+          socket.write(`${Buffer.from(input.user ?? '').toString('base64')}\r\n`);
+          return;
+        case 'authUser':
+          phase = 'authPass';
+          socket.write(`${Buffer.from(input.password ?? '').toString('base64')}\r\n`);
+          return;
+        case 'authPass':
+          phase = 'mailFrom';
+          socket.write(`MAIL FROM:<${from}>\r\n`);
+          return;
+        case 'mailFrom':
+          phase = 'rcptTo';
+          socket.write(`RCPT TO:<${input.to}>\r\n`);
+          return;
+        case 'rcptTo':
+          phase = 'data';
+          socket.write('DATA\r\n');
+          return;
+        case 'data':
+          phase = 'body';
+          socket.write(`${body}\r\n`);
+          return;
+        case 'body':
+          phase = 'quit';
+          socket.write('QUIT\r\n');
+          return;
+        case 'quit':
+        case 'done':
+          phase = 'done';
+          finish();
+          return;
+      }
+    }
+
+    /** 认证 / 直接发信 —— 取决于是否配了凭据 */
+    function beginAuthOrMail(): void {
+      if (input.user && input.password) {
+        phase = 'auth';
+        socket.write('AUTH LOGIN\r\n');
         return;
       }
-      const command = commands[step];
-      step += 1;
-      if (!command) {
-        clearTimeout(timer);
-        socket.end();
-        resolve();
+      phase = 'mailFrom';
+      socket.write(`MAIL FROM:<${from}>\r\n`);
+    }
+
+    /**
+     * 明文传输的最终裁决。
+     *
+     * 不在 EHLO 阶段就抛错而是延到"马上要发敏感数据之前"，
+     * 是为了让错误信息更准确（此时已确认服务端没宣告 STARTTLS）。
+     */
+    function assertSafeTransport(): void {
+      if (encrypted || implicitTls) return;
+      if (isLoopback(input.host)) {
+        logger.warn(
+          { host: input.host, port: input.port },
+          'SMTP 未启用 TLS，凭据与正文以明文传输（仅限本地开发）',
+        );
         return;
       }
-      socket.write(`${command}\r\n`);
-    });
+      throw new Error(
+        `SMTP ${input.host}:${input.port} 未提供 TLS，拒绝以明文发送凭据。` +
+          '请改用 587 (STARTTLS) 或 465 (SMTPS)，或设置 SMTP_SECURE=true；' +
+          '仅本地回环地址允许明文。',
+      );
+    }
+
+    function attach(target: Socket | TLSSocket): void {
+      target.on('error', (error: Error) => finish(error));
+      target.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString('utf8');
+
+        /**
+         * 逐行消费：SMTP 响应以 CRLF 分隔，一个 TCP 包可能含多行。
+         *
+         * ⚠️ **多行响应的续行判定必须在所有阶段生效（复审 P2）。**
+         *
+         *   RFC 5321 允许任何响应是多行（`220-xxx\r\n220 yyy`）。
+         *   上一版只在 `ehlo` 阶段拼接续行，其余阶段**逐行推进状态机**：
+         *
+         *     服务端发 `220-foo\r\n220 bar\r\n`
+         *     → 读到第 1 行就 `advance()` 到 ehlo 并发出 EHLO
+         *     → 第 2 行 `220 bar` 随即被当成 **EHLO 的响应**处理
+         *     → 状态机整体错位一格，后续 AUTH / MAIL / DATA 全部对不上
+         *
+         *   症状极隐蔽：多数服务端只发单行 220，所以本地和常见服务商都正常；
+         *   而发多行 banner 的（部分企业网关、反垃圾前置）会静默失败或超时。
+         *
+         *   现在：先判续行（第 4 个字符是 `-`），续行只累积到当前阶段的缓冲、
+         *   不推进状态机；只有**最后一行**（第 4 个字符是空格）才 `advance()`。
+         */
+        let idx = buffer.indexOf('\n');
+        while (idx >= 0) {
+          const rawLine = buffer.slice(0, idx + 1);
+          buffer = buffer.slice(idx + 1);
+          const line = rawLine.replace(/\r?\n$/, '');
+          idx = buffer.indexOf('\n');
+
+          /** 续行标记：`250-` 的 `-`；最后一行是 `250 `（空格） */
+          const isContinuation = line.length >= 4 && line[3] === '-';
+
+          // EHLO/EHLO 后的能力列表要拼完整才能判断 STARTTLS
+          if (phase === 'ehlo' || phase === 'afterTlsEhlo' || phase === 'greeting') {
+            ehloBuffer += `${line}\n`;
+            if (isContinuation) continue;
+          } else if (isContinuation) {
+            // 其他阶段的多行响应：续行直接忽略（协议里没有需要累积的语义）
+            continue;
+          }
+
+          const code = Number(line.slice(0, 3));
+          if (Number.isFinite(code) && code >= 400) {
+            finish(new Error(`SMTP ${code}: ${line}`));
+            return;
+          }
+
+          try {
+            advance();
+          } catch (error) {
+            finish(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          if (settled) return;
+        }
+      });
+    }
+
+    // 隐式 TLS：直接握手，握手成功后才开始会话
+    if (implicitTls) {
+      socket = tlsConnect({ host: input.host, port: input.port, servername: input.host });
+      socket.once('secureConnect', () => {
+        encrypted = true;
+        attach(socket);
+        phase = 'greeting';
+      });
+      socket.once('error', (error: Error) => finish(error));
+      return;
+    }
+
+    socket = connect({ host: input.host, port: input.port });
+    attach(socket);
   });
 }

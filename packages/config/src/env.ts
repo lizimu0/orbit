@@ -88,6 +88,18 @@ export const envSchema = z.object({
 
   SMTP_HOST: z.string().default('localhost'),
   SMTP_PORT: z.coerce.number().int().positive().default(1025),
+  /**
+   * 隐式 TLS（SMTPS，通常端口 465）。
+   *
+   * ⚠️ 安全问题：早期的发送器只有明文 TCP —— `AUTH LOGIN` 的用户名与密码
+   *   是 base64（不是加密），邮件正文同样明文过网。等于把 SMTP 凭据
+   *   交给链路上任何一个人。
+   *
+   *   现在默认按端口自动判断（465 → 隐式 TLS；其他端口走 STARTTLS 升级）。
+   *   当服务端在非 465 端口却**只支持隐式 TLS** 时，用这个开关显式指定。
+   *   非回环地址若两者都不成立，发送会被**拒绝**而不是降级为明文。
+   */
+  SMTP_SECURE: booleanish.default(false),
   SMTP_USER: z.string().optional(),
   SMTP_PASSWORD: z.string().optional(),
   SMTP_FROM: z.string().default('Orbit <no-reply@orbit.local>'),

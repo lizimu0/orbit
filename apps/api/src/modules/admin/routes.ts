@@ -847,9 +847,30 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         });
         if (!before) throw new NotFoundError('订阅不存在');
         const nextStatus = status ?? before.status;
+        const upgradedFromFree = before.planTier === 'FREE' && planTier !== 'FREE';
         const updated = await tx.subscription.update({
           where: { tenantId },
-          data: { planTier, status: nextStatus },
+          data: {
+            planTier,
+            status: nextStatus,
+            /**
+             * ⚠️ **升级到付费档时必须清空 downgradedAt（复审 P1）。**
+             *
+             *   `downgradedAt` 是"最近一次被降级到 FREE 的时刻"，保留期清理据此
+             *   开一个 7 天保护窗口。但该值**不会自己失效**。
+             *
+             *   若不清空：租户降级 → 7 天内又升级回 PRO →
+             *   `downgradedAt` 仍指向那次降级。保护窗口本身已经过期（无害），
+             *   但字段语义被永久污染 —— 任何以后基于它的判断都不可信；
+             *   更糟的是"降级后又升级"的租户在窗口内会被**错误地跳过**清理，
+             *   而窗口过后又可能因为其他逻辑把它当成"从未升级"。
+             *
+             *   清空是更直接的语义：不再是"降级后的 FREE"，就不该留下降级痕迹。
+             *   `retention.ts` 的 `inDowngradeGrace()` 也要求档位是 FREE，
+             *   两处共同保证不会误伤已升级的租户。
+             */
+            ...(upgradedFromFree ? { downgradedAt: null } : {}),
+          },
           select: { planTier: true, status: true },
         });
         await tx.tenant.update({

@@ -235,8 +235,35 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
        *   预扣本身在 Redis 里（不在事务的原子范围内），所以命中
        *   名额后若事务因其他原因回滚，由 release() 兜底 ——
        *   见下方 catch 与 enqueueResume 的入队失败分支。
+       /**
+       * ⚠️ **额度闸门只在"确定要续跑"时执行（复审 P1）。**
+       *
+       *   上一版在这里**无条件** holdQuota。但审批有三个分支：
+       *
+       *     1. reject                  → 直接终止，不执行任何下游节点
+       *     2. approve 且无下游节点     → 审批即终点，run 直接 SUCCEEDED
+       *     3. approve 且有下游节点     → 真正要续跑（**只有这种该预扣**）
+       *
+       *   前两种都不产生 LLM 开销，却都被预扣了 RUN_ESTIMATED_TOKENS(2000)：
+       *     · reject 一次就白占 2000 token，等 15 分钟 TTL 才回收
+       *     · 额度本就很紧的租户，拒绝一个 run 反而可能让自己后续无法发起新运行
+       *     · 更别扭的是：**拒绝审批竟然可能返回 402**（用户完全无法理解）
+       *
+       *   现在改成惰性预扣：`ensureHold()` 在分支确定需要入队时才真正占额度
+       *   （在事务内、写状态之前调用，保证 402 时事务回滚）。
+       *   未调用则 finally 里释放为 noop，不会留下任何 Redis 键。
        */
-      const approvalHold = await holdQuota(tenantId, RUN_ESTIMATED_TOKENS);
+      let approvalHold: Awaited<ReturnType<typeof holdQuota>> | null = null;
+      const ensureHold = async (): Promise<Awaited<ReturnType<typeof holdQuota>>> => {
+        /**
+         * ⚠️ `checkRunCount: false`：续跑不新建 run，不该占 `runsPerMonth`。
+         *    见下方调用点处的详细说明。
+         */
+        approvalHold ??= await holdQuota(tenantId, RUN_ESTIMATED_TOKENS, undefined, {
+          checkRunCount: false,
+        });
+        return approvalHold;
+      };
 
       let approvalCommitted = false;
       try {
@@ -466,6 +493,25 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
           //   实测：含多个审批节点的 Agent 无法继续。
           const approvalSeq = run.approvalSeq + 1;
 
+          /**
+           * ⚠️ 只有走到这里才真正要续跑 —— 此刻才预扣额度（复审 P1）。
+           *
+           * 位置必须在下面的 `tx.run.update` **之前**：
+           * 额度不足时抛 402 → 事务回滚 → run 仍是 AWAITING_APPROVAL、
+           * approvalSeq 未推进，审批人升级套餐后可原样重试。
+           *
+           * reject 与"审批即终点"两个分支都不会执行到这里，因此不预扣。
+           *
+           * ⚠️ **`checkRunCount: false`（复审 P1）。**
+           *   `runsPerMonth` 计的是"新建 run 的次数"。续跑是**同一个 run**
+           *   接着跑，数据库里不多出一行 —— 却会走同一个 holdQuota 路径。
+           *   不传 false 的后果：
+           *     · 次数已用尽的租户，连「批准自己早已创建好的挂起运行」都被 402
+           *     · 每续跑一次凭空扣一个名额，含 N 个审批节点的 Agent 扣 N 次
+           *   token 额度仍然要查（续跑确实消耗 token），只是不占运行次数。
+           */
+          await ensureHold();
+
           await tx.run.update({
             where: { id: runId },
             data: {
@@ -499,7 +545,13 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
           // approvalSeq 让 jobId 稳定（重试幂等）且能区分多次审批。
           // 入队失败时 enqueueResume 会把 run 标为 FAILED 并抛出；
           // 预扣由下面的 catch 释放（approvalCommitted 尚未置位）。
-          await enqueueResume(tenantId, runId, result.nextNodeId, result.approvalSeq, approvalHold);
+          await enqueueResume(
+            tenantId,
+            runId,
+            result.nextNodeId,
+            result.approvalSeq,
+            approvalHold ?? undefined,
+          );
         }
 
         approvalCommitted = true;
@@ -563,8 +615,16 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
          *
          * 否则一次 402 就会在 Redis 里留下 2000 token 的幽灵预扣，
          * 要等 15 分钟 TTL —— 而这期间用户的额度被白占。
+         *
+         * ⚠️ `approvalHold` 为 null 表示本次根本没预扣（reject /
+         *   审批即终点 / 幂等重复请求）—— 这些分支连 Redis 都没碰过，
+         *   自然也不需要释放。
+         *
+         * 局部变量是为了绕开 TS 的控制流窄化：`approvalHold` 只在
+         * `withTenant` 的闭包里被赋值，tsc 在这里会把它推断成 never。
          */
-        if (!approvalCommitted) await approvalHold.release();
+        const held = approvalHold as Awaited<ReturnType<typeof holdQuota>> | null;
+        if (!approvalCommitted && held) await held.release();
       }
     },
   );
