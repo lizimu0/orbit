@@ -34,6 +34,19 @@ function getConnection(): Redis {
     logger.warn({ err: error.message }, 'API 队列 Redis 连接异常');
   });
 
+  /**
+   * ⚠️ **必须显式 connect()。**
+   *
+   *   `lazyConnect: true` 时初始 status 是 `wait`，没人调 connect 就永远不建连。
+   *   BullMQ 的 Queue 只把这条连接当作命令通道 —— 它**不会**替我们调 connect()，
+   *   于是第一件入队动作（上传文档、触发 Agent 运行）会失败：
+   *   接口返回 202 却永远没有任务被消费，且错误只体现在 Queue.add 的 reject 上。
+   *
+   *   这里放宽到整条进程生命周期：连不上就由 retryStrategy 继续重试，
+   *   而不是让第一批入队永久失败。
+   */
+  connection.connect().catch(() => undefined);
+
   return connection;
 }
 

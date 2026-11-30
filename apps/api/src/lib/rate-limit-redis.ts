@@ -1,4 +1,4 @@
-import { getEnv } from '@orbit/config';
+import { getEnv, waitForRedisReady } from '@orbit/config';
 import { Redis } from 'ioredis';
 import { logger } from './logger.js';
 
@@ -51,7 +51,43 @@ export function getRateLimitRedis(): Redis {
     logger.info('限流 Redis 已就绪');
   });
 
+  /**
+   * ⚠️ **创建后立刻补一次 connect()。**
+   *
+   *   `lazyConnect: true` + `enableOfflineQueue: false` 的组合意味着：
+   *   在连接建立之前发出的每条命令都会**立即抛错**
+   *   （「Stream isn't writeable and enableOfflineQueue options is false」），
+   *   而不是排队等连接。
+   *
+   *   这个客户端的所有调用方（限流、配额预扣）都把错误当作
+   *   「Redis 不可用」而降级 —— 于是一次冷启动会让**第一批请求**
+   *   全部按降级路径处理：限流不计数、配额预扣不生效。
+   *   实测症状：worker 在任务结束时报「释放配额预扣失败」，
+   *   文档入库的 token 预扣只能等 15 分钟 TTL 回收。
+   *
+   *   提前发起连接把这段窗口缩到一个建连往返（毫秒级），
+   *   且 `retryStrategy` 会在失败后继续重连，不会因此永远不可用。
+   */
+  client.connect().catch(() => undefined);
+
   return client;
+}
+
+/**
+ * 等到连接**真正 ready** 再发命令。
+ *
+ * ⚠️ 实测走了两步才写对：
+ *   1. 只 `connect()` → 仍失败，`connect()` 只**发起**建连，
+ *      而 `enableOfflineQueue: false` 要求 status=ready 才放行命令。
+ *   2. 现在用 `@orbit/config` 的 `waitForRedisReady()`（等 ready 事件 + 超时）。
+ *
+ *   未就绪的后果：`INCRBY` 被拒 → 配额预扣退化成 noop（并发超额窗口重开）；
+ *   释放被拒 → 预扣 token 白占 15 分钟（实测日志 tokens=2204）。
+ */
+export async function getReadyRateLimitRedis(): Promise<Redis> {
+  const redis = getRateLimitRedis();
+  await waitForRedisReady(redis);
+  return redis;
 }
 
 /** 关闭连接（进程退出时调用） */

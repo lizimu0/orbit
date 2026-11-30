@@ -272,6 +272,17 @@ model User {
   avatarUrl       String?   @map("avatar_url")
   /// argon2id 哈希；SSO 用户为 null
   passwordHash    String?   @map("password_hash")
+  /**
+   * 最近一次设置/重置密码的时刻。
+   *
+   * ⚠️ 重置密码的链接是**无状态 JWT**（不落库、1 小时有效、可反复使用）。
+   *    无状态 token 无法"标记已用"，但可以让**旧 token 全部失效**：
+   *    校验时要求 token 的 `iat >= passwordChangedAt`。
+   *
+   *    没有这一列时：用户改密后，之前发出的重置链接仍可在有效期内再用一次
+   *    —— 攻击者拿到一次链接即可在受害者改密后重新夺回账号。
+   */
+  passwordChangedAt DateTime? @map("password_changed_at") @db.Timestamptz(3)
   locale          String    @default("zh-CN")
   /// 平台级管理员（跨租户运维），谨慎授予
   isPlatformAdmin Boolean   @default(false) @map("is_platform_admin")
@@ -876,6 +887,19 @@ model Subscription {
   currentPeriodEnd   DateTime           @map("current_period_end") @db.Timestamptz(3)
   cancelAtPeriodEnd  Boolean            @default(false) @map("cancel_at_period_end")
   seats              Int                @default(1)
+  /**
+   * 最近一次「试用到期降级到 FREE」的时刻。
+   *
+   * ⚠️ 为什么需要独立字段，不能复用 `updatedAt`：
+   *   `updatedAt` 被任何写入刷新（续费、改座位、改 overrides）。
+   *   而保留期清理需要判断的是「这个租户**什么时候被降级的**」——
+   *   用它来开一个保护窗口，避免降级当天就按 FREE 的 7 天保留期删光试用内容。
+   *   混用会让"续费一次"意外把保护窗口重置。
+   *
+   * 语义：写入后永不自动清空。只有用户升级到付费档时才置 null
+   * （那时不再是降级后的 FREE，保护窗口也没意义）。
+   */
+  downgradedAt       DateTime?          @map("downgraded_at") @db.Timestamptz(3)
   /// 覆盖 Plan.limits 的租户级定制（企业合同）
   overrides          Json               @default("{}")
   provider           String             @default("mock")

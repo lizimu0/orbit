@@ -107,8 +107,8 @@ describe('文档入库：必须同时受 token 额度约束', () => {
      * 对话已经被 402 拦住（token 用完），上传仍能继续调用嵌入接口 ——
      * 用户可以通过"上传文档"无限消耗平台的 embedding 成本。
      */
-    expect(routes).toMatch(/await assertQuota\(tenantId, estimatedEmbeddingTokens\)/);
-    expect(routes).toMatch(/import \{ assertQuota, assertResourceQuota \}/);
+    expect(routes).toMatch(/await holdQuota\(tenantId, estimatedEmbeddingTokens\)/);
+    expect(routes).toMatch(/import \{ holdQuota \} from '\.\.\/\.\.\/lib\/quota-hold\.js'/);
   });
 });
 

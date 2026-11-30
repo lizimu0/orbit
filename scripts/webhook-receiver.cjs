@@ -7,9 +7,20 @@
  */
 const http = require('node:http');
 const fs = require('node:fs');
+const path = require('node:path');
 
-const LOG = process.env.WH_LOG ?? 'E:/新建文件夹/.data/webhook-received.jsonl';
+/**
+ * ⚠️ 默认路径必须相对**脚本所在位置**推导，不能硬编码某一台机器的绝对路径。
+ *
+ *   早期这里写死 `E:/新建文件夹/.data/webhook-received.jsonl` ——
+ *   换台机器就写到 `E:/` 不存在的位置（Windows）或在 Linux 上创建出一个
+ *   字面名为 `E:` 的目录，排查时根本想不到日志为什么"没有生成"。
+ */
+const LOG = process.env.WH_LOG ?? path.join(__dirname, '..', '.data', 'webhook-received.jsonl');
 const PORT = Number(process.env.WH_PORT ?? 4500);
+
+// 目录不存在时写入会 ENOENT，webhook 投递演练会"成功但没日志"
+fs.mkdirSync(path.dirname(LOG), { recursive: true });
 
 const server = http.createServer((req, res) => {
   const chunks = [];

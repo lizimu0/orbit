@@ -174,6 +174,68 @@ export async function verifyRefreshToken(token: string): Promise<RefreshTokenCla
   return claims;
 }
 
+const EMAIL_AUDIENCE = 'orbit-email';
+
+export type EmailTokenPurpose = 'verify-email' | 'reset-password';
+
+/** 邮箱验证 / 重置密码。无状态，不落库；过期或用途不对就拒绝。 */
+export async function signPurposeToken(params: {
+  userId: string;
+  email: string;
+  purpose: EmailTokenPurpose;
+  ttl: string;
+}): Promise<string> {
+  return new SignJWT({ purpose: params.purpose, email: params.email })
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+    .setSubject(params.userId)
+    .setIssuer(ISSUER)
+    .setAudience(EMAIL_AUDIENCE)
+    .setIssuedAt()
+    .setExpirationTime(params.ttl)
+    .sign(accessSecret);
+}
+
+export async function verifyPurposeToken(
+  token: string,
+  purpose: EmailTokenPurpose,
+): Promise<{ userId: string; email: string; issuedAt: Date }> {
+  let payload: JWTPayload;
+  try {
+    const result = await jwtVerify(token, accessSecret, {
+      issuer: ISSUER,
+      audience: EMAIL_AUDIENCE,
+      algorithms: ['HS256'],
+    });
+    payload = result.payload;
+  } catch (error) {
+    if (error instanceof joseErrors.JWTExpired) {
+      throw new UnauthorizedError('链接已过期，请重新发送', { reason: 'purpose_expired' });
+    }
+    throw new UnauthorizedError('链接无效', { reason: 'purpose_invalid' });
+  }
+  if (payload.purpose !== purpose) {
+    throw new UnauthorizedError('链接用途不匹配', { reason: 'purpose_mismatch' });
+  }
+  if (typeof payload.sub !== 'string' || typeof payload.email !== 'string') {
+    throw new UnauthorizedError('链接缺少主体', { reason: 'purpose_missing_subject' });
+  }
+  if (typeof payload.iat !== 'number') {
+    /**
+     * ⚠️ 缺少 iat 就无法判断"这个链接是否在改密前签发"。
+     *
+     *   拒绝而不是放行：放行等于绕过一次性约束 —— 一个能拿到旧链接的攻击者
+     *   只要 token 里没有 iat，就在受害者改密后仍然有效。
+     *   签发侧（signPurposeToken）总是 `.setIssuedAt()`，正常情况下不会走到这里。
+     */
+    throw new UnauthorizedError('链接无效', { reason: 'purpose_missing_iat' });
+  }
+  return {
+    userId: payload.sub,
+    email: payload.email,
+    issuedAt: new Date(payload.iat * 1000),
+  };
+}
+
 /** 解析 `Authorization: Bearer xxx`，非法格式返回 null */
 export function extractBearerToken(header: string | undefined): string | null {
   if (!header) return null;

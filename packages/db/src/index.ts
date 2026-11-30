@@ -146,6 +146,10 @@ export {
   type TenantBillingRow,
 } from './billing-invoice.js';
 export {
+  purgeByRetention,
+  type RetentionPurgeResult,
+} from './retention.js';
+export {
   downgradeExpiredTrials,
   type TrialExpiryResult,
 } from './subscription-lifecycle.js';

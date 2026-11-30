@@ -56,6 +56,13 @@ export interface AgentRunJob {
   tenantId: string;
   /** 审批通过后重新入队时带上：从哪个节点继续 */
   resumeFromNodeId?: string;
+  /** API 入队前占住的 token 预扣。续跑任务不带这个字段，避免释放两次。 */
+  quotaHoldTokens?: number;
+  /**
+   * 预扣所在的 Redis 键（入队时算好的账期）。
+   * ⚠️ 释放时必须用它，不要按任务结束时间重算 —— 跨月会释放到错误的键。
+   */
+  quotaHoldKey?: string;
 }
 
 /** 单次运行允许的最大步数（防配置写错导致跑飞） */
@@ -639,18 +646,52 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
 
   const run = await withTenant(tenantId, async (tx) => {
     /**
-     * ⚠️ **只能认领 QUEUED 的运行（P1-4）。**
+     * ⚠️ **只能认领 QUEUED，或"已被遗弃的 RUNNING"（P1-4 + 第十五轮 P1）。**
      *
-     * 早期无条件 `update({ data: { status: 'RUNNING' } })`：
+     * ── 为什么不能无条件认领 ──
+     *
+     *   早期无条件 `update({ data: { status: 'RUNNING' } })`：
      *   审批被拒绝的 run 已是 FAILED，但队列里仍可能有一个残留 job
      *   （或重投的 stalled job）→ Worker 把它改回 RUNNING 并继续执行。
      *   结果：一个"已拒绝"的运行实际跑完了，甚至覆盖掉 FAILED 状态与终态 Webhook。
      *
-     * 用条件 updateMany + 影响行数判断"是否抢到"。
-     * 抢不到说明它已被别处处理（审批拒绝、用户取消、另一 worker 认领）→ 直接跳过。
+     * ── 但只认 QUEUED 又走向另一个极端（第十五轮 P1）──
+     *
+     *   `agent-run` 的 attempts 是 1，可 **stalled 重投与 attempts 无关**：
+     *   worker 进程崩溃 / 被 OOM / 部署滚动重启时，BullMQ 的锁过期后
+     *   会把**同一个 job 重新投递**。
+     *
+     *   而这时 run 状态是 **RUNNING** —— 正是上一个 worker 在崩溃前写的。
+     *   只认 QUEUED 的话更新命中 0 行 → 直接跳过 → **这个 run 永远停在 RUNNING**。
+     *   前端一直转圈，没有任何机制会再碰它，计费的预扣也一直挂着。
+     *
+     * ── 判据：RUNNING 只允许"确实已被遗弃"的认领 ──
+     *
+     *   不能用「RUNNING 一律可认领」：那等于退回到 P1-4 之前的行为，
+     *   两个 worker 并行执行同一个 run（重复计费、重复副作用）。
+     *
+     *   用 `startedAt` 做**遗弃判定**：真正在跑的 job 会持续续期 BullMQ 锁，
+     *   而 job 一旦 stalled，锁过期（lockDuration=300s）后才可能被重投。
+     *   因此「startedAt 早于 STALE_RUNNING_MS」只可能是崩溃遗留，
+     *   此刻的重投就是它的合法继承人。
+     *
+     *   窗口取约 2 倍 lockDuration：留出锁过期 + 重投延迟的余量；
+     *   同时 FAILED / SUCCEEDED / AWAITING_APPROVAL **一律不认领** ——
+     *   那些是已经有结论的状态，重投不能覆盖它们。
      */
+    const STALE_RUNNING_MS = 10 * 60 * 1000;
+    const staleBefore = new Date(Date.now() - STALE_RUNNING_MS);
+
     const claimed = await tx.run.updateMany({
-      where: { id: runId, tenantId, status: 'QUEUED' },
+      where: {
+        id: runId,
+        tenantId,
+        OR: [
+          { status: 'QUEUED' },
+          // 崩溃遗留：仍是 RUNNING，但开始时间已远超锁租期
+          { status: 'RUNNING', startedAt: { lt: staleBefore } },
+        ],
+      },
       data: { status: 'RUNNING', startedAt: new Date() },
     });
 
@@ -659,7 +700,10 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
         where: { id: runId, tenantId },
         select: { status: true },
       });
-      log.warn({ status: current?.status }, '运行不在 QUEUED，跳过执行（可能已被取消/拒绝/认领）');
+      log.warn(
+        { status: current?.status },
+        '运行不可认领（不在 QUEUED，或 RUNNING 但仍在锁租期内），跳过执行',
+      );
       return null;
     }
 

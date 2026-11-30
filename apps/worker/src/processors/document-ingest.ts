@@ -1,5 +1,4 @@
-import { join } from 'node:path';
-import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES } from '@orbit/config';
+import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES, resolveStorageDir } from '@orbit/config';
 import {
   broadcastEvent,
   EMPTY_PENDING_DELIVERIES,
@@ -41,6 +40,13 @@ import { prepareChunks } from './ingest-pipeline.js';
 export interface DocumentIngestJob {
   documentId: string;
   tenantId: string;
+  /** API 入队前占住的 token 预扣，任务结束时释放。 */
+  quotaHoldTokens?: number;
+  /**
+   * 预扣所在的 Redis 键（入队时算好的账期）。
+   * ⚠️ 释放时必须用它，不要按任务结束时间重算 —— 跨月会释放到错误的键。
+   */
+  quotaHoldKey?: string;
 }
 
 const EMBED_BATCH_SIZE = 64;
@@ -63,12 +69,16 @@ let gateway: LlmGateway | null = null;
 let storage: ObjectStorage | null = null;
 
 /**
- * 对象存储单例。与 apps/api/src/lib/storage.ts 的选择逻辑保持一致——
- * 两边驱动不一致会导致「API 写进去、worker 读不到」，这是常见部署事故。
+ * 对象存储单例。与 apps/api/src/lib/storage.ts 共用同一份目录解析 ——
+ * 两边驱动/目录不一致会导致「API 写进去、worker 读不到」，这是常见部署事故。
+ *
+ * ⚠️ 早期两边各自写 `join(process.cwd(), '.data', 'storage')`，表达式一字不差，
+ *   但 `pnpm dev` 下 cwd 是 `apps/worker`，于是永远读不到 API 写进 `apps/api` 的文件。
+ *   现在由 `resolveStorageDir()` 锚定到仓库根，与 cwd 无关。
  */
-function getStorage(): ObjectStorage {
+export function getStorage(): ObjectStorage {
   if (storage) return storage;
-  const baseDir = process.env.STORAGE_DIR ?? join(process.cwd(), '.data', 'storage');
+  const baseDir = resolveStorageDir();
   storage =
     process.env.NODE_ENV === 'test' || process.env.STORAGE_DRIVER === 'memory'
       ? new InMemoryStorage()

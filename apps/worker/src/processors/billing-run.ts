@@ -3,9 +3,11 @@ import {
   generateInvoice,
   lastMonthStart,
   listBillableTenants,
+  purgeByRetention,
 } from '@orbit/db';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
+import { getStorage } from './document-ingest.js';
 
 /**
  * 月度出账任务（薄遍历层）。
@@ -73,9 +75,46 @@ export async function billingRunProcessor(job: Job<BillingRunJob>): Promise<void
     );
   }
 
-  // 每日试用到期的任务到此为止：它不该跑出账（那是每月 1 号的事）
+  // 每日试用到期的任务到此为止：它不该跑出账（那是每月 1 号的事）。
+  // 同一天顺手按套餐 retentionDays 清理过期文档和会话。
   if (job.data.onlyTrialExpiry === true) {
-    log.info('本次仅处理试用到期降级，跳过出账');
+    try {
+      const purged = await purgeByRetention(new Date(), job.data.dryRun === true);
+      if (!job.data.dryRun) {
+        for (const key of purged.storageKeys) {
+          await getStorage()
+            .delete(key)
+            .catch((error: unknown) => {
+              log.warn(
+                { key, err: error instanceof Error ? error.message : String(error) },
+                '保留期清理时删除对象失败（数据库记录已删）',
+              );
+            });
+        }
+      }
+      if (purged.skippedInGrace > 0) {
+        log.info(
+          { skippedInGrace: purged.skippedInGrace },
+          '这些租户刚降级到 FREE，处于降级保护窗口，本次跳过保留期清理',
+        );
+      }
+      if (purged.documents > 0 || purged.conversations > 0) {
+        log.info(
+          {
+            documents: purged.documents,
+            conversations: purged.conversations,
+            dryRun: job.data.dryRun === true,
+          },
+          '已按套餐保留期清理过期内容',
+        );
+      }
+    } catch (error) {
+      log.error(
+        { err: error instanceof Error ? error.message : String(error) },
+        '保留期清理失败（不影响试用降级）',
+      );
+    }
+    log.info('本次仅处理试用到期降级与保留期清理，跳过出账');
     return;
   }
 

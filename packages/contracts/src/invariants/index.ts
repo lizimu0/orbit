@@ -2,6 +2,7 @@ import { dataWriteInvariants } from './data-writes.js';
 import type { Invariant } from './framework.js';
 import { reliabilityInvariants } from './reliability.js';
 import { retrievalInvariants } from './retrieval.js';
+import { runtimeConfigInvariants } from './runtime-config.js';
 
 /**
  * 全部跨文件不变量。
@@ -17,6 +18,7 @@ export const ALL_INVARIANTS: Invariant[] = [
   ...retrievalInvariants,
   ...dataWriteInvariants,
   ...reliabilityInvariants,
+  ...runtimeConfigInvariants,
 ];
 
 export type { Invariant, Violation } from './framework.js';

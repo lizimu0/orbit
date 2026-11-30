@@ -7,6 +7,7 @@ import {
   DEFAULT_OVERAGE_PER_MTOK,
   type InvoiceCalculation,
   previousMonth,
+  round6,
 } from './billing-calc.js';
 import { prisma, type TenantTx, withBypass, withTenant } from './index.js';
 
@@ -380,7 +381,7 @@ export async function generateInvoice(
   // 若该周期完全没有用量，占比无意义（0 即可，账单里也不会有模型费项）。
   const byoUsageRatio = usage.totalCostUsd > 0 ? usage.byoCostUsd / usage.totalCostUsd : 0;
 
-  const calculation = calculateInvoice({
+  const billingInput: BillingInput = {
     planTier,
     planMonthlyUsd: monthlyUsd,
     seats: Number(tenant.seats),
@@ -397,23 +398,44 @@ export async function generateInvoice(
      */
     overagePerMtokUsd: overrides.overagePerMtokUsd ?? DEFAULT_OVERAGE_PER_MTOK[planTier] ?? 0,
     ...(overrides.taxRate !== undefined ? { taxRate: overrides.taxRate } : {}),
-  });
+  };
 
-  if (calculation.totalUsd <= 0) {
-    return { created: false, reason: '应付为 0，无需出账', preview: calculation };
+  const gross = calculateInvoice(billingInput);
+  if (gross.totalUsd <= 0) {
+    return { created: false, reason: '应付为 0，无需出账', preview: gross };
   }
 
+  /**
+   * 预付费余额。出账时抵扣，并写一条 CONSUME。
+   *
+   * 余额读在锁内再做一次：两个月结同时跑时，不能都按同一份余额抵扣。
+   * 干跑只读不写，用锁外的数做预览即可。
+   */
+  const previewBalance = await readCreditBalance(tenantId);
+  const preview = calculateInvoice({
+    ...billingInput,
+    ...(previewBalance > 0 ? { creditAmountUsd: previewBalance } : {}),
+  });
+
   if (params.dryRun) {
-    return { created: false, reason: '干跑模式，未写入', preview: calculation };
+    return { created: false, reason: '干跑模式，未写入', preview };
   }
 
   // 串行化同一租户的出账，避免手动出账和月结同时生成一张账单。
-  const { invoice, created } = await withTenant(
+  const { invoice, created, calculation } = await withTenant(
     tenantId,
     async (tx: TenantTx) => {
       await tx.$queryRaw`SELECT id FROM tenants WHERE id = ${tenantId} FOR UPDATE`;
       const existing = await findPeriodInvoice(tx, tenantId, period.start);
-      if (existing) return { invoice: existing, created: false };
+      if (existing) return { invoice: existing, created: false, calculation: preview };
+
+      const balance = await readCreditBalance(tenantId, tx);
+      const calculation = calculateInvoice({
+        ...billingInput,
+        ...(balance > 0 ? { creditAmountUsd: balance } : {}),
+      });
+      const applied = creditApplied(calculation);
+      const settledByCredit = calculation.totalUsd <= 0;
 
       const sequence = (await tx.invoice.count({ where: { tenantId } })) + 1;
       const number = buildInvoiceNumber({
@@ -430,7 +452,7 @@ export async function generateInvoice(
         data: {
           tenantId,
           number,
-          status: 'OPEN',
+          status: settledByCredit ? 'PAID' : 'OPEN',
           subtotalUsd: calculation.subtotalUsd,
           taxUsd: calculation.taxUsd,
           totalUsd: calculation.totalUsd,
@@ -438,10 +460,25 @@ export async function generateInvoice(
           periodEnd: period.end,
           lineItems: calculation.lineItems as never,
           dueAt,
+          ...(settledByCredit ? { paidAt: new Date() } : {}),
         },
         select: invoiceSummary,
       });
-      return { invoice: createdInvoice, created: true };
+
+      if (applied > 0) {
+        await tx.creditLedger.create({
+          data: {
+            tenantId,
+            type: 'CONSUME',
+            deltaUsd: -applied,
+            balanceAfterUsd: round6(balance - applied),
+            reason: `抵扣账单 ${number}`,
+            refId: createdInvoice.id,
+          },
+        });
+      }
+
+      return { invoice: createdInvoice, created: true, calculation };
     },
     { timeoutMs: 30_000 },
   );
@@ -487,6 +524,23 @@ export async function generateInvoice(
     totalUsd: Number(invoice.totalUsd),
     lineItems: Array.isArray(invoice.lineItems) ? invoice.lineItems : [],
   };
+}
+
+function creditApplied(calculation: InvoiceCalculation): number {
+  const line = calculation.lineItems.find((item) => item.kind === 'discount');
+  return line ? Math.abs(line.amountUsd) : 0;
+}
+
+async function readCreditBalance(tenantId: string, tx?: TenantTx): Promise<number> {
+  const sum = async (db: TenantTx) => {
+    const row = await db.creditLedger.aggregate({
+      where: { tenantId },
+      _sum: { deltaUsd: true },
+    });
+    return Number(row._sum.deltaUsd ?? 0);
+  };
+  const balance = tx ? await sum(tx) : await withTenant(tenantId, sum);
+  return Math.max(balance, 0);
 }
 
 /** 上一个月 1 日（UTC）——月结任务的默认周期 */

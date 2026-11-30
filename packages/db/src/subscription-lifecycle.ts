@@ -87,8 +87,33 @@ export async function downgradeExpiredTrials(
 
     for (const candidate of candidates) {
       if (!dryRun) {
-        await tx.subscription.update({
-          where: { tenantId: candidate.tenantId },
+        /**
+         * ⚠️ **必须是条件更新，不能按 tenantId 无条件写（P1）。**
+         *
+         *   早期是 `update({ where: { tenantId }, data: { planTier: 'FREE', ... } })`。
+         *   问题在于「读候选」与「写降级」之间隔着一次网络往返，
+         *   这期间用户完全可能：
+         *
+         *     · 付款升级到 PRO（订阅行变成 ACTIVE / planTier=PRO）
+         *     · 在 Fixtures/测试里被人工改档
+         *
+         *   无条件写会把**刚付过钱的升级**覆盖回 FREE ——
+         *   用户扣了款、档位却是 FREE，且没有任何报错。
+         *   更糟的是下一轮 `currentPeriodEnd` 仍是旧的，可能反复触发。
+         *
+         *   `updateMany` + 完整条件（仍是 TRIALING、仍已到期）等价于
+         *   一次 compare-and-swap：只有「此刻状态确实该降级」才写入。
+         *   count 为 0 说明期间状态已变（升级/续费/别处处理）——
+         *   此时不该记成"已降级"，更不该改租户表。
+         */
+        const applied = await tx.subscription.updateMany({
+          where: {
+            tenantId: candidate.tenantId,
+            status: 'TRIALING',
+            currentPeriodEnd: { lte: now },
+            // 档位也必须还是读到的那个：被改成 PRO 就不能再当成过期试用
+            planTier: candidate.planTier,
+          },
           data: {
             planTier: 'FREE',
             /**
@@ -98,8 +123,22 @@ export async function downgradeExpiredTrials(
              */
             status: 'ACTIVE',
             cancelAtPeriodEnd: false,
+            /**
+             * 记录降级时刻 —— 保留期清理据此开保护窗口。
+             * 见 `retention.ts` 的 DOWNGRADE_GRACE_DAYS：
+             * 没有这个时间点，降级当天就会按 FREE 的 7 天保留期删光试用内容。
+             */
+            downgradedAt: now,
           },
         });
+
+        if (applied.count === 0) {
+          // 期间被升级/续费/其他进程处理了 —— 跳过，不覆盖
+          console.warn(
+            `[billing] 租户 ${candidate.tenantId} 的订阅在降级时已变化（可能刚升级/续费），跳过`,
+          );
+          continue;
+        }
 
         /**
          * 租户表的 plan_tier 也要同步。
@@ -107,9 +146,11 @@ export async function downgradeExpiredTrials(
          * ⚠️ 两处存储是历史遗留（tenants.plan_tier 是冗余列）。
          *    `billing-invoice.ts` 读取时用 `COALESCE(s.plan_tier, t.plan_tier)`，
          *    以订阅为准 —— 但不更新租户列会让管理端列表显示旧档位。
+         *
+         * 同样带上条件：只在它仍是候选档位时才改，避免覆盖同期升级写下的 PRO。
          */
         await tx.tenant.updateMany({
-          where: { id: candidate.tenantId },
+          where: { id: candidate.tenantId, planTier: candidate.planTier as never },
           data: { planTier: 'FREE' },
         });
       }

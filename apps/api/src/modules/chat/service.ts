@@ -39,7 +39,7 @@ import type { ChatBody } from './schemas.js';
  */
 
 /** 留给参考资料的 token 预算。塞太多反而降低质量（lost in the middle）。 */
-const CONTEXT_BUDGET_TOKENS = 6000;
+export const CONTEXT_BUDGET_TOKENS = 6000;
 /** 检索召回数（融合后） */
 const RETRIEVAL_TOP_K = 8;
 

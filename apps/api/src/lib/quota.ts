@@ -11,10 +11,9 @@ import { AppError } from './errors.js';
  *    事实表按天增长，SUM 会随数据量线性变慢；汇总表是「租户×项目×类型×天」，
  *    命中索引后是常数级。
  *
- * 2. **预扣用内存而非 Redis（当前阶段）**：
- *    汇总表有最多 1 小时延迟，并发请求可能集体超额。
- *    完整方案是 Redis 原子预扣（M4 后续），当前先用「汇总 + 单次上限」近似：
- *    因为每次对话的 token 量有 maxTokens 上限，单次超额幅度可控。
+ * 2. **在途预扣在 Redis（`quota-hold.ts`）**：
+ *    只读数据库挡不住并发：两个请求同时看到「还没用完」就会一起放行。
+ *    调用前对当月键 INCR，结束时 DECR。Redis 不可用时退回只读检查。
  *
  * 3. **超限返回 402 而不是 429**：
  *    402 表示「需要付费/升级」，429 表示「太快了」。两者对客户的动作引导完全不同
@@ -364,12 +363,20 @@ export async function assertQuota(
   tenantId: string,
   estimatedTokens: number,
   now: Date = new Date(),
+  /**
+   * Redis 里已经计入的在途预扣（含本次）。
+   *
+   * 大于 0 时用它，不再把 estimatedTokens 加第二次：
+   * INCR 的返回值已经包含本次占用量。并发的另一个请求会看到这个数。
+   */
+  heldTokens = 0,
 ): Promise<void> {
   const snapshot = await getUsageSnapshot(tenantId, now);
+  const tokensCharged = heldTokens > 0 ? heldTokens : estimatedTokens;
 
   if (
     !isUnlimited(snapshot.limits.llmTokensPerMonth) &&
-    snapshot.tokensUsed + estimatedTokens > snapshot.limits.llmTokensPerMonth
+    snapshot.tokensUsed + tokensCharged > snapshot.limits.llmTokensPerMonth
   ) {
     throw new AppError(
       QUOTA_EXCEEDED_CODE,

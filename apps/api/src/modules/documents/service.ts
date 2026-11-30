@@ -106,6 +106,16 @@ export async function uploadDocument(params: {
   fileName: string;
   mimeType: string;
   body: Buffer;
+  /** 路由已经在 Redis 里占住的 token。交给 worker，在入库结束时释放。 */
+  quotaHoldTokens?: number;
+  /**
+   * 预扣所在的 Redis 键。
+   *
+   * ⚠️ 必须随 job 传下去：预扣发生在入队时，释放发生在 worker 任务结束时。
+   *    跨月（1/31 入队、2/1 完成）时 worker 若按当前时间重算键，会 DECR
+   *    一个不存在的键 → 原预扣只能等 15 分钟 TTL 回收，额度被假占用。
+   */
+  quotaHoldKey?: string;
 }): Promise<UploadResult> {
   const { tenantId, knowledgeBaseId, fileName, mimeType, body } = params;
 
@@ -221,7 +231,12 @@ export async function uploadDocument(params: {
   try {
     await getQueue(QUEUE_NAMES.DOCUMENT_INGEST).add(
       'ingest',
-      { documentId, tenantId },
+      {
+        documentId,
+        tenantId,
+        ...(params.quotaHoldTokens ? { quotaHoldTokens: params.quotaHoldTokens } : {}),
+        ...(params.quotaHoldKey ? { quotaHoldKey: params.quotaHoldKey } : {}),
+      },
       // ⚠️ jobId **不能含冒号**：BullMQ 会报 "Custom Id cannot contain :"
       //    （冒号是它内部 key 的分隔符）。
       //    早期写成 `doc:${documentId}` 会被直接拒绝——这个错误只有在

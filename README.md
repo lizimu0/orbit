@@ -48,7 +48,7 @@ pnpm dev
 ## 验证
 
 ```bash
-pnpm test              # 975 个单元测试
+pnpm test              # 1067 个单元测试
 pnpm typecheck         # 12 个包的类型检查
 pnpm lint              # biome（只读，有问题会失败）
 pnpm build             # 4 个产物
@@ -72,7 +72,7 @@ pnpm smoke --api https://api.example.com
 apps/
   api/       Fastify 服务：REST + SSE，38 个路由
   worker/    BullMQ 消费者：文档处理 / Agent / Webhook / 汇总 / 出账
-  web/       Next.js 前端：21 个页面
+  web/       Next.js 前端：24 个页面
 
 packages/
   config/    环境变量校验（fail-fast）+ 常量

@@ -4,7 +4,8 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError } from '../../lib/errors.js';
-import { assertQuota, assertResourceQuota } from '../../lib/quota.js';
+import { assertResourceQuota } from '../../lib/quota.js';
+import { holdQuota } from '../../lib/quota-hold.js';
 import { MAX_UPLOAD_BYTES } from '../../lib/storage.js';
 import {
   authenticate,
@@ -111,23 +112,29 @@ export const documentRoutes: FastifyPluginAsync = async (app) => {
        *   这是**预检**：真实消耗在 worker 里按实际 token 记账。
        */
       const estimatedEmbeddingTokens = Math.ceil(body.byteLength / 2);
-      await assertQuota(tenantId, estimatedEmbeddingTokens);
+      const hold = await holdQuota(tenantId, estimatedEmbeddingTokens);
+      let handedOff = false;
+      try {
+        const result = await uploadDocument({
+          tenantId,
+          ...(projectId ? { projectId } : {}),
+          knowledgeBaseId: request.params.knowledgeBaseId,
+          fileName: part.filename ?? 'unnamed',
+          mimeType: part.mimetype ?? 'application/octet-stream',
+          body,
+          ...(hold.tokens > 0 ? { quotaHoldTokens: hold.tokens, quotaHoldKey: hold.key } : {}),
+        });
+        handedOff = !result.deduplicated && hold.tokens > 0;
 
-      const result = await uploadDocument({
-        tenantId,
-        ...(projectId ? { projectId } : {}),
-        knowledgeBaseId: request.params.knowledgeBaseId,
-        fileName: part.filename ?? 'unnamed',
-        mimeType: part.mimetype ?? 'application/octet-stream',
-        body,
-      });
-
-      // 去重命中返回 200（不是新建），否则 202（已受理，待异步处理）
-      return reply.status(result.deduplicated ? 200 : 202).send({
-        documentId: result.documentId,
-        deduplicated: result.deduplicated,
-        status: result.status as 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED',
-      });
+        // 去重命中返回 200（不是新建），否则 202（已受理，待异步处理）
+        return reply.status(result.deduplicated ? 200 : 202).send({
+          documentId: result.documentId,
+          deduplicated: result.deduplicated,
+          status: result.status as 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED',
+        });
+      } finally {
+        if (!handedOff) await hold.release();
+      }
     },
   );
 

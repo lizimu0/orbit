@@ -62,7 +62,8 @@ describe('配额：调用点必须存在', () => {
      * 而单次运行可执行最多 100 步 LLM 调用。
      */
     const routes = read('apps/api/src/modules/agents/routes.ts');
-    expect(routes).toMatch(/assertQuota\(tenantId/);
+    // holdQuota 内部调用 assertQuota，并先占住在途额度。
+    expect(routes).toMatch(/holdQuota\(tenantId/);
     expect(routes).toMatch(/RUN_ESTIMATED_TOKENS/);
   });
 

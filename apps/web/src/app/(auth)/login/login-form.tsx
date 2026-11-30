@@ -104,6 +104,14 @@ export function LoginForm() {
             {fieldErrors.password ? (
               <p className="text-xs text-destructive">{fieldErrors.password}</p>
             ) : null}
+            <p className="text-right text-xs">
+              <Link
+                href="/forgot-password"
+                className="text-muted-foreground underline-offset-2 hover:underline"
+              >
+                忘记密码
+              </Link>
+            </p>
           </div>
 
           <Button type="submit" size="lg" className="mt-1 w-full" disabled={pending}>

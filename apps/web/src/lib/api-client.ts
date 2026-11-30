@@ -23,6 +23,9 @@ const AUTH_ENDPOINTS = [
   '/auth/refresh',
   '/auth/logout',
   '/auth/me',
+  '/auth/verify-email',
+  '/auth/forgot-password',
+  '/auth/reset-password',
 ] as const;
 
 /** 网络层错误码：后端未启动 / DNS 失败 / 跨域被拦 / 请求被中断 */

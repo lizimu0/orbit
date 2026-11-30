@@ -5,7 +5,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { NotFoundError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
-import { assertQuota } from '../../lib/quota.js';
+import { holdQuota } from '../../lib/quota-hold.js';
 import {
   authenticate,
   requireScope,
@@ -15,7 +15,7 @@ import {
 } from '../../middleware/auth.js';
 import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 import { chatBodySchema } from './schemas.js';
-import { assertGatewayConfigured, runChat } from './service.js';
+import { assertGatewayConfigured, CONTEXT_BUDGET_TOKENS, runChat } from './service.js';
 
 /**
  * SSE 序列化。
@@ -104,118 +104,133 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
       // 配额校验必须在调用模型**之前**：
       // 放在之后等于「先烧钱再告诉用户超额」，既浪费算力又体验更差。
       // 预估用 estimateTokens（保守高估），因为调用前拿不到精确 token 数。
-      const estimatedTokens =
-        request.body.messages.reduce((sum, m) => sum + estimateTokens(m.content), 0) +
-        (request.body.maxTokens ?? 1024);
-      await assertQuota(tenantId, estimatedTokens);
+      // 指定了知识库时还要加上检索上下文和查询嵌入，否则额度边缘的请求能绕过。
+      const promptTokens = request.body.messages.reduce(
+        (sum, message) => sum + estimateTokens(message.content),
+        0,
+      );
+      const query = [...request.body.messages].reverse().find((message) => message.role === 'user');
+      const retrievalTokens =
+        request.body.knowledgeBaseIds.length > 0
+          ? CONTEXT_BUDGET_TOKENS + estimateTokens(query?.content ?? '')
+          : 0;
+      const estimatedTokens = promptTokens + (request.body.maxTokens ?? 1024) + retrievalTokens;
+      const hold = await holdQuota(tenantId, estimatedTokens);
+      try {
+        return await runChatRequest();
+      } finally {
+        await hold.release();
+      }
 
-      const projectId = await resolveChatProject({
-        tenantId,
-        requestedProjectId: resolveApiKeyProject(request, request.body.projectId),
-        projectScoped: request.apiKeyProjectId !== undefined,
-        knowledgeBaseIds: request.body.knowledgeBaseIds,
-      });
-      const actor = apiKeyId ? { apiKeyId } : { userId: requireUserId(request) };
-      const context = { tenantId, projectId, ...actor };
+      async function runChatRequest() {
+        const projectId = await resolveChatProject({
+          tenantId,
+          requestedProjectId: resolveApiKeyProject(request, request.body.projectId),
+          projectScoped: request.apiKeyProjectId !== undefined,
+          knowledgeBaseIds: request.body.knowledgeBaseIds,
+        });
+        const actor = apiKeyId ? { apiKeyId } : { userId: requireUserId(request) };
+        const context = { tenantId, projectId, ...actor };
 
-      const wantsStream = request.body.stream !== false;
+        const wantsStream = request.body.stream !== false;
 
-      if (!wantsStream) {
-        // 非流式：聚合成完整响应，便于 SDK / 测试使用
-        const events: SseEvent[] = [];
-        for await (const event of runChat(request.body, context)) {
-          events.push(event);
-        }
-        const content = events
-          .filter((e): e is { type: 'token'; delta: string } => e.type === 'token')
-          .map((e) => e.delta)
-          .join('');
-        const citationsEvent = events.find(
-          (e): e is Extract<SseEvent, { type: 'citations' }> => e.type === 'citations',
-        );
-        const usageEvent = events.find(
-          (e): e is Extract<SseEvent, { type: 'usage' }> => e.type === 'usage',
-        );
-        const startEvent = events.find(
-          (e): e is Extract<SseEvent, { type: 'start' }> => e.type === 'start',
-        );
-        const errorEvent = events.find(
-          (e): e is Extract<SseEvent, { type: 'error' }> => e.type === 'error',
-        );
+        if (!wantsStream) {
+          // 非流式：聚合成完整响应，便于 SDK / 测试使用
+          const events: SseEvent[] = [];
+          for await (const event of runChat(request.body, context)) {
+            events.push(event);
+          }
+          const content = events
+            .filter((e): e is { type: 'token'; delta: string } => e.type === 'token')
+            .map((e) => e.delta)
+            .join('');
+          const citationsEvent = events.find(
+            (e): e is Extract<SseEvent, { type: 'citations' }> => e.type === 'citations',
+          );
+          const usageEvent = events.find(
+            (e): e is Extract<SseEvent, { type: 'usage' }> => e.type === 'usage',
+          );
+          const startEvent = events.find(
+            (e): e is Extract<SseEvent, { type: 'start' }> => e.type === 'start',
+          );
+          const errorEvent = events.find(
+            (e): e is Extract<SseEvent, { type: 'error' }> => e.type === 'error',
+          );
 
-        if (errorEvent && content.length === 0) {
-          return reply.status(502).send({
-            error: {
-              code: errorEvent.code,
-              message: errorEvent.message,
-              requestId: request.requestId,
+          if (errorEvent && content.length === 0) {
+            return reply.status(502).send({
+              error: {
+                code: errorEvent.code,
+                message: errorEvent.message,
+                requestId: request.requestId,
+              },
+            });
+          }
+
+          return reply.status(200).send({
+            runId: startEvent?.runId ?? '',
+            conversationId: '',
+            messageId: startEvent?.messageId ?? '',
+            content,
+            citations: citationsEvent?.citations ?? [],
+            usage: {
+              inputTokens: usageEvent?.inputTokens ?? 0,
+              outputTokens: usageEvent?.outputTokens ?? 0,
             },
           });
         }
 
-        return reply.status(200).send({
-          runId: startEvent?.runId ?? '',
-          conversationId: '',
-          messageId: startEvent?.messageId ?? '',
-          content,
-          citations: citationsEvent?.citations ?? [],
-          usage: {
-            inputTokens: usageEvent?.inputTokens ?? 0,
-            outputTokens: usageEvent?.outputTokens ?? 0,
-          },
+        // --- 流式 ---
+        // 用 AbortController 把「客户端断开」传给上游：否则生成会继续烧 token
+        const controller = new AbortController();
+        reply.raw.once('close', () => {
+          if (!reply.raw.writableEnded) {
+            controller.abort();
+          }
         });
-      }
 
-      // --- 流式 ---
-      // 用 AbortController 把「客户端断开」传给上游：否则生成会继续烧 token
-      const controller = new AbortController();
-      reply.raw.once('close', () => {
-        if (!reply.raw.writableEnded) {
-          controller.abort();
+        for (const [name, value] of Object.entries(reply.getHeaders())) {
+          if (value !== undefined) reply.raw.setHeader(name, value);
         }
-      });
+        reply.hijack();
+        reply.raw.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          // 关闭 nginx 等反代的缓冲，否则 token 会攒着一次性下发（流式失去意义）
+          'x-accel-buffering': 'no',
+        });
 
-      for (const [name, value] of Object.entries(reply.getHeaders())) {
-        if (value !== undefined) reply.raw.setHeader(name, value);
-      }
-      reply.hijack();
-      reply.raw.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache, no-transform',
-        connection: 'keep-alive',
-        // 关闭 nginx 等反代的缓冲，否则 token 会攒着一次性下发（流式失去意义）
-        'x-accel-buffering': 'no',
-      });
+        let finished = false;
 
-      let finished = false;
-
-      try {
-        for await (const event of runChat(request.body, context, controller.signal)) {
-          if (reply.raw.destroyed) continue;
-          reply.raw.write(toSseFrame(event));
-          if (event.type === 'done') finished = true;
+        try {
+          for await (const event of runChat(request.body, context, controller.signal)) {
+            if (reply.raw.destroyed) continue;
+            reply.raw.write(toSseFrame(event));
+            if (event.type === 'done') finished = true;
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          logger.error({ err: message, tenantId }, '问答流异常');
+          // 流已开始，不能再改状态码；只能用 SSE 事件告知
+          if (!reply.raw.destroyed) {
+            reply.raw.write(
+              toSseFrame({ type: 'error', code: 'INTERNAL_ERROR', message: '服务内部错误' }),
+            );
+          }
+        } finally {
+          if (!reply.raw.destroyed) {
+            reply.raw.end();
+          }
         }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        logger.error({ err: message, tenantId }, '问答流异常');
-        // 流已开始，不能再改状态码；只能用 SSE 事件告知
-        if (!reply.raw.destroyed) {
-          reply.raw.write(
-            toSseFrame({ type: 'error', code: 'INTERNAL_ERROR', message: '服务内部错误' }),
-          );
-        }
-      } finally {
-        if (!reply.raw.destroyed) {
-          reply.raw.end();
-        }
-      }
 
-      if (!finished && !reply.raw.destroyed) {
-        logger.warn({ tenantId }, '问答流未正常结束');
-      }
+        if (!finished && !reply.raw.destroyed) {
+          logger.warn({ tenantId }, '问答流未正常结束');
+        }
 
-      // 已手动接管 response，告诉 Fastify 不要再发送
-      return reply;
+        // 已手动接管 response，告诉 Fastify 不要再发送
+        return reply;
+      }
     },
   );
 };

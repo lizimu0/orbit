@@ -8,6 +8,7 @@ import { type DocumentIngestJob, documentIngestProcessor } from './processors/do
 import { type UsageRollupJob, usageRollupProcessor } from './processors/usage-rollup.js';
 import { type WebhookDeliverJob, webhookDeliverProcessor } from './processors/webhook-deliver.js';
 import { closeQueues, connection, getQueue } from './queues.js';
+import { settleQuotaHold } from './quota-hold.js';
 
 /**
  * Worker 入口。
@@ -31,6 +32,10 @@ const workers: Worker[] = [];
 function attachEvents<T>(worker: Worker<T>, queueName: string): void {
   worker.on('completed', (job: Job<T>) => {
     logger.info({ queue: queueName, jobId: job.id, attempts: job.attemptsMade }, 'job completed');
+    void settleQuotaHold(
+      job as Job<{ tenantId: string; quotaHoldTokens?: number; quotaHoldKey?: string }>,
+      false,
+    );
   });
 
   worker.on('failed', (job: Job<T> | undefined, error: Error) => {
@@ -69,6 +74,14 @@ function attachEvents<T>(worker: Worker<T>, queueName: string): void {
         tenantId: data.tenantId,
         reason: `Worker 未能写入终态：${error.message}`,
       });
+    }
+
+    // 最终失败才释放预扣。还会重试时留着，避免重试窗口里再放进新请求。
+    if (isFinal && job) {
+      void settleQuotaHold(
+        job as Job<{ tenantId: string; quotaHoldTokens?: number; quotaHoldKey?: string }>,
+        true,
+      );
     }
   });
 

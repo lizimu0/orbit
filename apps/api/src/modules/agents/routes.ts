@@ -1,12 +1,13 @@
-import { QUEUE_NAMES } from '@orbit/config';
+import { QUEUE_NAMES, RUN_ESTIMATED_TOKENS } from '@orbit/config';
 import { queryBooleanWithDefault } from '@orbit/contracts';
 import { withTenant } from '@orbit/db';
+import { estimateTokens } from '@orbit/llm';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { getQueue } from '../../lib/queue.js';
-import { assertQuota } from '../../lib/quota.js';
+import { holdQuota } from '../../lib/quota-hold.js';
 import {
   authenticate,
   requireScope,
@@ -15,8 +16,7 @@ import {
 } from '../../middleware/auth.js';
 import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 
-/** 一次 Agent 运行的保守 token 估算下限（用于配额前置校验） */
-const RUN_ESTIMATED_TOKENS = 2_000;
+/** 一次 Agent 运行的保守 token 估算下限 —— 定义在 @orbit/config，见其注释 */
 
 /**
  * Agent 与运行管理。
@@ -449,107 +449,120 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
        * 限流代码把配额称作"第二道防线"，但 Agent 这条链路是第一道防线
        * 都需要的地方 —— 这里不拦，后面没有任何地方会拦。
        *
-       * 估算：一次运行至少消耗一次完整的提示词 + 预期输出，
-       * 用 2000 tokens 作为保守下限（实际通常更多，但宁可先放过小请求）。
+       * 估算：2000 是下限。输入更长时按输入再加 1024 的预期输出，
+       * 避免一次大任务只占 2000 token 的额度。
        */
-      await assertQuota(tenantId, RUN_ESTIMATED_TOKENS);
-
-      const result = await withTenant(tenantId, async (tx) => {
-        const agent = await tx.agent.findFirst({
-          where: { id: input.agentId, tenantId, ...(projectId ? { projectId } : {}) },
-          select: {
-            id: true,
-            projectId: true,
-            activeVersionId: true,
-            status: true,
-          },
-        });
-        if (!agent) throw new NotFoundError('Agent 不存在');
-
-        const versionId = input.versionId ?? agent.activeVersionId;
-        if (!versionId) {
-          throw new AppError(
-            'AGENT_NOT_PUBLISHED',
-            '该 Agent 还没有已发布的版本，请先发布一个版本',
-            409,
-          );
-        }
-
-        const version = await tx.agentVersion.findFirst({
-          where: { id: versionId, agentId: agent.id },
-          select: { id: true },
-        });
-        if (!version) throw new NotFoundError('指定的版本不存在');
-
-        // 幂等：同 key 直接返回已有 run
-        if (input.idempotencyKey) {
-          const existing = await tx.run.findFirst({
-            where: {
-              tenantId,
-              idempotencyKey: input.idempotencyKey,
-              ...(projectId ? { projectId } : {}),
+      const inputText =
+        typeof input.input === 'string' ? input.input : JSON.stringify(input.input ?? '');
+      const estimatedTokens = Math.max(RUN_ESTIMATED_TOKENS, estimateTokens(inputText) + 1024);
+      const hold = await holdQuota(tenantId, estimatedTokens);
+      let handedOff = false;
+      try {
+        const result = await withTenant(tenantId, async (tx) => {
+          const agent = await tx.agent.findFirst({
+            where: { id: input.agentId, tenantId, ...(projectId ? { projectId } : {}) },
+            select: {
+              id: true,
+              projectId: true,
+              activeVersionId: true,
+              status: true,
             },
-            select: { id: true, status: true },
           });
-          if (existing) {
-            return { runId: existing.id, status: existing.status, deduplicated: true };
+          if (!agent) throw new NotFoundError('Agent 不存在');
+
+          const versionId = input.versionId ?? agent.activeVersionId;
+          if (!versionId) {
+            throw new AppError(
+              'AGENT_NOT_PUBLISHED',
+              '该 Agent 还没有已发布的版本，请先发布一个版本',
+              409,
+            );
+          }
+
+          const version = await tx.agentVersion.findFirst({
+            where: { id: versionId, agentId: agent.id },
+            select: { id: true },
+          });
+          if (!version) throw new NotFoundError('指定的版本不存在');
+
+          // 幂等：同 key 直接返回已有 run
+          if (input.idempotencyKey) {
+            const existing = await tx.run.findFirst({
+              where: {
+                tenantId,
+                idempotencyKey: input.idempotencyKey,
+                ...(projectId ? { projectId } : {}),
+              },
+              select: { id: true, status: true },
+            });
+            if (existing) {
+              return { runId: existing.id, status: existing.status, deduplicated: true };
+            }
+          }
+
+          const run = await tx.run.create({
+            data: {
+              tenantId,
+              projectId: agent.projectId,
+              agentId: agent.id,
+              agentVersionId: version.id,
+              ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+              status: 'QUEUED',
+              input: input.input as never,
+            },
+            select: { id: true },
+          });
+
+          return { runId: run.id, status: 'QUEUED', deduplicated: false };
+        });
+
+        // 入队在事务外：事务回滚时不该有任务发出
+        if (!result.deduplicated) {
+          try {
+            await getQueue(QUEUE_NAMES.AGENT_RUN).add(
+              'run',
+              {
+                runId: result.runId,
+                tenantId,
+                quotaHoldTokens: hold.tokens,
+                quotaHoldKey: hold.key,
+              },
+              { jobId: `run_${result.runId}` },
+            );
+            handedOff = hold.tokens > 0;
+          } catch (error) {
+            // ⚠️ 入队失败必须把 run 标记为 FAILED。
+            //
+            // 数据库记录已提交（状态 QUEUED），但任务没进队列 ——
+            // 如果不处理，这个 run 会**永远停在 QUEUED**：
+            // 没有 worker 会捡它，用户看到"排队中"一直转，
+            // 排查时也找不到任何错误（因为 API 返回的是 202 成功）。
+            //
+            // 用 withTenant 更新（run 表有 RLS），失败也不掩盖原始错误。
+            await withTenant(tenantId, async (tx) => {
+              await tx.run.update({
+                where: { id: result.runId },
+                data: {
+                  status: 'FAILED',
+                  errorCode: 'QUEUE_UNAVAILABLE',
+                  errorMessage: '任务投递失败（队列不可用）。请稍后重试。',
+                  endedAt: new Date(),
+                },
+              });
+            }).catch(() => undefined);
+
+            throw new AppError(
+              'QUEUE_UNAVAILABLE',
+              `运行已创建但任务投递失败：${error instanceof Error ? error.message : String(error)}`,
+              503,
+            );
           }
         }
 
-        const run = await tx.run.create({
-          data: {
-            tenantId,
-            projectId: agent.projectId,
-            agentId: agent.id,
-            agentVersionId: version.id,
-            ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-            status: 'QUEUED',
-            input: input.input as never,
-          },
-          select: { id: true },
-        });
-
-        return { runId: run.id, status: 'QUEUED', deduplicated: false };
-      });
-
-      // 入队在事务外：事务回滚时不该有任务发出
-      if (!result.deduplicated) {
-        try {
-          await getQueue(QUEUE_NAMES.AGENT_RUN).add(
-            'run',
-            { runId: result.runId, tenantId },
-            { jobId: `run_${result.runId}` },
-          );
-        } catch (error) {
-          // ⚠️ 入队失败必须把 run 标记为 FAILED。
-          //
-          // 数据库记录已提交（状态 QUEUED），但任务没进队列 ——
-          // 如果不处理，这个 run 会**永远停在 QUEUED**：
-          // 没有 worker 会捡它，用户看到"排队中"一直转，
-          // 排查时也找不到任何错误（因为 API 返回的是 202 成功）。
-          //
-          // 用 withTenant 更新（run 表有 RLS），失败也不掩盖原始错误。
-          await withTenant(tenantId, async (tx) => {
-            await tx.run.update({
-              where: { id: result.runId },
-              data: {
-                status: 'FAILED',
-                errorCode: 'QUEUE_UNAVAILABLE',
-                errorMessage: '任务投递失败（队列不可用）。请稍后重试。',
-                endedAt: new Date(),
-              },
-            });
-          }).catch(() => undefined);
-
-          throw new AppError(
-            'QUEUE_UNAVAILABLE',
-            `运行已创建但任务投递失败：${error instanceof Error ? error.message : String(error)}`,
-            503,
-          );
-        }
+        return reply.status(result.deduplicated ? 200 : 202).send(result);
+      } finally {
+        if (!handedOff) await hold.release();
       }
-
-      return reply.status(result.deduplicated ? 200 : 202).send(result);
     },
   );
 

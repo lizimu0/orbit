@@ -809,6 +809,140 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 
+  router.patch(
+    '/admin/tenants/:tenantId/subscription',
+    {
+      preHandler: platformAdminGuards,
+      schema: {
+        tags: ['admin'],
+        summary: '修改租户订阅档位',
+        description:
+          '这是运营改套餐的入口。用户自助购买仍要等 Stripe。\n\n' +
+          '不传 status 时：付费档位写成 ACTIVE（否则月租不会收），FREE 保持原状态。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: z.object({ tenantId: z.string().min(1) }),
+        body: z.object({
+          planTier: planTierSchema,
+          status: z.enum(['TRIALING', 'ACTIVE', 'PAST_DUE', 'CANCELED', 'INCOMPLETE']).optional(),
+        }),
+        response: {
+          200: z.object({
+            tenantId: z.string(),
+            planTier: z.string(),
+            status: z.string(),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const { tenantId } = request.params;
+      const { planTier } = request.body;
+      const adminId = requireAdminUserId(request);
+      const status = request.body.status ?? (planTier === 'FREE' ? undefined : 'ACTIVE');
+
+      return withBypass(async (tx) => {
+        const before = await tx.subscription.findUnique({
+          where: { tenantId },
+          select: { planTier: true, status: true },
+        });
+        if (!before) throw new NotFoundError('订阅不存在');
+        const nextStatus = status ?? before.status;
+        const updated = await tx.subscription.update({
+          where: { tenantId },
+          data: { planTier, status: nextStatus },
+          select: { planTier: true, status: true },
+        });
+        await tx.tenant.update({
+          where: { id: tenantId },
+          data: { planTier },
+        });
+        const actorEmail = await loadActorEmail(tx, adminId);
+        await tx.platformAuditLog.create({
+          data: {
+            actorUserId: adminId,
+            actorEmail,
+            action: 'platform.subscription.updated',
+            resourceType: 'subscription',
+            resourceId: tenantId,
+            targetTenantId: tenantId,
+            before: { planTier: before.planTier, status: before.status } as never,
+            after: { planTier: updated.planTier, status: updated.status } as never,
+            ip: request.ip,
+          },
+        });
+        return { tenantId, planTier: updated.planTier, status: updated.status };
+      });
+    },
+  );
+
+  router.post(
+    '/admin/invoices/:invoiceId/pay',
+    {
+      preHandler: platformAdminGuards,
+      schema: {
+        tags: ['admin'],
+        summary: '把账单标成已支付',
+        description:
+          '线下收款后的入账。不接 Stripe 时，这是唯一能把 OPEN 变成 PAID 的入口。VOID 不能标已支付。',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        params: z.object({ invoiceId: z.string().min(1) }),
+        response: {
+          200: z.object({
+            id: z.string(),
+            status: z.string(),
+            paidAt: z.string().datetime().nullable(),
+          }),
+        },
+      },
+    },
+    async (request) => {
+      const { invoiceId } = request.params;
+      const adminId = requireAdminUserId(request);
+      return withBypass(async (tx) => {
+        const before = await tx.invoice.findUnique({
+          where: { id: invoiceId },
+          select: { id: true, tenantId: true, status: true, paidAt: true, number: true },
+        });
+        if (!before) throw new NotFoundError('账单不存在');
+        if (before.status === 'VOID') {
+          throw new AppError('INVOICE_VOID', '作废账单不能标成已支付', 409);
+        }
+        if (before.status === 'PAID') {
+          return {
+            id: before.id,
+            status: before.status,
+            paidAt: before.paidAt?.toISOString() ?? null,
+          };
+        }
+        const paidAt = new Date();
+        const updated = await tx.invoice.update({
+          where: { id: invoiceId },
+          data: { status: 'PAID', paidAt },
+          select: { id: true, status: true, paidAt: true },
+        });
+        const actorEmail = await loadActorEmail(tx, adminId);
+        await tx.platformAuditLog.create({
+          data: {
+            actorUserId: adminId,
+            actorEmail,
+            action: 'platform.invoice.paid',
+            resourceType: 'invoice',
+            resourceId: invoiceId,
+            targetTenantId: before.tenantId,
+            before: { status: before.status, number: before.number } as never,
+            after: { status: 'PAID', paidAt: paidAt.toISOString() } as never,
+            ip: request.ip,
+          },
+        });
+        return {
+          id: updated.id,
+          status: updated.status,
+          paidAt: updated.paidAt?.toISOString() ?? null,
+        };
+      });
+    },
+  );
+
   // =========================================================================
   // 用户管理
   // =========================================================================

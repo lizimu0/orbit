@@ -1,3 +1,4 @@
+import { waitForRedisReady } from '@orbit/config';
 import { Redis } from 'ioredis';
 import { env } from './env.js';
 import { logger } from './logger.js';
@@ -40,6 +41,22 @@ export function getRedis(): Redis {
 export async function pingRedis(timeoutMs = 2_000): Promise<boolean> {
   const redis = getRedis();
   try {
+    /**
+     * ⚠️ **必须等到连接真正 ready，不能只调 connect()。**
+     *
+     *   `connect()` 只是**发起**建连：它返回的 Promise 在 ready 时才 resolve，
+     *   而 `enableOfflineQueue: false` 下 ioredis 的放行判据是
+     *   `status === 'ready'` 且 stream 可写 —— 仍是 `connecting` 时命令立刻被拒。
+     *
+     *   实测（分两步才发现）：
+     *     · 原始版本直接 ping   → 冷启动第一次探针 503，300ms 后 200
+     *     · 只加 connect()      → 仍可能撞上 connecting 窗口
+     *
+     *   对 K8s readiness 来说这是新 Pod 白经历一轮"未就绪"；
+     *   Redis 抖动断连后，下一次探针又会假失败一次。
+     */
+    await waitForRedisReady(redis, timeoutMs);
+
     const ping = redis.ping();
     const result = await Promise.race([
       ping,

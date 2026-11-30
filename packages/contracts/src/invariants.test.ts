@@ -410,4 +410,183 @@ describe('B2. 每条不变量都能抓到植入的违规', () => {
     );
     expect(v.length).toBeGreaterThan(0);
   });
+
+  // -------------------------------------------------------------------------
+  // 运行时配置：两条都是 2026-11-29 首次 `pnpm dev` 全链路验证时实测到的
+  // -------------------------------------------------------------------------
+
+  it('存储目录用 process.cwd() 拼 .data → 报', () => {
+    /**
+     * api 与 worker 各写一份一字不差的表达式，读代码时怎么都觉得是同一个目录。
+     * 实际 pnpm dev 下 cwd 是 apps/api 与 apps/worker —— 上传成功、入库必失败。
+     */
+    const broken = `
+      function storageBaseDir(): string {
+        return process.env.STORAGE_DIR ?? join(process.cwd(), '.data', 'storage');
+      }
+    `;
+    const v = violationsOf(
+      '对象存储目录不能用 process.cwd() 解析',
+      'apps/api/src/lib/storage.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+  });
+
+  it('存储目录用 resolveStorageDir → 不报', () => {
+    const ok = `
+      function storageBaseDir(): string {
+        return resolveStorageDir(import.meta.url);
+      }
+    `;
+    const v = violationsOf(
+      '对象存储目录不能用 process.cwd() 解析',
+      'apps/api/src/lib/storage.ts',
+      ok,
+    );
+    expect(v.length).toBe(0);
+  });
+
+  it('process.cwd() 与存储无关（例如只是日志）→ 不报', () => {
+    const ok = `
+      logger.info({ cwd: process.cwd() }, '启动');
+    `;
+    const v = violationsOf(
+      '对象存储目录不能用 process.cwd() 解析',
+      'apps/api/src/lib/storage.ts',
+      ok,
+    );
+    expect(v.length).toBe(0);
+  });
+
+  it('存储目录自己拼、没走 resolveStorageDir → 报', () => {
+    const broken = `
+      const baseDir = join(__dirname, '..', '..', '..', '.data', 'storage');
+    `;
+    const v = violationsOf(
+      'api 与 worker 必须共用 resolveStorageDir',
+      'apps/worker/src/processors/document-ingest.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+  });
+
+  it('**把 import.meta.url 传给 resolveStorageDir** → 也报（第一版错误）', () => {
+    /**
+     * 实测：`apps/api/src/lib` 上溯 3 层是 `apps/`，`apps/worker/src/processors`
+     * 上溯 3 层也是 `apps/` —— 碰巧对齐，所以链路能跑通，
+     * 但目录位置错了，且换个目录深度就会再次错位。
+     */
+    const broken = `
+      function storageBaseDir(): string {
+        return resolveStorageDir(import.meta.url);
+      }
+    `;
+    const v = violationsOf(
+      'api 与 worker 必须共用 resolveStorageDir',
+      'apps/api/src/lib/storage.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+  });
+
+  it('零参数调用 resolveStorageDir → 不报', () => {
+    const ok = `
+      function storageBaseDir(): string {
+        return resolveStorageDir();
+      }
+    `;
+    const v = violationsOf(
+      'api 与 worker 必须共用 resolveStorageDir',
+      'apps/api/src/lib/storage.ts',
+      ok,
+    );
+    expect(v.length).toBe(0);
+  });
+
+  it('lazyConnect 但没有 connect() → 报', () => {
+    /**
+     * 实测：进程起来后第一次 /readyz 必然 503，第二次才 200。
+     * 原因是 lazyConnect + enableOfflineQueue:false 时，连接就绪前的命令立即抛错。
+     */
+    const broken = `
+      client = new Redis(env.REDIS_URL, {
+        lazyConnect: true,
+        enableOfflineQueue: false,
+      });
+      return client;
+    `;
+    const v = violationsOf(
+      'lazyConnect + 关离线队列必须显式 connect',
+      'apps/api/src/lib/redis.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+  });
+
+  it('lazyConnect 且构造后立刻 connect() → 不报', () => {
+    const ok = `
+      client = new Redis(env.REDIS_URL, {
+        lazyConnect: true,
+        enableOfflineQueue: false,
+      });
+      client.connect().catch(() => undefined);
+      if (client.status !== 'ready') throw new Error('not ready');
+      return client;
+    `;
+    const v = violationsOf(
+      'lazyConnect + 关离线队列必须显式 connect',
+      'apps/api/src/lib/redis.ts',
+      ok,
+    );
+    expect(v.length).toBe(0);
+  });
+
+  it('**只 connect() 但不等 ready** → 也要报（第一版修复不够）', () => {
+    /**
+     * 这是实测第二步才发现的：加了 connect() 之后
+     * 「释放配额预扣」依旧失败，因为 connect() 只"发起"建连，
+     * 而 enableOfflineQueue:false 要求 status=ready 才放行命令。
+     */
+    const broken = `
+      client = new Redis(env.REDIS_URL, {
+        lazyConnect: true,
+        enableOfflineQueue: false,
+      });
+      client.connect().catch(() => undefined);
+      await client.eval(lua, 1, key, value);
+    `;
+    const v = violationsOf(
+      'lazyConnect + 关离线队列必须显式 connect',
+      'apps/worker/src/quota-hold.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+  });
+
+  it('connect() 写在构造之前（此时客户端还不存在）→ 报', () => {
+    const broken = `
+      const early = pool.connect().catch(() => undefined);
+      client = new Redis(url, { lazyConnect: true, enableOfflineQueue: false });
+    `;
+    const v = violationsOf(
+      'lazyConnect + 关离线队列必须显式 connect',
+      'apps/api/src/lib/redis.ts',
+      broken,
+    );
+    expect(v.length).toBeGreaterThan(0);
+  });
+
+  it('没有 lazyConnect 的文件不参与这条规则 → 不报', () => {
+    const ok = `
+      const client = new Redis(url);
+      await client.ping();
+    `;
+    const v = violationsOf(
+      'lazyConnect + 关离线队列必须显式 connect',
+      'apps/api/src/lib/redis.ts',
+      ok,
+    );
+    expect(v.length).toBe(0);
+  });
 });

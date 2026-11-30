@@ -6,11 +6,14 @@ import { listUserTenants, pickDefaultTenant, type UserTenantSummary } from '../.
 import {
   type AccessTokenClaims,
   signAccessToken,
+  signPurposeToken,
   signRefreshToken,
   verifyAccessToken,
+  verifyPurposeToken,
   verifyRefreshToken,
 } from '../../lib/jwt.js';
 import { logger } from '../../lib/logger.js';
+import { sendMail } from '../../lib/mail.js';
 import { hashPassword, needsRehash, verifyPassword } from '../../lib/password.js';
 import type { MembershipRoleName } from '../../lib/roles.js';
 import { slugify, withRandomSuffix } from '../../lib/slug.js';
@@ -459,6 +462,36 @@ export async function refresh(token: string, meta: AuthMeta): Promise<RefreshRes
    *   不存在"撤销了但没有新会话"的中间态。
    */
   const rotated = await prisma.$transaction(async (tx) => {
+    /**
+     * ⚠️ **必须显式设置租户上下文（P1）。**
+     *
+     *   这里用的是**裸 `prisma.$transaction`**，不是 `withTenant()` ——
+     *   所以 `app.current_tenant` 从未被设置。
+     *
+     *   `sessions` 是全局表不设 RLS（靠不可猜的 token_hash 访问），
+     *   抢占旧会话没问题；但紧接着 `loadTenantMembershipWithTx` 要读
+     *   **`memberships` 与 `tenants`** —— 这两张表是 FORCE ROW LEVEL SECURITY：
+     *
+     *     USING (app.rls_bypass() OR tenant_id = app.current_tenant_id())
+     *
+     *   GUC 为空时 `app.current_tenant_id()` 返回 NULL，任何行都不匹配 →
+     *   membership 查出 null → `tenant` 变量保持 null →
+     *   新签发的 access token **不带 tenantId**。
+     *
+     *   实际后果：每次刷新令牌后，前端拿到 tenant=null，被引导"重新选择工作区"，
+     *   而用户明明还在原租户里。刷新频率是 15 分钟一次，所以这等于
+     *   **每隔 15 分钟就掉一次租户上下文**。
+     *
+     *   更隐蔽的是：因为用的是 owner 连接（`DATABASE_URL`）时 RLS 不生效，
+     *   本地开发和单测里一切正常 —— 只有生产用的 `orbit_app` 才复现。
+     *
+     *   顺序同理：先清 bypass 再设 tenant，理由见 `withTenant()` 的注释。
+     */
+    if (session.tenantId) {
+      await tx.$queryRaw`SELECT set_config('app.bypass_rls', 'off', true)`;
+      await tx.$queryRaw`SELECT set_config('app.current_tenant', ${session.tenantId}, true)`;
+    }
+
     const claimed = await tx.session.updateMany({
       where: {
         id: session.id,
@@ -620,6 +653,111 @@ export async function me(userId: string, activeTenantId?: string): Promise<MeRes
     })),
     activeTenantId: active,
   };
+}
+
+export async function sendVerificationEmail(userId: string, email: string): Promise<void> {
+  const token = await signPurposeToken({
+    userId,
+    email,
+    purpose: 'verify-email',
+    ttl: '24h',
+  });
+  const link = `${env.APP_URL}/verify-email?token=${encodeURIComponent(token)}`;
+  await sendMail({
+    to: email,
+    subject: '验证你的 Orbit 邮箱',
+    text: `打开下面的链接完成验证（24 小时内有效）：\n${link}\n`,
+  });
+}
+
+export async function verifyEmail(token: string): Promise<void> {
+  const claims = await verifyPurposeToken(token, 'verify-email');
+  const user = await prisma.user.findUnique({
+    where: { id: claims.userId },
+    select: { id: true, email: true },
+  });
+  if (!user || user.email.toLowerCase() !== claims.email.toLowerCase()) {
+    throw new UnauthorizedError('链接无效', { reason: 'verify_user_mismatch' });
+  }
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { emailVerifiedAt: new Date() },
+  });
+}
+
+/** 无论邮箱是否存在都返回成功，避免用这个接口枚举账号。 */
+export async function requestPasswordReset(email: string): Promise<void> {
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true, email: true },
+  });
+  if (!user) return;
+  const token = await signPurposeToken({
+    userId: user.id,
+    email: user.email,
+    purpose: 'reset-password',
+    ttl: '1h',
+  });
+  const link = `${env.APP_URL}/reset-password?token=${encodeURIComponent(token)}`;
+  await sendMail({
+    to: user.email,
+    subject: '重置 Orbit 密码',
+    text: `打开下面的链接设置新密码（1 小时内有效）：\n${link}\n如果你没有请求重置，忽略这封邮件。\n`,
+  });
+}
+
+export async function resetPassword(token: string, password: string): Promise<void> {
+  const claims = await verifyPurposeToken(token, 'reset-password');
+  const user = await prisma.user.findUnique({
+    where: { id: claims.userId },
+    select: { id: true, email: true, passwordChangedAt: true },
+  });
+  if (!user || user.email.toLowerCase() !== claims.email.toLowerCase()) {
+    throw new UnauthorizedError('链接无效', { reason: 'reset_user_mismatch' });
+  }
+
+  /**
+   * ⚠️ **一次性：改密之后，之前签发的链接一律失效（P1）。**
+   *
+   *   重置链接是无状态 JWT，本身无法"标记已用"。但它带 `iat`，
+   *   而 `users.passwordChangedAt` 记录了最近一次改密时刻 ——
+   *   于是「早于上次改密时刻签发的链接」可以精确拒绝。
+   *
+   *   早期没有这道判断，实际后果：
+   *     · 用户改完密码后，同一封邮件里的链接**仍然可用**，
+   *       攻击者只要在 1 小时有效期内拿到一次链接，就能在受害者改密后
+   *       再改一次，重新夺回账号
+   *     · 用户点两次「重置」会收到两封邮件，两封都有效 ——
+   *       "改密后其他链接应失效"这个最基本的预期不成立
+   *
+   *   时间比较留 1 秒容差：`setIssuedAt()` 只保留到秒，
+   *   而 `passwordChangedAt` 是毫秒精度。若改密与签发发生在同一秒内，
+   *   严格比较会把**合法的新链接**误判为旧链接。
+   */
+  if (user.passwordChangedAt) {
+    const issuedMs = claims.issuedAt.getTime();
+    const changedMs = user.passwordChangedAt.getTime();
+    if (issuedMs < changedMs - 1000) {
+      throw new UnauthorizedError('链接已失效（密码已被修改），请重新申请', {
+        reason: 'reset_token_consumed',
+      });
+    }
+  }
+
+  const passwordHash = await hashPassword(password);
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      passwordHash,
+      emailVerifiedAt: new Date(),
+      /**
+       * 写入改密时刻 —— 下一次校验据此让**所有旧链接**失效。
+       * 注意这不是"用掉"token，而是"作废此前签发的全部 token"。
+       */
+      passwordChangedAt: new Date(),
+    },
+  });
+  await revokeAllSessions(user.id);
 }
 
 /** 类型守卫：Prisma 唯一约束冲突（供路由层把 slug 冲突转成 409） */

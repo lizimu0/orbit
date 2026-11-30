@@ -139,9 +139,16 @@ export const invitationRoutes: FastifyPluginAsync = async (app) => {
 
       const user = await prisma.user.findUnique({
         where: { id: userId },
-        select: { id: true, email: true, name: true },
+        select: { id: true, email: true, name: true, emailVerifiedAt: true },
       });
       if (!user) throw new AppError('UNAUTHORIZED', '用户不存在', 401);
+      if (!user.emailVerifiedAt) {
+        throw new AppError(
+          'EMAIL_NOT_VERIFIED',
+          '接受邀请前需要先验证邮箱。请查收验证邮件，或登录后重新发送。',
+          403,
+        );
+      }
 
       const invitation = await withBypass((tx) =>
         tx.invitation.findUnique({

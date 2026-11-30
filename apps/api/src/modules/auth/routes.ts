@@ -1,3 +1,4 @@
+import { emailSchema, passwordSchema } from '@orbit/contracts';
 import { prisma, withBypass } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
@@ -70,6 +71,8 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         refreshExpiresIn: result.tokens.refreshExpiresIn,
       });
       if (result.tenant) setTenantCookie(reply, result.tenant.id);
+
+      void authService.sendVerificationEmail(result.user.id, result.user.email);
 
       return reply.status(201).send({
         accessToken: result.accessToken,
@@ -335,6 +338,81 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       // 响应 schema 是 z.null()，Fastify 的 zod serializer 要求显式传 null
       // （直接 send() 无参会触发「Expected 1 arguments, but got 0」）。
       return reply.status(204).send(null);
+    },
+  );
+
+  router.post(
+    '/auth/verify-email',
+    {
+      schema: {
+        tags: ['auth'],
+        summary: '验证邮箱',
+        body: z.object({ token: z.string().min(1) }),
+        response: { 200: z.object({ verified: z.literal(true) }) },
+      },
+    },
+    async (request) => {
+      await authService.verifyEmail(request.body.token);
+      return { verified: true as const };
+    },
+  );
+
+  router.post(
+    '/auth/resend-verification',
+    {
+      preHandler: authenticate,
+      schema: {
+        tags: ['auth'],
+        summary: '重发验证邮件',
+        security: [{ bearerAuth: [] }, { cookieAuth: [] }],
+        response: { 200: z.object({ sent: z.literal(true) }) },
+      },
+    },
+    async (request) => {
+      const userId = requireUserId(request);
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, email: true, emailVerifiedAt: true },
+      });
+      if (!user) throw new UnauthorizedError('用户不存在');
+      if (!user.emailVerifiedAt) {
+        await authService.sendVerificationEmail(user.id, user.email);
+      }
+      return { sent: true as const };
+    },
+  );
+
+  router.post(
+    '/auth/forgot-password',
+    {
+      schema: {
+        tags: ['auth'],
+        summary: '请求重置密码',
+        description: '无论邮箱是否存在都返回成功，避免枚举账号。',
+        body: z.object({ email: emailSchema }),
+        response: { 200: z.object({ sent: z.literal(true) }) },
+      },
+      config: { rateLimit: { max: 5, timeWindow: '10 minutes' } },
+    },
+    async (request) => {
+      await authService.requestPasswordReset(request.body.email);
+      return { sent: true as const };
+    },
+  );
+
+  router.post(
+    '/auth/reset-password',
+    {
+      schema: {
+        tags: ['auth'],
+        summary: '用邮件链接设置新密码',
+        body: z.object({ token: z.string().min(1), password: passwordSchema }),
+        response: { 200: z.object({ reset: z.literal(true) }) },
+      },
+    },
+    async (request) => {
+      await authService.resetPassword(request.body.token, request.body.password);
+      return { reset: true as const };
     },
   );
 

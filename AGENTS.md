@@ -80,7 +80,7 @@ $c=[System.IO.File]::ReadAllText($f); if($c.Contains([char]0xFFFD)){"DAMAGED"}el
 apps/
   api/       Fastify 服务（REST + SSE），47 个路由
   worker/    BullMQ 消费者（5 个队列）
-  web/       Next.js（21 个页面：租户端 15 + 管理端 6）
+  web/       Next.js（24 个页面：租户端 18 + 管理端 6）
 
 packages/
   config/    环境变量校验 + 常量（含 PLATFORM_EMBEDDING_DIMENSIONS）
@@ -152,10 +152,10 @@ pnpm --filter @orbit/db run sql:apply   # ← 不能省
 ## 四、验证命令
 
 ```bash
-pnpm test              # 1021 个单元测试
+pnpm test              # 1067 个单元测试
 pnpm typecheck         # 12 个包
 pnpm lint              # 只读，exit 0
-pnpm check:invariants  # 跨文件不变量（11 条规则）
+pnpm check:invariants  # 跨文件不变量（14 条规则）
 pnpm build             # 4 个产物
 pnpm verify:browser    # 32 项真实 Chrome E2E
 pnpm smoke             # 部署后自助验证（20 项）
