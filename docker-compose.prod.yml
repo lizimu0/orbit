@@ -67,6 +67,13 @@ x-app-env: &app-env
   SMTP_USER: ${SMTP_USER:-}
   SMTP_PASSWORD: ${SMTP_PASSWORD:-}
   SMTP_FROM: ${SMTP_FROM:-no-reply@orbit.local}
+  # 隐式 TLS（SMTPS）。默认 false，靠端口推断（465 → 隐式 TLS，其余走 STARTTLS）。
+  # ⚠️ 为什么必须显式注入（第六次复审 P2）：
+  #   发送器只在 port===465 时自动判定隐式 TLS。有些服务商在
+  #   **非 465 的自定义端口**上只提供隐式 TLS（不给 STARTTLS）——
+  #   此时没有这个开关就**没有任何办法**开启加密，
+  #   而发送器对非回环地址会拒绝明文发送 → 邮件功能直接不可用。
+  SMTP_SECURE: ${SMTP_SECURE:-false}
   LOG_LEVEL: ${LOG_LEVEL:-info}
   BILLING_MODE: ${BILLING_MODE:-mock}
   RATE_LIMIT_GLOBAL_PER_MIN: ${RATE_LIMIT_GLOBAL_PER_MIN:-600}

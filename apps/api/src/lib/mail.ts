@@ -31,11 +31,33 @@ const logBodyInDev = process.env.MAIL_LOG_BODY === '1' && env.NODE_ENV !== 'prod
 /** TLS 握手 + SMTP 往返的总超时。比纯明文宽松，握手本身就要若干往返。 */
 const SMTP_TIMEOUT_MS = 10_000;
 
+/**
+ * 发送结果。
+ *
+ * ⚠️ **失败必须能被调用方看到（第六次复审 P2）。**
+ *
+ *   早期 `sendMail` 捕获异常后只打日志、**不抛出也不返回结果**，
+ *   于是 `requestPasswordReset` 无论如何都返回 `{ sent: true }`。
+ *
+ *   后果：SMTP 配置错误 / 网络不通 / 被服务商拒信时，
+ *   用户看到"已发送"，实际什么都没收到 ——
+ *   然后一直等一封永远不会来的邮件，也不会去检查垃圾箱之外的问题。
+ *   客服拿到的信息同样是"系统说发出去了"，排查从错误前提出发。
+ *
+ *   现在返回结构化结果，由调用方决定对外怎么表达
+ *   （找回密码接口**不能**因此暴露"该邮箱是否存在"，见那里的说明）。
+ */
+export interface SendMailResult {
+  ok: boolean;
+  /** 失败原因（仅用于日志/内部接口，不要直接透给终端用户） */
+  error?: string;
+}
+
 export async function sendMail(input: {
   to: string;
   subject: string;
   text: string;
-}): Promise<void> {
+}): Promise<SendMailResult> {
   const from = env.SMTP_FROM;
   try {
     await smtpSend({
@@ -48,10 +70,12 @@ export async function sendMail(input: {
       subject: input.subject,
       text: input.text,
     });
+    return { ok: true };
   } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
     logger.warn(
       {
-        err: error instanceof Error ? error.message : String(error),
+        err: reason,
         to: input.to,
         subject: input.subject,
         // ⚠️ 绝不无条件记录 text：里面含一次性凭据（重置/验证链接）
@@ -62,6 +86,7 @@ export async function sendMail(input: {
         : '邮件发送失败（正文含凭据，不落日志）。本地调试请看 Mailpit http://localhost:8025，' +
             '或临时设置 MAIL_LOG_BODY=1（生产环境该开关无效）',
     );
+    return { ok: false, error: reason };
   }
 }
 

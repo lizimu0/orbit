@@ -249,21 +249,60 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
        *     · 额度本就很紧的租户，拒绝一个 run 反而可能让自己后续无法发起新运行
        *     · 更别扭的是：**拒绝审批竟然可能返回 402**（用户完全无法理解）
        *
-       *   现在改成惰性预扣：`ensureHold()` 在分支确定需要入队时才真正占额度
-       *   （在事务内、写状态之前调用，保证 402 时事务回滚）。
+       *   现在改成惰性预扣：`ensureHold()` 在分支确定需要入队时才真正占额度。
        *   未调用则 finally 里释放为 noop，不会留下任何 Redis 键。
+       *
+       * ⚠️ **预扣必须在事务**外**执行（第六次复审 P1）。**
+       *
+       *   `holdQuota` 内部会 `assertQuota` → `getUsageSnapshot`，
+       *   那是一次**独立的数据库查询** —— 它需要**另一条连接**。
+       *
+       *   而 `withTenant` 已经开了一个事务并持有 `SELECT ... FOR UPDATE` 行锁。
+       *   单连接池（`connection_limit=1`，或连接池被打满）时：
+       *
+       *     事务占着唯一连接 → holdQuota 排队等连接 → 互相等到超时
+       *
+       *   实测：单连接夹具里续跑必定失败（P2028 / 连接超时）。
+       *   生产上连接池紧张时也会表现为"审批偶发 500"。
+       *
+       *   修复：**先在事务外做只读预检**（判断这个 run 是否真的需要续跑），
+       *   需要才预扣；然后再进事务加锁、二次校验、写状态。
+       *
+       *   为什么可以做两次读：
+       *     · 第一次（事务外）只决定"要不要预扣"，不参与正确性判断
+       *     · 第二次（锁内）才是权威 —— 状态可能已变，
+       *       那里仍会走幂等/过期分支，且预扣在 finally 里会释放
+       *   多一次主键查询的代价，换来"事务内绝不申请第二条连接"。
        */
+      /**
+       * 事务外的只读预检：只在"确实要续跑"时才预扣。
+       *
+       * 判定条件与事务内的权威分支保持一致：
+       *   状态是 AWAITING_APPROVAL + 决策是 approve + 快照里有 nextNodeId
+       * （即不是"审批即终点"、也不是 reject）。
+       */
+      const precheck = await withTenant(tenantId, async (tx) => {
+        const row = await tx.run.findFirst({
+          where: { id: runId, tenantId },
+          select: { status: true, output: true },
+        });
+        if (!row) return { needsHold: false };
+        if (row.status !== 'AWAITING_APPROVAL') return { needsHold: false };
+        if (decision !== 'approve') return { needsHold: false };
+        const snap = readSnapshot(row.output);
+        return { needsHold: Boolean(snap?.nextNodeId) };
+      });
+
       let approvalHold: Awaited<ReturnType<typeof holdQuota>> | null = null;
-      const ensureHold = async (): Promise<Awaited<ReturnType<typeof holdQuota>>> => {
+      if (precheck.needsHold) {
         /**
          * ⚠️ `checkRunCount: false`：续跑不新建 run，不该占 `runsPerMonth`。
-         *    见下方调用点处的详细说明。
+         *   见下方调用点处的详细说明。
          */
-        approvalHold ??= await holdQuota(tenantId, RUN_ESTIMATED_TOKENS, undefined, {
+        approvalHold = await holdQuota(tenantId, RUN_ESTIMATED_TOKENS, undefined, {
           checkRunCount: false,
         });
-        return approvalHold;
-      };
+      }
 
       let approvalCommitted = false;
       try {
@@ -292,6 +331,8 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
               agentVersionId: true,
               // 独立列，不会被 worker 的 output 覆盖影响（见下方 approvalSeq 说明）
               approvalSeq: true,
+              /** 用于识别"审批已通过、仅入队失败"的可重试状态 */
+              errorCode: true,
             },
           });
           if (!run) throw new NotFoundError('运行不存在');
@@ -348,6 +389,64 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
               409,
               { approvalSeq: run.approvalSeq, expectedApprovalSeq },
             );
+          }
+
+          /**
+           * ⚠️ **入队失败后的重试必须能真的重试（第六次复审 P1）。**
+           *
+           *   首次 approve 走到入队时队列不可用：
+           *     · 事务已提交 → run 被标成 `FAILED` + `errorCode = QUEUE_UNAVAILABLE`
+           *     · 接口返回 503，提示"请重试"
+           *
+           *   但原样重试时，状态已经不是 AWAITING_APPROVAL → 走到下面的幂等分支
+           *   → 原样返回 `FAILED` + `deduplicated: true`，**永远不会重新入队**。
+           *
+           *   用户看到"请重试"，重试得到"已失败"—— 队列恢复后这个 run 仍然死着。
+           *   而它其实只差一次入队：审批早已通过、下游节点一个都没跑。
+           *
+           *   修复：把 `FAILED + QUEUE_UNAVAILABLE` 识别为「审批已通过、只是没投递出去」，
+           *   允许本次重试**重新入队**（幂等地推进 approvalSeq 并重新置 QUEUED）。
+           *
+           *   安全边界：
+           *     · 只对这种特定 errorCode 放开 —— 真正的业务失败（APPROVAL_REJECTED 等）
+           *       仍然走幂等返回，不会被"重试"变成成功
+           *     · 仍然要 decision === 'approve'（reject 重试没意义）
+           *     · 重新入队用与首次相同的 jobId 规则（approvalSeq 不变 → 幂等）
+           */
+          const retryableEnqueueFailure =
+            run.status === 'FAILED' &&
+            run.errorCode === 'QUEUE_UNAVAILABLE' &&
+            decision === 'approve';
+
+          if (retryableEnqueueFailure) {
+            const retrySnapshot = readSnapshot(run.output);
+            const retryNextNodeId = retrySnapshot?.nextNodeId ?? null;
+            if (retryNextNodeId) {
+              /**
+               * 不推进 approvalSeq：这次重试针对的是**同一次审批**，
+               * jobId 必须与首次一致，BullMQ 才能把它当作同一条任务。
+               */
+              const retrySeq = run.approvalSeq;
+              await tx.run.update({
+                where: { id: runId },
+                data: {
+                  status: 'QUEUED',
+                  errorCode: null,
+                  errorMessage: null,
+                  endedAt: null,
+                  /** 清掉可能残留的 owner，让 worker 能认领 */
+                  claimedByJobId: null,
+                },
+              });
+              return {
+                runId,
+                status: 'QUEUED' as const,
+                deduplicated: false,
+                nextNodeId: retryNextNodeId,
+                approvalSeq: retrySeq,
+              };
+            }
+            // 没有续跑目标（理论上不该出现）：退回幂等 FAILED 更安全
           }
 
           // 幂等：已经不在「等待审批」状态说明处理过了
@@ -494,23 +593,22 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
           const approvalSeq = run.approvalSeq + 1;
 
           /**
-           * ⚠️ 只有走到这里才真正要续跑 —— 此刻才预扣额度（复审 P1）。
+           * ⚠️ 额度已在**事务外**预扣完毕（见 handler 开头的 precheck）。
            *
-           * 位置必须在下面的 `tx.run.update` **之前**：
-           * 额度不足时抛 402 → 事务回滚 → run 仍是 AWAITING_APPROVAL、
-           * approvalSeq 未推进，审批人升级套餐后可原样重试。
+           *   这里只断言"该有时真的有"，**不再**在事务内调用 holdQuota ——
+           *   那会申请第二条连接，单连接池下与行锁互相等死（第六次复审 P1）。
            *
-           * reject 与"审批即终点"两个分支都不会执行到这里，因此不预扣。
-           *
-           * ⚠️ **`checkRunCount: false`（复审 P1）。**
-           *   `runsPerMonth` 计的是"新建 run 的次数"。续跑是**同一个 run**
-           *   接着跑，数据库里不多出一行 —— 却会走同一个 holdQuota 路径。
-           *   不传 false 的后果：
-           *     · 次数已用尽的租户，连「批准自己早已创建好的挂起运行」都被 402
-           *     · 每续跑一次凭空扣一个名额，含 N 个审批节点的 Agent 扣 N 次
-           *   token 额度仍然要查（续跑确实消耗 token），只是不占运行次数。
+           *   若预检与服务端状态不一致（预检说不需要、实际需要），
+           *   说明状态在两次读之间变了。此时**宁可失败**也不要"没占额度就开始跑"：
+           *   放过去等于让一次 Agent 运行完全绕过配额。
            */
-          await ensureHold();
+          if (!approvalHold) {
+            throw new AppError(
+              'APPROVAL_STATE_CHANGED',
+              '运行状态在审批过程中发生变化，请刷新后重试',
+              409,
+            );
+          }
 
           await tx.run.update({
             where: { id: runId },

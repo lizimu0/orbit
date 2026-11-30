@@ -699,11 +699,40 @@ export async function requestPasswordReset(email: string): Promise<void> {
     ttl: '1h',
   });
   const link = `${env.APP_URL}/reset-password?token=${encodeURIComponent(token)}`;
-  await sendMail({
+  const result = await sendMail({
     to: user.email,
     subject: '重置 Orbit 密码',
     text: `打开下面的链接设置新密码（1 小时内有效）：\n${link}\n如果你没有请求重置，忽略这封邮件。\n`,
   });
+
+  /**
+   * ⚠️ **发送失败必须可观测，但不能变成账号枚举的信号（P2）。**
+   *
+   *   我第一版在这里抛 503，理由写的是"这个信号只对已注册邮箱出现，
+   *   没有新增泄露面"—— **实测被证伪**：
+   *
+   *     已注册 + 邮件失败 → 503 MAIL_DELIVERY_FAILED
+   *     未注册           → 200 {"sent":true}
+   *
+   *   两者一对比，**邮箱是否存在就被直接读出来了**。
+   *   而"查询某邮箱是否注册"正是这个接口最该防的事。
+   *
+   *   正确做法：**对外永远返回成功**（与未注册完全一致），
+   *   失败只落到**服务端日志与内部指标**上。
+   *   "邮件全挂"是运维级故障，应该由告警发现，
+   *   而不是把存在性信息泄露给调用者换取可见性。
+   *
+   *   ⚠️ 代价必须如实说明：用户在这种情况下仍然收不到邮件，
+   *   而接口说"已发送"。这是**有意的取舍** ——
+   *   泄露账号存在性比起"用户多试一次"，前者是可被批量利用的信息泄露。
+   *   补偿手段是运维侧告警（日志里 `mail_delivery_failed` 已带 to/subject）。
+   */
+  if (!result.ok) {
+    logger.error(
+      { to: user.email, reason: result.error, scope: 'password_reset' },
+      'mail_delivery_failed：重置邮件发送失败（对外仍返回成功，避免账号枚举）',
+    );
+  }
 }
 
 export async function resetPassword(token: string, password: string): Promise<void> {
@@ -752,76 +781,115 @@ export async function resetPassword(token: string, password: string): Promise<vo
    *
    *   取整后的判据：`floor(iat) < floor(changedAt)` 才拒绝。
    *   这样：
-   *     · 同一秒内签发/改密 → 秒数相同 → 通过（合法的新链接）
-   *     · 改密前一秒及更早 → 秒数更小 → 拒绝（已用/旧链接）
-   *   任何"早于改密时刻"的链接都不会因为容差而漏过。
+   * ⚠️ **必须用毫秒级的 `issuedAtMs`，不能用秒级 `iat`（第六次复审 P1）。**
+   *
+   *   JWT 规范的 `iat` 只到秒。上一版把两边都 `floor` 到秒再比较，
+   *   于是**同一秒内**"改密前 0.3s 签发"与"改密后 0.6s 签发"完全无法区分 ——
+   *   两者 `floor(iat)` 相同 → 旧链接被放行。
+   *
+   *   攻击者只要把"获取链接"与"受害者改密"卡在同一秒内即可绕过
+   *   （诱导受害者点重置、或自己触发一次改密）。
+   *
+   *   修复：`signPurposeToken` 额外写入毫秒级 `ts` 声明（受签名保护、不可伪造），
+   *   这里用它做严格比较：`issuedAtMs < passwordChangedAt` 即拒绝。
+   *   只有升级前签发的旧 token 退回到秒级（它们 1 小时内自然过期）。
    */
   if (user.passwordChangedAt) {
-    const issuedSecond = Math.floor(claims.issuedAt.getTime() / 1000);
-    const changedSecond = Math.floor(user.passwordChangedAt.getTime() / 1000);
-    if (issuedSecond < changedSecond) {
-      throw new UnauthorizedError('链接已失效（密码已被修改），请重新申请', {
-        reason: 'reset_token_consumed',
-      });
+    const hasMillisecondPrecision = claims.issuedAtMs !== claims.issuedAt.getTime();
+    if (hasMillisecondPrecision) {
+      // 精确比较：早于改密时刻 1 毫秒都算旧链接
+      if (claims.issuedAtMs < user.passwordChangedAt.getTime()) {
+        throw new UnauthorizedError('链接已失效（密码已被修改），请重新申请', {
+          reason: 'reset_token_consumed',
+        });
+      }
+    } else {
+      /**
+       * 兼容旧 token（无 `ts` 声明）：只能按秒比较。
+       * 放宽一整秒以覆盖"同一秒内签发后立即改密"的合法新链接 ——
+       * 这是**已知的**精度妥协，代价是旧 token 在这 1 秒窗口内可能漏过；
+       * 而旧 token 全部在 1 小时内自然过期，窗口不是永久的。
+       */
+      const issuedSecond = Math.floor(claims.issuedAtMs / 1000);
+      const changedSecond = Math.floor(user.passwordChangedAt.getTime() / 1000);
+      if (issuedSecond < changedSecond) {
+        throw new UnauthorizedError('链接已失效（密码已被修改），请重新申请', {
+          reason: 'reset_token_consumed',
+        });
+      }
     }
   }
 
   const passwordHash = await hashPassword(password);
 
   /**
-   * ⚠️ **校验与写入必须原子（复审 P1）。**
+   * ⚠️ **改密、写入时间戳、撤销全部会话必须原子（第六次复审 P1）。**
    *
-   *   上一版：先读 `passwordChangedAt` 校验 token 是否已失效，
-   *   再 `hashPassword`（argon2id，几十毫秒），最后才 `update` 写入新的
-   *   `passwordChangedAt`。**校验和消费之间隔着一次昂贵的哈希**。
+   *   上一版：`updateMany` 改密（CAS）→ 提交 → 再 `revokeAllSessions`。
+   *   两者分开提交，中间任何中断（进程崩溃、连接池耗尽、部署重启）留下：
    *
-   *   两个并发请求带同一个 token 同时到达：
-   *     A 读到 passwordChangedAt = null → 通过校验
-   *     B 读到 passwordChangedAt = null → 通过校验（A 还没写）
-   *     A 哈希完 → 写入（passwordChangedAt = T1）
-   *     B 哈希完 → 写入（passwordChangedAt = T2），**密码被 B 覆盖**
+   *     · 密码已改 ✓
+   *     · 会话未撤销 ✗  → **已签发的 access token 继续有效到过期**
    *
-   *   一次性就失效了：攻击者与被攻击者各设一次密码，谁最后写谁生效。
-   *   这不是理论问题 —— 用户双击提交、前端重试、邮件客户端预取链接
-   *   都会制造并发。
+   *   access token 15 分钟内有效。攻击者拿到受害者令牌后，
+   *   即便受害者"重置了密码"，那些令牌仍然能用 —— 改密本该立即踢掉所有会话。
    *
-   *   修复用条件更新（compare-and-swap）：把"校验时看到的
-   *   `passwordChangedAt` 值"作为 where 条件的一部分。
-   *     · 命中 1 行 → 本次抢到了，密码生效
-   *     · 命中 0 行 → 期间已被别的请求消费 → 拒绝，且**不改密码**
+   *   更隐蔽的是：这次重置本身可能由攻击者触发（他拿到了一次重置链接），
+   *   改密成功却没能踢掉受害者的会话，等于"改了密码但没夺回控制权"。
    *
-   *   `updateMany` 的 where 里可以写 `passwordChangedAt: null` 或具体时间，
-   *   这正是 Prisma 表达 CAS 的方式（`update({ where: { id } })` 做不到）。
+   *   现在放进同一个 `$transaction`：
+   *     · CAS 命中 → 撤销会话 → 一起提交
+   *     · CAS 未命中 → 抛错 → 整体回滚（密码也没改，会话也没动）
+   *
+   *   ⚠️ 顺序：先 CAS 改密（拿到"这一行确实由我消费"的证据），
+   *      再撤销会话。若反过来，撤销会发生在"确认能改密"之前 ——
+   *      一个已被消费的旧链接重放就能踢掉用户所有会话（拒绝服务）。
    */
   const expectedChangedAt = user.passwordChangedAt;
-  const applied = await prisma.user.updateMany({
-    where: {
-      id: user.id,
-      /**
-       * CAS：只有 `passwordChangedAt` 仍是"我们校验时看到的那个值"才写入。
-       * Prisma 对 null 用 `{ equals: null }` 之外的形式会类型报错，
-       * 这里直接写 null 表示 IS NULL。
-       */
-      passwordChangedAt: expectedChangedAt,
-    },
-    data: {
-      passwordHash,
-      emailVerifiedAt: new Date(),
-      /**
-       * 写入改密时刻 —— 下一次校验据此让**所有旧链接**失效。
-       * 注意这不是"用掉"token，而是"作废此前签发的全部 token"。
-       */
-      passwordChangedAt: new Date(),
-    },
+
+  const committed = await prisma.$transaction(async (tx) => {
+    const applied = await tx.user.updateMany({
+      where: {
+        id: user.id,
+        /**
+         * CAS：只有 `passwordChangedAt` 仍是"我们校验时看到的那个值"才写入。
+         * 这正是 Prisma 表达 CAS 的方式（`update({ where: { id } })` 做不到）。
+         */
+        passwordChangedAt: expectedChangedAt,
+      },
+      data: {
+        passwordHash,
+        emailVerifiedAt: new Date(),
+        /**
+         * 写入改密时刻 —— 下一次校验据此让**所有旧链接**失效。
+         * 注意这不是"用掉"token，而是"作废此前签发的全部 token"。
+         */
+        passwordChangedAt: new Date(),
+      },
+    });
+
+    if (applied.count !== 1) return false;
+
+    /**
+     * 撤销该用户所有会话（含 refresh token）。
+     * 与改密同事务：要么都生效，要么都不生效。
+     *
+     * 用 updateMany 直接写，而不是调 `revokeAllSessions` —— 后者内部
+     * 会自己开事务，在这里等于嵌套事务、又占一条连接。
+     */
+    await tx.session.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+
+    return true;
   });
 
-  if (applied.count !== 1) {
+  if (!committed) {
     throw new UnauthorizedError('链接已失效（密码已被修改），请重新申请', {
       reason: 'reset_token_consumed',
     });
   }
-
-  await revokeAllSessions(user.id);
 }
 
 /** 类型守卫：Prisma 唯一约束冲突（供路由层把 slug 冲突转成 409） */

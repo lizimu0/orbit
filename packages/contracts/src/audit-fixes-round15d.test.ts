@@ -85,6 +85,45 @@ function stripComments(source: string): string {
   return out;
 }
 
+/**
+ * 取一个函数/循环的**完整函数体**（按大括号配平）。
+ *
+ * ⚠️ 不要用 `slice(idx, idx + N)`：固定字符窗口会在函数变长时
+ *   把关键行切到窗口外，断言变成"与实现无关的常失败"。
+ */
+function functionBody(source: string, signature: string): string {
+  const start = source.indexOf(signature);
+  if (start < 0) return '';
+  const braceStart = source.indexOf('{', start);
+  if (braceStart < 0) return '';
+
+  let depth = 0;
+  let state: 'code' | 'single' | 'double' | 'backtick' = 'code';
+  for (let i = braceStart; i < source.length; i += 1) {
+    const ch = source[i] ?? '';
+    if (state === 'code') {
+      if (ch === "'") state = 'single';
+      else if (ch === '"') state = 'double';
+      else if (ch === '`') state = 'backtick';
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) return source.slice(start, i + 1);
+      }
+    } else if (state === 'single') {
+      if (ch === '\\') i += 1;
+      else if (ch === "'") state = 'code';
+    } else if (state === 'double') {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') state = 'code';
+    } else if (state === 'backtick') {
+      if (ch === '\\') i += 1;
+      else if (ch === '`') state = 'code';
+    }
+  }
+  return source.slice(start);
+}
+
 // ---------------------------------------------------------------------------
 // P1-1 清理不能用手里的快照决定保留期
 // ---------------------------------------------------------------------------
@@ -94,21 +133,27 @@ describe('P1-1 保留期清理必须重读当前档位', () => {
 
   it('循环内重读订阅，而不是直接用开头 findMany 的快照', () => {
     /**
-     * `subscriptions` 是事务开头一次性读出的快照。清理逐租户执行，
+     * `subscriptions` 是开头一次性读出的快照。清理逐租户执行，
      * 期间用户可能升级（FREE 7 天 → PRO 90 天）。
      * 用快照算 cutoff = 按错误保留期删数据，且删了就不可逆。
+     *
+     * ⚠️ 第六轮后重读抽到了 `readLocked()`，并且**加行锁**（FOR UPDATE）——
+     *   只重读不加锁仍是 TOCTOU：读与删之间升级照样能提交。
+     *
+     * 这里不用 functionBody 取块：SQL 写在模板字符串里，
+     * 配平算法会把反引号内容当字符串而提前结束。
      */
-    const loopIdx = retention.indexOf('for (const candidate of subscriptions)');
-    const block = retention.slice(loopIdx, loopIdx + 1200);
-    expect(block).toMatch(/tx\.subscription\.findUnique\(/);
-    expect(block).toMatch(/select: \{ planTier: true, downgradedAt: true \}/);
+    const idx = retention.indexOf('async function readLocked');
+    expect(idx).toBeGreaterThan(0);
+    const block = retention.slice(idx, idx + 600);
+    expect(block).toMatch(/FOR UPDATE/);
+    expect(block).toMatch(/subscription\.findUnique/);
   });
 
   it('cutoff 用的是重读后的档位（不是快照的）', () => {
-    const loopIdx = retention.indexOf('for (const candidate of subscriptions)');
-    const block = retention.slice(loopIdx, loopIdx + 2000);
+    const block = functionBody(retention, 'for (const candidate of candidates)');
     // current 必须在 days/cutoff 计算之前定义
-    const currentIdx = block.indexOf('const current = await tx.subscription.findUnique');
+    const currentIdx = block.indexOf('const current = await readLocked');
     const daysIdx = block.indexOf('const days = retentionDays');
     expect(currentIdx).toBeGreaterThanOrEqual(0);
     expect(daysIdx).toBeGreaterThan(currentIdx);
@@ -118,15 +163,14 @@ describe('P1-1 保留期清理必须重读当前档位', () => {
   });
 
   it('保护窗口也基于重读值判断', () => {
-    const loopIdx = retention.indexOf('for (const candidate of subscriptions)');
-    const block = retention.slice(loopIdx, loopIdx + 1500);
+    const block = functionBody(retention, 'for (const candidate of candidates)');
     expect(block).toMatch(
       /inDowngradeGrace\(current\.planTier, current\.downgradedAt, graceSince\)/,
     );
   });
 
   it('期间被删除的订阅跳过（不能对着不存在的行删数据）', () => {
-    expect(retention).toMatch(/if \(!current\) continue;/);
+    expect(retention).toMatch(/'gone'/);
   });
 });
 
@@ -134,23 +178,36 @@ describe('P1-1 保留期清理必须重读当前档位', () => {
 // P1-2 认领判据是"锁已过期"，不是"开始时间够早"
 // ---------------------------------------------------------------------------
 
-describe('P1-2 重投认领阈值必须等于锁租期', () => {
+describe('P1-2 重投认领改用 owner 标记', () => {
   const constants = stripComments(read('packages/config/src/constants.ts'));
   const agentRun = stripComments(read('apps/worker/src/processors/agent-run.ts'));
 
-  it('阈值不加任何余量', () => {
+  it('旧时间常量被标记 deprecated（避免后人又拿它做判据）', () => {
     /**
-     * 重投的**必要条件**是锁已过期 → `startedAt + lockDuration <= now`
-     * 在重投到达时必然成立。前两版分别用 10 分钟 / 4 分钟 / 3 分钟，
-     * 都在"赌重投足够晚"，结果合法重投被自己挡住。
+     * 这个参数前后改了三版（10 分钟 / 2 倍锁租期 / 锁租期 + 检测周期），
+     * 每一版都在"赌重投足够晚"。第六轮终于确认：**时间判据本身不可靠**。
+     * 常量保留只为诊断日志，必须明确标注 deprecated，
+     * 否则下一个人会看到"有这个常量"就又拿它做阈值。
+     *
+     * ⚠️ 必须读**原文**：`@deprecated` 写在注释里，
+     *    `stripComments` 会把它剥掉（本文件其它断言用的是已剥版本）。
      */
-    expect(constants).toMatch(/AGENT_RUN_STALE_AFTER_MS = AGENT_RUN_LOCK_DURATION_MS;/);
-    expect(constants).not.toMatch(/AGENT_RUN_STALE_AFTER_MS = AGENT_RUN_LOCK_DURATION_MS \*/);
-    expect(constants).not.toMatch(/AGENT_RUN_STALE_AFTER_MS = \d+_?\d*;/);
+    const rawConstants = read('packages/config/src/constants.ts');
+    expect(rawConstants).toMatch(/@deprecated/);
+    expect(constants).toMatch(/AGENT_RUN_STALE_AFTER_MS = AGENT_RUN_LOCK_DURATION_MS/);
   });
 
-  it('agent-run 用该常量做 startedAt 判据', () => {
-    expect(agentRun).toMatch(/Date\.now\(\) - AGENT_RUN_STALE_AFTER_MS/);
+  it('agent-run 不再用时间判据，改用 owner 标记', () => {
+    /**
+     * ⚠️ 第六轮：阈值常量保留（作为诊断日志），但**不再是认领判据**。
+     *   根因是时间判据本身不可靠 —— BullMQ 的锁在 processor 执行前就持有，
+     *   而 startedAt 是首次写库时才写，两者错位几百毫秒到数秒。
+     *   缩时实验证实：锁过期触发重投时，按 startedAt 算出的接管时刻总落后。
+     */
+    expect(agentRun).toMatch(/claimedByJobId/);
+    expect(agentRun).not.toMatch(/Date\.now\(\) - AGENT_RUN_STALE_AFTER_MS/);
+    // 常量仍在（供日志诊断），只是不参与判定
+    expect(constants).toMatch(/AGENT_RUN_LOCK_DURATION_MS = 120_000/);
   });
 });
 
@@ -180,8 +237,13 @@ describe('P1-3 续跑预扣不得检查 runsPerMonth', () => {
   });
 
   it('审批续跑显式传 checkRunCount: false', () => {
-    const idx = approval.indexOf('const ensureHold');
-    const fn = approval.slice(idx, idx + 700);
+    /**
+     * ⚠️ 第六轮：预扣已从"事务内惰性 ensureHold"挪到"事务外只读预检"，
+     *   所以这里改在 precheck 之后的 holdQuota 调用点断言。
+     */
+    const idx = approval.indexOf('if (precheck.needsHold)');
+    expect(idx).toBeGreaterThan(0);
+    const fn = approval.slice(idx, idx + 500);
     expect(fn).toMatch(/checkRunCount: false/);
   });
 
@@ -199,25 +261,31 @@ describe('P1-3 续跑预扣不得检查 runsPerMonth', () => {
 
 describe('P1-4 重置链接的有效性判据不能放宽', () => {
   const service = stripComments(read('apps/api/src/modules/auth/service.ts'));
+  const jwt = stripComments(read('apps/api/src/lib/jwt.ts'));
 
-  it('容差通过向下取整到秒实现，而不是把阈值往后挪', () => {
+  it('优先用毫秒级 issuedAtMs，而不是秒级 iat', () => {
     /**
-     * 上一版 `issuedMs < changedMs - 1000` 留了 1 秒放行窗口：
-     * 改密前 0.5 秒签发的链接（本该失效）依然通过。
+     * JWT 的 `iat` 只到秒，同一秒内"改密前 0.3s 签发"与"改密后 0.6s 签发"
+     * 完全无法区分 —— 旧链接会被放行。
      *
-     * 正确做法：把两边都向下取整到秒再比较。
-     *   · 同一秒内  → 秒数相同 → 通过（合法的新链接）
-     *   · 更早的秒  → 拒绝（旧链接）
-     * 任何"早于改密时刻"的链接都不会被容差漏过。
+     * ⚠️ 第六轮修复：签发时额外写毫秒级 `ts` 声明（受签名保护），
+     *   校验时优先用它做严格比较。
      */
-    expect(service).toMatch(/Math\.floor\(claims\.issuedAt\.getTime\(\) \/ 1000\)/);
-    expect(service).toMatch(/Math\.floor\(user\.passwordChangedAt\.getTime\(\) \/ 1000\)/);
+    expect(jwt).toMatch(/ts: issuedAtMs/);
+    expect(jwt).toMatch(/issuedAtMs/);
+    expect(service).toMatch(/claims\.issuedAtMs < user\.passwordChangedAt\.getTime\(\)/);
+  });
+
+  it('旧 token（无 ts）退回秒级比较，并说明这是已知妥协', () => {
+    expect(service).toMatch(/hasMillisecondPrecision/);
     expect(service).toMatch(/issuedSecond < changedSecond/);
+    // ⚠️ "精度妥协"写在注释里，stripComments 会剥掉 → 读原文
+    const rawService = read('apps/api/src/modules/auth/service.ts');
+    expect(rawService).toMatch(/精度妥协/);
   });
 
   it('不再有 "changedMs - 1000" 这种放宽写法', () => {
-    const idx = service.indexOf('export async function resetPassword');
-    const fn = service.slice(idx, idx + 3000);
+    const fn = functionBody(service, 'export async function resetPassword');
     expect(fn).not.toMatch(/changedMs - 1000/);
   });
 });

@@ -689,6 +689,22 @@ model Run {
   ///   → 被 BullMQ 当作重复任务丢弃 → run 停在 QUEUED。
   ///   实测确认：多审批节点的 Agent 无法继续。
   approvalSeq    Int       @default(0) @map("approval_seq")
+  /// 当前持有本次执行的 BullMQ job id（认领时写入）。
+  ///
+  /// ⚠️ 为什么需要它，而不是用 `startedAt` 判断"是否可接管"：
+  ///   BullMQ 的锁是在 processor 开始执行**之前**就持有的，
+  ///   而 `startedAt` 是 processor 里第一次写库时才写入的。
+  ///   两者之间隔着队列调度 + 连接获取 + 事务开启 —— 慢库/连接池紧张时
+  ///   能差出几百毫秒甚至数秒。
+  ///
+  ///   所以「锁已过期并触发重投」的时刻，可能**早于**
+  ///   「startedAt + lockDuration」到达阈值 → 合法重投被拒 → run 永久 RUNNING。
+  ///   前四版认领判据都在用时间，每一版都栽在这个错位上。
+  ///
+  ///   改用 owner 标记：`job.id` 由 BullMQ 在重投时**保留不变**，
+  ///   于是"这是不是同一次逻辑执行的重新投递"可以直接比字符串，
+  ///   不需要猜锁还剩多久。
+  claimedByJobId String?   @map("claimed_by_job_id")
 
   tenant       Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   project      Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)

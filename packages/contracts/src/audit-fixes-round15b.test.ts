@@ -97,19 +97,20 @@ describe('P1-1 降级当天不能按 FREE 保留期清空试用内容', () => {
   it('保留期清理识别降级保护窗口并跳过', () => {
     // 降级与清理在同一任务里相邻执行：先降 FREE、再按 FREE 的 7 天删。
     // 试用 14 天 > FREE 保留 7 天 → 降级当天就把 7 天前的内容删光。
+    // ⚠️ 第六轮复审后改为每租户独立事务 + 行锁，判定抽到 inDowngradeGrace()
     expect(retention).toMatch(/DOWNGRADE_GRACE_DAYS/);
-    expect(retention).toMatch(/downgradedAt/);
+    expect(retention).toMatch(/inDowngradeGrace\(/);
     expect(retention).toMatch(/skippedInGrace/);
-    expect(retention).toMatch(/continue;/);
+    expect(retention).toMatch(/'grace'/);
   });
 
   it('保护窗口内的租户不计入删除数（干跑也不计入）', () => {
-    // 注意顺序：grace 判断必须在计算 cutoff / 查 expiredDocs **之前**。
-    const graceIdx = retention.indexOf('skippedInGrace += 1');
-    const cutoffIdx = retention.indexOf('const cutoff =');
+    // grace 判定必须在读取 expiredDocs **之前**返回，才会完全不统计
+    const graceIdx = retention.indexOf("return { kind: 'grace' }");
+    const docsIdx = retention.indexOf('const expiredDocs = await tx.document.findMany');
     expect(graceIdx).toBeGreaterThan(0);
-    expect(cutoffIdx).toBeGreaterThan(0);
-    expect(graceIdx).toBeLessThan(cutoffIdx);
+    expect(docsIdx).toBeGreaterThan(0);
+    expect(graceIdx).toBeLessThan(docsIdx);
   });
 
   it('降级时写入 downgradedAt（否则保护窗口无从判断）', () => {
@@ -255,27 +256,26 @@ describe('P1-5 改密后旧重置链接必须失效', () => {
 describe('P1-6 stalled 重投必须能接管 RUNNING', () => {
   const agentRun = stripComments(read('apps/worker/src/processors/agent-run.ts'));
 
-  it('认领条件包含「RUNNING 且 startedAt 已过期」', () => {
+  it('认领：可接管的状态是 QUEUED 与 RUNNING（靠 owner 而非时间）', () => {
     /**
-     * 只认 QUEUED 时：worker 崩溃 → 锁过期 → BullMQ 重投 → run 仍是 RUNNING
-     * → 认领命不中 → 直接跳过 → run 永远停在 RUNNING，前端一直转圈。
-     * 而 agent-run 的 attempts=1 对 stalled 重投不起作用。
+     * ⚠️ 第六轮复审后判据已从"时间窗口"改为"owner 标记"：
+     *   BullMQ 的锁在 processor 执行前就持有，而 startedAt 是首次写库时才写，
+     *   两者错位导致任何时间阈值都无法同时满足"接住合法重投"和"不误抢活 job"。
+     *   详见 round15e.test.ts。
      */
     const idx = agentRun.indexOf('tx.run.updateMany(');
-    const block = agentRun.slice(idx, idx + 500);
-    expect(block).toMatch(/status:\s*'QUEUED'/);
-    expect(block).toMatch(/status:\s*'RUNNING'/);
-    expect(block).toMatch(/startedAt:\s*\{\s*lt:/);
+    const block = agentRun.slice(idx, idx + 900);
+    expect(block).toMatch(/status: \{ in: \['QUEUED', 'RUNNING'\] \}/);
+    expect(block).toMatch(/claimedByJobId/);
   });
 
-  it('仍有遗弃判定窗口，不能无条件认领 RUNNING', () => {
-    // 无条件认领会让两个 worker 并行跑同一个 run（重复计费 + 重复副作用）
-    // ⚠️ 阈值已改为 AGENT_RUN_STALE_AFTER_MS（= 2 倍锁租期，见 round15c）：
-    //    第一版写死 10 分钟而锁租期只有 2 分钟，合法重投会被挡住。
-    expect(agentRun).toMatch(/AGENT_RUN_STALE_AFTER_MS/);
+  it('仍有遗弃判定，不能无条件认领 RUNNING', () => {
+    // 无条件认领会让两个 worker 并行跑同一个 run（重复计费 + 重复副作用）。
+    // 现在要求 owner 为 null（从未认领）或等于本 job（自己崩溃前的重投）。
     const idx = agentRun.indexOf('tx.run.updateMany(');
-    const block = agentRun.slice(idx, idx + 600);
-    expect(block).not.toMatch(/status:\s*\{\s*in:\s*\[[^\]]*'RUNNING'/);
+    const block = agentRun.slice(idx, idx + 900);
+    expect(block).toMatch(/claimedByJobId: null/);
+    expect(block).toMatch(/claimedByJobId: job\.id/);
   });
 });
 
@@ -287,25 +287,27 @@ describe('P1-7 审批续跑必须过额度闸门', () => {
   const approval = stripComments(read('apps/api/src/modules/agents/approval-routes.ts'));
   const configConstants = stripComments(read('packages/config/src/constants.ts'));
 
-  it('额度闸门在写 QUEUED 之前（402 时状态不变）', () => {
+  it('额度闸门在写 QUEUED 之前，且不在事务内申请第二条连接', () => {
     /**
-     * Agent 的开销主要在审批节点**之后**（那正是要人审的原因）。
-     * 旧行为不查额度：额度耗尽的租户点一次「通过」就绕过 POST /runs 的闸门。
+     * ⚠️ 第六轮复审把预扣从"事务内"挪到了"事务外预检"：
+     *   holdQuota → assertQuota 会独立查库（要另一条连接），
+     *   而事务已持有 FOR UPDATE 行锁 —— 单连接池下互相等死（P2028）。
      *
-     * ⚠️ 这里断言的是**位置**，不只是"存在"：
-     *   第一版把 holdQuota 放进 enqueueResume（事务提交之后）。
-     *   实测后果：402 时 run 已被改成 QUEUED、approvalSeq 也前进了，
-     *   而没有任何任务入队 → run 永久卡在 QUEUED。
-     *
-     * ⚠️ 第二版改成事务外的顶层 holdQuota —— 又变成 reject / 审批即终点
-     *   也白扣 2000 token。现在用惰性 ensureHold()（见 round15c）。
-     *   真正要守的不变量是：**预扣发生在写 QUEUED 之前**。
+     *   现在：事务外只读预检决定"要不要预扣" → 事务内只断言"该有时真的有"。
+     *   真正要守的不变量有两个：
+     *     1. 预扣发生在写 QUEUED 之前（402 时状态不变）
+     *     2. 事务内**不再**出现 holdQuota
      */
-    const holdIdx = approval.indexOf('await ensureHold()');
+    const precheckIdx = approval.indexOf('const precheck = await withTenant');
     const queuedIdx = approval.indexOf("status: 'QUEUED',");
-    expect(holdIdx).toBeGreaterThan(0);
-    expect(queuedIdx).toBeGreaterThan(0);
-    expect(holdIdx).toBeLessThan(queuedIdx);
+    expect(precheckIdx).toBeGreaterThan(0);
+    expect(queuedIdx).toBeGreaterThan(precheckIdx);
+
+    // 事务内不能再调 holdQuota（那是死锁来源）
+    const txStart = approval.indexOf('const result = await withTenant(tenantId, async (tx)');
+    const txEnd = approval.indexOf('await enqueueResume(', txStart);
+    const txBody = approval.slice(txStart, txEnd > txStart ? txEnd : txStart + 8000);
+    expect(txBody).not.toMatch(/await holdQuota\(/);
   });
 
   it('预扣随 job 交给 worker 释放', () => {

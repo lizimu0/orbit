@@ -149,15 +149,12 @@ describe('P1-1 降级保护窗口必须只在档位仍是 FREE 时生效', () =>
   });
 
   it('清理循环调用该函数而不是内联比较时间', () => {
-    // ⚠️ 循环变量已从 subscription 改为 candidate（复审 P1 改用重读值）
-    // ⚠️ 用 functionBody 取整个循环体：循环里新增了重读订阅的逻辑，
-    //    固定窗口会把 inDowngradeGrace 切到窗口外（上一版就因此误报）
-    const block = functionBody(retention, 'for (const candidate of subscriptions)');
+    // ⚠️ 第六轮重构后：候选清单变量为 candidates，逐租户处理在 withBypass 闭包里
+    const block = functionBody(retention, 'for (const candidate of candidates)');
     expect(block.length).toBeGreaterThan(0);
     expect(block).toMatch(/inDowngradeGrace\(/);
     // 反面：内联的 `downgradedAt > graceSince` 不带档位判断
     expect(block).not.toMatch(/if \(candidate\.downgradedAt &&/);
-    expect(block).not.toMatch(/if \(subscription\.downgradedAt &&/);
   });
 
   it('运营改套餐升级时清空 downgradedAt', () => {
@@ -216,10 +213,16 @@ describe('P1-2 接管窗口必须与 lockDuration 同源', () => {
   });
 
   it('仍然不无条件认领 RUNNING（P1-6 的另一半不能丢）', () => {
+    /**
+     * ⚠️ 第六轮后判据改为 owner 标记（claimedByJobId），不再用 startedAt：
+     *   BullMQ 的锁在 processor 执行前就持有，而 startedAt 是首次写库时才写，
+     *   两者错位使任何时间阈值都无法同时"接住重投"和"不误抢活 job"。
+     */
     const idx = agentRun.indexOf('tx.run.updateMany(');
-    const block = agentRun.slice(idx, idx + 600);
-    expect(block).toMatch(/status: 'RUNNING', startedAt: \{ lt: staleBefore \}/);
-    expect(block).not.toMatch(/status: \{ in: \[[^\]]*'RUNNING'/);
+    const block = agentRun.slice(idx, idx + 900);
+    expect(block).toMatch(/status: \{ in: \['QUEUED', 'RUNNING'\] \}/);
+    expect(block).toMatch(/claimedByJobId: null/);
+    expect(block).toMatch(/claimedByJobId: job\.id/);
   });
 });
 
@@ -230,35 +233,50 @@ describe('P1-2 接管窗口必须与 lockDuration 同源', () => {
 describe('P1-3 审批预扣只在真正续跑时发生', () => {
   const approval = stripComments(read('apps/api/src/modules/agents/approval-routes.ts'));
 
-  it('惰性预扣：通过 ensureHold() 而非无条件调用', () => {
+  it('只读预检决定是否预扣（不再用惰性 ensureHold）', () => {
     /**
-     * reject 与"审批即终点"都不产生 LLM 开销，却都曾被预扣 2000 token：
-     * 白占 15 分钟；额度紧的租户拒绝一个 run 反而让自己发不了新运行；
-     * 更别扭的是**拒绝审批竟然可能返回 402**。
+     * reject 与"审批即终点"都不产生 LLM 开销，不应预扣 2000 token。
+     *
+     * ⚠️ 第六轮复审：预扣从"事务内惰性调用"挪到"事务外只读预检"——
+     *   事务内调 holdQuota 会申请第二条连接，与 FOR UPDATE 行锁互相等死。
      */
-    expect(approval).toMatch(/ensureHold/);
-    expect(approval).toMatch(/approvalHold \?\?= await holdQuota/);
+    expect(approval).toMatch(/const precheck = await withTenant/);
+    expect(approval).toMatch(/precheck\.needsHold/);
+    // 预检必须真的判断了"是否需要续跑"的三个条件
+    const idx = approval.indexOf('const precheck = await withTenant');
+    const block = approval.slice(idx, idx + 900);
+    expect(block).toMatch(/status !== 'AWAITING_APPROVAL'/);
+    expect(block).toMatch(/decision !== 'approve'/);
+    expect(block).toMatch(/snap\?\.nextNodeId/);
   });
 
-  it('ensureHold 只在"重新置为 QUEUED"分支调用', () => {
-    const holdIdx = approval.indexOf('await ensureHold()');
+  it('预扣发生在写 QUEUED 之前（402 时状态不变）', () => {
+    const precheckIdx = approval.indexOf('const precheck = await withTenant');
     const queuedIdx = approval.indexOf("status: 'QUEUED',");
-    expect(holdIdx).toBeGreaterThan(0);
+    expect(precheckIdx).toBeGreaterThan(0);
     expect(queuedIdx).toBeGreaterThan(0);
-    // 预扣必须在写 QUEUED 之前（额度不足 → 402 → 事务回滚 → 状态不变）
-    expect(holdIdx).toBeLessThan(queuedIdx);
+    expect(precheckIdx).toBeLessThan(queuedIdx);
   });
 
-  it('事务之外不再有无条件 holdQuota', () => {
-    // 反面：上一版的顶层 `const approvalHold = await holdQuota(...)`
-    expect(approval).not.toMatch(/const approvalHold = await holdQuota/);
+  it('**事务内不再调用 holdQuota**（否则单连接池死锁）', () => {
+    const txStart = approval.indexOf('const result = await withTenant(tenantId, async (tx)');
+    const txEnd = approval.indexOf('await enqueueResume(', txStart);
+    const txBody = approval.slice(txStart, txEnd > txStart ? txEnd : txStart + 9000);
+    expect(txBody.length).toBeGreaterThan(0);
+    expect(txBody).not.toMatch(/await holdQuota\(/);
+    expect(txBody).not.toMatch(/ensureHold/);
   });
 
-  it('reject 分支不触发预扣（分支内不出现 ensureHold）', () => {
+  it('事务内只断言"该有时真的有"', () => {
+    expect(approval).toMatch(/if \(!approvalHold\) \{/);
+    expect(approval).toMatch(/APPROVAL_STATE_CHANGED/);
+  });
+
+  it('reject 分支不触发预扣', () => {
     const rejectIdx = approval.indexOf("if (decision === 'reject')");
     const rejectBlock = approval.slice(rejectIdx, rejectIdx + 2000);
     expect(rejectIdx).toBeGreaterThan(0);
-    expect(rejectBlock).not.toMatch(/ensureHold/);
+    expect(rejectBlock).not.toMatch(/holdQuota/);
   });
 
   it('未提交审批时释放（且兼容"根本没预扣"）', () => {
@@ -286,15 +304,17 @@ describe('P1-4 重置密码的校验与消费必须原子', () => {
      *   会让人怀疑实现，实际是断言本身的问题。
      */
     const fn = functionBody(service, 'export async function resetPassword');
-    expect(fn).toMatch(/prisma\.user\.updateMany\(/);
+    // ⚠️ 第六轮：CAS 移入 $transaction 内，用 tx.user.updateMany
+    expect(fn).toMatch(/tx\.user\.updateMany\(/);
     expect(fn).toMatch(/passwordChangedAt: expectedChangedAt/);
     // 反面：无条件 update({ where: { id } })
-    expect(fn).not.toMatch(/prisma\.user\.update\(\{\s*where: \{ id: user\.id \}/);
+    expect(fn).not.toMatch(/\.user\.update\(\{\s*where: \{ id: user\.id \}/);
   });
 
   it('命中 0 行说明已被消费 → 拒绝且不改密码', () => {
     const fn = functionBody(service, 'export async function resetPassword');
-    expect(fn).toMatch(/applied\.count !== 1/);
+    // ⚠️ 第六轮改为返回布尔值（事务内不可 throw 后继续），外部据此抛错
+    expect(fn).toMatch(/applied\.count !== 1\) return false/);
     expect(fn).toMatch(/reset_token_consumed/);
   });
 

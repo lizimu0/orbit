@@ -185,12 +185,31 @@ export async function signPurposeToken(params: {
   purpose: EmailTokenPurpose;
   ttl: string;
 }): Promise<string> {
-  return new SignJWT({ purpose: params.purpose, email: params.email })
+  /**
+   * ⚠️ **额外带一个毫秒级时间戳 `ts`（第六次复审 P1）。**
+   *
+   *   JWT 的 `iat` 按 RFC 7519 只到**秒**（NumericDate），
+   *   而"改密前 0.3 秒签发"与"改密后 0.6 秒签发"在原判据下
+   *   `floor(iat)` 相同 → 无法区分，旧链接会漏过。
+   *
+   *   填到秒是规范限制，改不了；所以自己在 payload 里放一个毫秒时间戳。
+   *   它由本服务签发并参与签名，与 `iat` 一样不可伪造。
+   *
+   *   校验侧优先用它；只有旧 token（本字段不存在）才退回 `iat`，
+   *   而那时只能按秒比较 —— 这是**兼容性妥协**，不是正确性妥协：
+   *   旧 token 的有效期很短（1 小时），过期后自动消失。
+   */
+  const issuedAtMs = Date.now();
+  return new SignJWT({
+    purpose: params.purpose,
+    email: params.email,
+    ts: issuedAtMs,
+  })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(params.userId)
     .setIssuer(ISSUER)
     .setAudience(EMAIL_AUDIENCE)
-    .setIssuedAt()
+    .setIssuedAt(Math.floor(issuedAtMs / 1000))
     .setExpirationTime(params.ttl)
     .sign(accessSecret);
 }
@@ -198,7 +217,7 @@ export async function signPurposeToken(params: {
 export async function verifyPurposeToken(
   token: string,
   purpose: EmailTokenPurpose,
-): Promise<{ userId: string; email: string; issuedAt: Date }> {
+): Promise<{ userId: string; email: string; issuedAt: Date; issuedAtMs: number }> {
   let payload: JWTPayload;
   try {
     const result = await jwtVerify(token, accessSecret, {
@@ -229,10 +248,24 @@ export async function verifyPurposeToken(
      */
     throw new UnauthorizedError('链接无效', { reason: 'purpose_missing_iat' });
   }
+
+  /**
+   * 毫秒级签发时刻：优先用自定义 `ts` 声明，缺失时退回秒级 `iat`。
+   *
+   * ⚠️ 为什么必须区分这两种情况（第六次复审 P1）：
+   *   只有秒级精度时，"改密前 0.3s 签发"与"改密后 0.6s 签发"的
+   *   `floor(iat)` 完全相同 → 无法判断先后 → 旧链接会漏过。
+   *   新签发的 token 都带 `ts`，能精确到毫秒；
+   *   只有升级前签发的旧 token 才退回秒级比较（它们最多 1 小时后自然过期）。
+   */
+  const issuedAtMs =
+    typeof payload.ts === 'number' && Number.isFinite(payload.ts) ? payload.ts : payload.iat * 1000;
+
   return {
     userId: payload.sub,
     email: payload.email,
     issuedAt: new Date(payload.iat * 1000),
+    issuedAtMs,
   };
 }
 

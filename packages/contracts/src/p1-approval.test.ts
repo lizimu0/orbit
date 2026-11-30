@@ -79,16 +79,23 @@ describe('P1-4: 审批并发 TOCTOU', () => {
 describe('P1-4: Worker 不能复活终态运行', () => {
   const worker = read('apps/worker/src/processors/agent-run.ts');
 
-  it('用条件 updateMany 只认领 QUEUED', () => {
+  it('用条件 updateMany 认领（可执行状态 + owner 标记）', () => {
     /**
      * 早期无条件 `update({ data: { status: 'RUNNING' } })`：
      * 已被审批拒绝（FAILED）或用户取消（CANCELLED）的 run
      * 会被残留 job 改回 RUNNING 并继续执行。
+     *
+     * ⚠️ 第十五轮复审后判据演进：
+     *   · 只认 QUEUED → stalled 重投接不住，run 永久 RUNNING
+     *   · 靠 startedAt 时间窗 → 锁在 processor 前就持有、startedAt 更晚写，
+     *     错位使任何阈值都不可能同时"接住重投"和"不误抢活 job"
+     *   · 现在：可执行状态（QUEUED / RUNNING）+ owner 标记（claimedByJobId）
      */
     const idx = worker.indexOf('const claimed = await tx.run.updateMany');
     expect(idx, '必须有条件认领').toBeGreaterThan(0);
-    const block = worker.slice(idx, idx + 400);
-    expect(block).toMatch(/status: 'QUEUED'/);
+    const block = worker.slice(idx, idx + 900);
+    expect(block).toMatch(/status: \{ in: \['QUEUED', 'RUNNING'\] \}/);
+    expect(block).toMatch(/claimedByJobId/);
     expect(block).toMatch(/claimed\.count !== 1/);
   });
 

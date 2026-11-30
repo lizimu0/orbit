@@ -686,37 +686,82 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
      *
      *   讽刺的是：这个本该修「重投无法接管」的补丁，自己又造了一条卡死路径。
      *
-     *   现在阈值 = `AGENT_RUN_STALE_AFTER_MS`（2 倍锁租期，定义在 @orbit/config，
-     *   与 Worker 的 lockDuration 同源）。这样：
-     *     · 合法重投（锁刚过期一两次）→ startedAt 已超阈值 → 可接管
-     *     · 正常执行中（持续续锁）→ 即便跑很久，它也**不会被重投**，
-     *       所以这里根本不会同时对同一个 run 发生两次认领
-     *   同时 FAILED / SUCCEEDED / AWAITING_APPROVAL **一律不认领** ——
-     *   那些是已经有结论的状态，重投不能覆盖它们。
+     * ── 时间判据为什么**永远**修不对（第五次复审）──
+     *
+     *   到这里才看清根因不是"阈值取多少"，而是**用时间猜锁状态本身就不可靠**：
+     *
+     *     BullMQ 的锁在 processor 开始执行**之前**就已持有；
+     *     `startedAt` 是 processor 里第一次写库时才写入的。
+     *     两者之间隔着队列调度 + 连接获取 + 事务开启 ——
+     *     慢库 / 连接池紧张时能差出几百毫秒甚至数秒。
+     *
+     *   于是「锁已过期并触发重投」的时刻，可能**早于**
+     *   「startedAt + lockDuration」到达阈值。真实 Redis + BullMQ 的缩时实验
+     *   确认了这一点：缩到秒级后，按 startedAt 算出的接管时刻始终落后于重投。
+     *
+     *   无论把阈值调成 10 分钟、4 分钟、3 分钟还是 120 秒，都是在猜同一个
+     *   拿不到的量。加余量会挡掉合法重投，减余量会误抢活着的 job —— 无解。
+     *
+     * ── 正解：按 owner 标记认领 ──
+     *
+     *   BullMQ 重投同一个 job 时 **`job.id` 保持不变**。
+     *   所以"这是不是同一次逻辑执行的重新投递"可以直接比字符串：
+     *
+     *     · `claimedByJobId === job.id`   → 本 job 持有（崩溃后的重投）→ 可接管
+     *     · `claimedByJobId === null`     → 从未被认领（或上次正常结束后清空）→ 可接管
+     *     · `claimedByJobId === 其他 id`  → 另一个 job 正在跑 → **不可接管**
+     *
+     *   "上一个持有者是否还活着"由 BullMQ 自己判定 —— 它才是锁的主人，
+     *   它决定什么时候重投。我们只需要知道"重投的是不是我"。
+     *
+     * ── 另一个必须同时解决的错位：旧任务抢到 QUEUED ──
+     *
+     *   审批通过会把 run 置回 QUEUED 并投递**新的** resume job。
+     *   若此时一个**旧的**入口 job（崩溃后重投）也到了，它看到 QUEUED 就认领，
+     *   然后因为 `job.data.resumeFromNodeId` 不存在而**从入口重跑整个图** ——
+     *   合法续跑被跳过，且前面已完成的节点被重复执行、重复计费。
+     *
+     *   修复：把"续跑意图"也落到 run 上（`output.resume.nextNodeId` 在挂起时已写），
+     *   认领后**以 run 上的续跑快照为准**，而不是看 job 里有没有自带字段。
+     *   见下方 resumeMode 的推导。
      */
-    const staleBefore = new Date(Date.now() - AGENT_RUN_STALE_AFTER_MS);
-
     const claimed = await tx.run.updateMany({
       where: {
         id: runId,
         tenantId,
-        OR: [
-          { status: 'QUEUED' },
-          // 崩溃遗留：仍是 RUNNING，但开始时间已超过锁租期的 2 倍
-          { status: 'RUNNING', startedAt: { lt: staleBefore } },
-        ],
+        /**
+         * 状态必须是"可开始执行"的两种之一。
+         * FAILED / SUCCEEDED / AWAITING_APPROVAL 一律不认领 ——
+         * 那些是已经有结论的状态，重投不能覆盖它们。
+         */
+        status: { in: ['QUEUED', 'RUNNING'] },
+        /**
+         * owner 判据：null（从未认领）或本 job 自己（崩溃后的重投）。
+         * 注意 `claimedByJobId` 是 nullable，Prisma 的 OR 里要显式写 null。
+         */
+        OR: [{ claimedByJobId: null }, { claimedByJobId: job.id ?? '' }],
       },
-      data: { status: 'RUNNING', startedAt: new Date() },
+      data: {
+        status: 'RUNNING',
+        startedAt: new Date(),
+        /** 记下 owner —— 重投时 job.id 不变，据此认出"是我自己的上一次执行" */
+        claimedByJobId: job.id ?? null,
+      },
     });
 
     if (claimed.count !== 1) {
       const current = await tx.run.findFirst({
         where: { id: runId, tenantId },
-        select: { status: true },
+        select: { status: true, claimedByJobId: true },
       });
       log.warn(
-        { status: current?.status },
-        '运行不可认领（不在 QUEUED，或 RUNNING 但仍在锁租期内），跳过执行',
+        {
+          status: current?.status,
+          claimedByJobId: current?.claimedByJobId,
+          myJobId: job.id,
+          staleThresholdMs: AGENT_RUN_STALE_AFTER_MS,
+        },
+        '运行不可认领（状态已终结，或已由另一个 job 持有），跳过执行',
       );
       return null;
     }
@@ -757,10 +802,26 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
 
   // run_steps 的记录与引擎执行解耦：引擎只返回步骤列表，
   // 这里统一落库（避免每个节点执行器都要关心 DB 结构）。
-  // 恢复模式：job 里带 resumeFromNodeId 说明这是审批通过后的续跑。
+  // 恢复模式：**以 run 上的快照为准，不看 job 自带字段**。
   // 快照存在 run.output.resume 里（挂起时写入），必须读回才能还原表达式作用域。
+  //
+  // ⚠️ **不能只判 `job.data.resumeFromNodeId`（第五次复审）。**
+  //
+  //   审批通过会把 run 置回 QUEUED 并投递一个**新的** resume job。
+  //   若此时一个**旧的**入口 job（崩溃后的重投）也到了队列：
+  //
+  //     旧 job 看到 QUEUED → 认领成功（旧版判据）
+  //     但它 `job.data.resumeFromNodeId === undefined`
+  //     → resumeMode = false → **从入口重跑整个图**
+  //
+  //   后果：合法续跑被跳过；前面已完成的节点重复执行、**重复计费**；
+  //   如果图里有副作用节点（HTTP 工具、发信），副作用再来一遍。
+  //
+  //   修复：`resume` 意图已经落在 run 上（挂起时写 `output.resume`），
+  //   所以以它为准。job 字段只作为"续跑起点"的**提示**，
+  //   真正用哪个节点由快照决定（下方 fromNodeId 的取值）。
   const resumeSnapshot = readResumeSnapshot(run.output);
-  const resumeMode = job.data.resumeFromNodeId !== undefined;
+  const resumeMode = resumeSnapshot !== null || job.data.resumeFromNodeId !== undefined;
 
   if (resumeMode && !resumeSnapshot) {
     await failRun(
@@ -803,10 +864,25 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
       },
       {
         maxSteps,
-        ...(resumeMode && resumeSnapshot && job.data.resumeFromNodeId
+        /**
+         * ⚠️ **续跑起点优先取快照里的 `nextNodeId`，job 字段只作兜底（第五次复审）。**
+         *
+         *   审批挂起时会写 `output.resume = { fromNodeId, nextNodeId, steps, vars, input }`，
+         *   其中 `nextNodeId` 是"审批节点之后的那个节点"—— 那才是真正的续跑起点。
+         *
+         *   旧版只读 `job.data.resumeFromNodeId`：
+         *     · 正常 resume job 里确实带了它，能跑对
+         *     · 但崩溃重投的**入口 job** 没有这个字段 → 即便 resumeMode 为真，
+         *       这里也不传 resume → `executeGraph` 从入口节点重新开始
+         *       把已完成的节点再跑一遍（重复计费 + 重复副作用）
+         *
+         *   现在以 run 上的快照为准：任何拿到这个 run 的执行者
+         *   （无论 job 从哪来）都会从正确的节点继续。
+         */
+        ...(resumeMode && resumeSnapshot
           ? {
               resume: {
-                fromNodeId: job.data.resumeFromNodeId,
+                fromNodeId: resumeSnapshot.nextNodeId ?? job.data.resumeFromNodeId ?? '',
                 steps: resumeSnapshot.steps,
                 vars: resumeSnapshot.vars,
                 input: resumeSnapshot.input,
@@ -860,6 +936,15 @@ export async function agentRunProcessor(job: Job<AgentRunJob>): Promise<void> {
           costUsd: totals.costUsd,
           latencyMs: Date.now() - started,
           endedAt: new Date(),
+          /**
+           * 释放 owner：本次 job 已跑完（无论成功 / 挂起 / 失败）。
+           *
+           * ⚠️ **挂起（AWAITING_APPROVAL）也必须释放。**
+           *   否则审批通过后投递的 resume job 会发现 `claimedByJobId`
+           *   是上一个 job 的 id → 认领失败 → run 卡在 QUEUED。
+           *   这正是"审批后无法续跑"最容易复发的形态。
+           */
+          claimedByJobId: null,
           output: {
             finalSteps: result.steps.map((s) => s.nodeId),
             vars: result.variables.vars,
@@ -967,6 +1052,13 @@ interface ResumeSnapshot {
   steps: Record<string, unknown>;
   vars: Record<string, unknown>;
   input: unknown;
+  /**
+   * 审批节点之后的那个节点（真正的续跑起点）。
+   *
+   * ⚠️ 必须从快照里读，而不是只信 `job.data.resumeFromNodeId`：
+   *   崩溃重投的**入口 job** 不带那个字段，只信它会导致从入口重跑整个图。
+   */
+  nextNodeId?: string;
 }
 
 /**
@@ -990,6 +1082,7 @@ function readResumeSnapshot(output: unknown): ResumeSnapshot | null {
     steps?: unknown;
     vars?: unknown;
     input?: unknown;
+    nextNodeId?: unknown;
   };
 
   if (!candidate.steps || typeof candidate.steps !== 'object') return null;
@@ -1001,6 +1094,10 @@ function readResumeSnapshot(output: unknown): ResumeSnapshot | null {
       unknown
     >,
     input: candidate.input,
+    // 只有 string 才算有效；null / 缺失都表示"审批即终点，无需续跑"
+    ...(typeof candidate.nextNodeId === 'string' && candidate.nextNodeId.length > 0
+      ? { nextNodeId: candidate.nextNodeId }
+      : {}),
   };
 }
 
@@ -1182,6 +1279,12 @@ export async function reapOrphanedRun(params: {
           errorCode: 'WORKER_LOST',
           errorMessage: params.reason.slice(0, 1000),
           endedAt: new Date(),
+          /**
+           * 清空 owner：run 已终结，不该继续占着认领位。
+           * 若不清，后续若有人把状态改回 QUEUED（人工介入），
+           * 这个残留 id 会让新 job 认领失败。
+           */
+          claimedByJobId: null,
         },
       });
 
@@ -1251,6 +1354,8 @@ async function failRun(
             errorCode: code,
             errorMessage: message.slice(0, 1000),
             endedAt: new Date(),
+            /** 终结即释放 owner（见 reapOrphanedRun 的说明） */
+            claimedByJobId: null,
           },
         });
       });
