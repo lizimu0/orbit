@@ -1,5 +1,8 @@
 import { createHash, createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { createStorage } from './factory.js';
+import { LocalFileStorage } from './local.js';
+import { InMemoryStorage } from './memory.js';
 import { S3Storage, type S3StorageConfig } from './s3.js';
 
 /**
@@ -205,5 +208,119 @@ describe('S3Storage SigV4 签名可复现', () => {
 
     expect(req.headers.authorization).toContain(`Signature=${expected}`);
     expect(req.headers.authorization).toContain('SignedHeaders=');
+  });
+});
+
+/**
+ * 配置校验 —— 这些错误必须在**构造时**暴露，不能延迟到首次上传。
+ *
+ * 为什么单独测：`S3Storage` 的构造函数原本只保存配置、不做校验。
+ * 配错的环境会「启动成功、健康检查全绿」，直到用户上传才报
+ * `Invalid URL` / `403`，而错误信息完全指不到"配置写错了"。
+ */
+describe('createStorage 配置校验', () => {
+  const baseS3 = {
+    endpoint: 'https://s3.example.com',
+    region: 'us-east-1',
+    bucket: 'orbit-test',
+    accessKeyId: 'AKIDEXAMPLE',
+    secretAccessKey: 'secret',
+  };
+
+  it('未知 driver 名必须报错，不能静默回退到本地', () => {
+    /**
+     * ⚠️ 最危险的一种：`STORAGE_DRIVER=S3`（大写）或带尾随空格时，
+     *   旧实现在 `if (driver === 's3')` 不命中后直接 `return LocalFileStorage`。
+     *   生产环境会悄悄写到容器本地盘 —— 容器重启后对象全丢，
+     *   而数据库里 READY 记录还在，用户点开就是 404。
+     */
+    for (const bad of ['S3', 'aws', 'filesystem', 's 3', 'local-']) {
+      expect(() => createStorage({ driver: bad, localDir: '/tmp' }), `driver=${bad}`).toThrow(
+        /未知的 STORAGE_DRIVER/,
+      );
+    }
+  });
+
+  it('合法 driver 名正常工作（memory / local / 留空）', () => {
+    expect(createStorage({ driver: 'memory', localDir: '/tmp' })).toBeInstanceOf(InMemoryStorage);
+    expect(createStorage({ driver: 'local', localDir: '/tmp' })).toBeInstanceOf(LocalFileStorage);
+    expect(createStorage({ localDir: '/tmp' })).toBeInstanceOf(LocalFileStorage);
+    // 尾随空格应被 trim 后接受
+    expect(createStorage({ driver: 'local ', localDir: '/tmp' })).toBeInstanceOf(LocalFileStorage);
+  });
+
+  it('driver=s3 但缺配置 → 构造时抛错', () => {
+    expect(() => createStorage({ driver: 's3', localDir: '/tmp' })).toThrow(/缺少 S3 配置/);
+  });
+
+  it('S3 必填项缺失 → 构造时抛错并点名缺哪个', () => {
+    const cases: Array<[Partial<typeof baseS3>, RegExp]> = [
+      [{ endpoint: '' }, /endpoint/],
+      [{ region: '' }, /region/],
+      [{ bucket: '' }, /bucket/],
+      [{ accessKeyId: '' }, /accessKeyId/],
+      [{ secretAccessKey: '' }, /secretAccessKey/],
+    ];
+    for (const [override, pattern] of cases) {
+      expect(
+        () =>
+          createStorage({
+            driver: 's3',
+            localDir: '/tmp',
+            s3: { ...baseS3, ...override },
+          }),
+        JSON.stringify(override),
+      ).toThrow(pattern);
+    }
+  });
+
+  it('endpoint 非法 URL → 构造时抛错', () => {
+    expect(() =>
+      createStorage({
+        driver: 's3',
+        localDir: '/tmp',
+        s3: { ...baseS3, endpoint: 'not-a-url' },
+      }),
+    ).toThrow(/不是合法 URL/);
+  });
+
+  it('endpoint 协议非 http/https → 构造时抛错', () => {
+    expect(() =>
+      createStorage({
+        driver: 's3',
+        localDir: '/tmp',
+        s3: { ...baseS3, endpoint: 'ftp://s3.example.com' },
+      }),
+    ).toThrow(/协议必须是 http\/https/);
+  });
+
+  it('bucket 名不合 S3 规范 → 构造时抛错', () => {
+    /**
+     * bucket 会拼进 path-style URL 与 SigV4 canonical URI。
+     * 含大写/下划线/斜杠会产生签名对不上的请求 —— 报 403，
+     * 而错误完全指不到"bucket 名写错了"。
+     */
+    for (const bad of ['Orbit-Test', 'orbit_test', 'a', 'orbit/test', 'orbit test']) {
+      expect(
+        () => createStorage({ driver: 's3', localDir: '/tmp', s3: { ...baseS3, bucket: bad } }),
+        `bucket=${bad}`,
+      ).toThrow(/bucket 名不合法/);
+    }
+  });
+
+  it('合法 S3 配置能构造出 S3Storage', () => {
+    const s = createStorage({ driver: 's3', localDir: '/tmp', s3: baseS3 });
+    expect(s).toBeInstanceOf(S3Storage);
+  });
+
+  it('isTest 优先级最高（即使 driver=s3 也用内存）', () => {
+    // 测试环境不该碰真实 S3 —— 即使 .env 里配了 s3 驱动
+    const s = createStorage({
+      driver: 's3',
+      isTest: true,
+      localDir: '/tmp',
+      s3: baseS3,
+    });
+    expect(s).toBeInstanceOf(InMemoryStorage);
   });
 });
