@@ -207,7 +207,7 @@ describe('P2-2: Worker 的检索 embedding 必须计费', () => {
 
   it('记账处写 EMBEDDING_TOKENS 事件', () => {
     expect(worker).toMatch(/kind: 'EMBEDDING_TOKENS'/);
-    expect(worker).toMatch(/idempotencyKey: `run-step:\$\{step\.id\}:embedding`/);
+    expect(worker).toMatch(/idempotencyKey: `run-step:\$\{stepId\}:embedding`/);
   });
 });
 

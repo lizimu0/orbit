@@ -315,7 +315,8 @@ describe('P2-1 多行 SMTP 响应的续行必须在所有阶段生效', () => {
     // 且必须带 continue
     const idx = mail.indexOf('} else if (isContinuation) {');
     const block = mail.slice(idx, idx + 200);
-    expect(block).toMatch(/continue;/);
+    // consumeResponseLine 用返回值表达"跳过本行"（等价于 continue）
+    expect(block).toMatch(/return 'next'/);
   });
 
   it('greeting 阶段也累积多行 banner', () => {

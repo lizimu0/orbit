@@ -1,5 +1,5 @@
 import { QUEUE_NAMES, RUN_ESTIMATED_TOKENS } from '@orbit/config';
-import { broadcastEvent, withTenant } from '@orbit/db';
+import { broadcastEvent, type PendingDeliveryIds, type TenantTx, withTenant } from '@orbit/db';
 import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -190,6 +190,283 @@ async function enqueueResume(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 审批事务（从路由 handler 抽出：handler 只负责编排，事务内分支各自成函数）
+// ---------------------------------------------------------------------------
+
+/** `tx.run.findFirst` 选中的行形状（只含本流程用到的列） */
+interface ApprovalRunRow {
+  id: string;
+  status: string;
+  output: unknown;
+  agentVersionId: string | null;
+  approvalSeq: number;
+  errorCode: string | null;
+}
+
+/** 事务回调的统一返回形状（handler 据此决定是否入队恢复任务） */
+interface ApprovalTxResult {
+  runId: string;
+  status: 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'AWAITING_APPROVAL';
+  deduplicated: boolean;
+  approvalSeq: number;
+  nextNodeId?: string;
+  pending?: PendingDeliveryIds;
+}
+
+interface ApprovalTxContext {
+  tx: TenantTx;
+  tenantId: string;
+  runId: string;
+  userId: string;
+  decision: 'approve' | 'reject';
+  comment: string | undefined;
+  expectedApprovalSeq: number;
+  approvalHold: Awaited<ReturnType<typeof holdQuota>> | null;
+}
+
+/**
+ * ⚠️ **拒绝「针对上一个审批节点的迟到重试」（第十二轮 P1-3）。**
+ *
+ *   幂等检查只判断"当前是否在等审批"，无法区分这个请求原本是发给哪个节点的。
+ *   于是：
+ *
+ *     节点 1 审批通过（approvalSeq: 0 → 1）
+ *     → Worker 执行到节点 2，再次挂起
+ *     → 节点 1 的迟到重试到达
+ *     → 状态确实是 AWAITING_APPROVAL → **节点 2 被别人的旧请求放行**
+ *
+ *   `run.approvalSeq` 是"已经通过了几次审批"。
+ *   客户端审批第 N 个节点时必须声明 N；若此刻数据库已 >= N，
+ *   说明那个节点早就处理完了 —— 这次是重试，直接拒绝，
+ *   绝不能让它落到下一个节点上。
+ *
+ *   注意用 409（冲突）而不是 400：请求本身合法，只是时序过期了。
+ *   前端收到这个码应当刷新运行详情，而不是重试。
+ *
+ * ⚠️ **区分"过期重试"与"同一请求的成功重试"（第十三轮 P2-1）。**
+ *
+ *   `run.approvalSeq` 是**已通过的次数**。客户端审批第 N 个节点时传 N。
+ *
+ *   两种「序号已经追上」的情形，含义完全不同：
+ *
+ *     A) **同一次审批的重复提交**（网络超时后客户端重发）
+ *        第一次成功了 → approvalSeq 从 N-1 变成 N
+ *        重试时传的仍是 N → `approvalSeq >= expected` 成立
+ *        但这次审批**已经生效**了，用户其实成功了。
+ *
+ *     B) **上一个节点的迟到重试**（真正要防的）
+ *        节点 N 早已通过，worker 已走到节点 N+1 并再次挂起
+ *        此时传 N 就是过期请求，绝不能放行节点 N+1。
+ *
+ *   两者的区分点：**run 当前的状态**。
+ *     · 情形 A：run 已不等待审批（QUEUED/RUNNING/SUCCEEDED/FAILED）
+ *       → 本次是重复提交，返回成功幂等结果（走到下面的 status 映射）
+ *     · 情形 B：run 又变成 AWAITING_APPROVAL（在等下一个节点）
+ *       → 本次是过期重试，必须拒绝
+ *
+ *   早期只判断序号，把 A 也拒成 409 ——
+ *   用户看到「已处理完成」，会以为审批失败而去找人重试。
+ */
+function assertApprovalSeqFresh(run: ApprovalRunRow, expectedApprovalSeq: number): void {
+  const isWaitingAgain = run.status === 'AWAITING_APPROVAL';
+  if (run.approvalSeq >= expectedApprovalSeq && isWaitingAgain) {
+    throw new AppError(
+      'APPROVAL_ALREADY_DECIDED',
+      `第 ${expectedApprovalSeq} 次审批已经处理完成（当前已进行到第 ${run.approvalSeq + 1} 次），本次请求是过期重试`,
+      409,
+      { approvalSeq: run.approvalSeq, expectedApprovalSeq },
+    );
+  }
+}
+
+/**
+ * 幂等：已经不在「等待审批」状态说明处理过了。
+ *
+ * 返回**数据库里的真实状态**，不要自己发明映射。
+ *
+ * 早期有两处错乱：
+ *   1. 已 SUCCEEDED 的运行再次提交时返回 `FAILED`
+ *      —— 审批人看到"失败"，实际这个运行早已成功完成
+ *   2. 已 RUNNING 的返回 `QUEUED`
+ *      —— 前端会以为还在排队，实际已在执行
+ *
+ * 幂等语义是"再调一次得到同样结论"，那就该原样返回当前状态。
+ */
+function idempotentApprovalResult(run: ApprovalRunRow): ApprovalTxResult {
+  const mapped =
+    run.status === 'RUNNING'
+      ? ('RUNNING' as const)
+      : run.status === 'SUCCEEDED'
+        ? ('SUCCEEDED' as const)
+        : run.status === 'FAILED' || run.status === 'CANCELLED'
+          ? ('FAILED' as const)
+          : ('QUEUED' as const);
+  return { runId: run.id, status: mapped, deduplicated: true, approvalSeq: run.approvalSeq };
+}
+
+/** 拒绝分支：直接终止 run 并广播 run.failed */
+async function rejectApprovalRun(
+  ctx: ApprovalTxContext,
+  run: ApprovalRunRow,
+): Promise<ApprovalTxResult> {
+  const { tx, tenantId, runId, userId, comment } = ctx;
+  await tx.run.update({
+    where: { id: runId },
+    data: {
+      status: 'FAILED',
+      errorCode: 'APPROVAL_REJECTED',
+      errorMessage: comment ? `审批被拒绝：${comment}` : '审批被拒绝，运行已终止',
+      endedAt: new Date(),
+      output: {
+        ...(run.output && typeof run.output === 'object' ? run.output : {}),
+        approval: {
+          decision: 'reject',
+          by: userId,
+          at: new Date().toISOString(),
+          ...(comment ? { comment } : {}),
+        },
+      } as never,
+    },
+  });
+
+  // 拒绝是终态：必须广播 run.failed（早期完全没发）
+  const rejectedBroadcast = await broadcastEvent(tx, tenantId, {
+    event: 'run.failed',
+    occurredAt: new Date().toISOString(),
+    idempotencyKey: `run:${runId}:run.failed`,
+    data: {
+      runId,
+      agentVersionId: run.agentVersionId,
+      status: 'failed',
+      error: comment ? `审批被拒绝：${comment}` : '审批被拒绝，运行已终止',
+    },
+  });
+  return {
+    runId,
+    status: 'FAILED',
+    deduplicated: false,
+    // 带出事务的「待入队」容器（只能消费，不能读 id）
+    pending: rejectedBroadcast.pending,
+    // 拒绝也是"这次审批已决定"，序号同样前进
+    approvalSeq: run.approvalSeq + 1,
+  };
+}
+
+/**
+ * 通过且审批节点无出边 = 审批即终点：直接标记 SUCCEEDED 并广播 run.succeeded。
+ *
+ * ⚠️ **终态必须广播 Webhook。**
+ *
+ * 早期终点通过（SUCCEEDED）不发事件：订阅了 run.succeeded 的
+ * 外部系统永远收不到通知，只能靠轮询 —— 而 run 已不会再变化。
+ *
+ * idempotencyKey 与 Worker 用同一格式，保证两条路径的事件可互相去重。
+ *
+ * ⚠️ 返回 **SUCCEEDED**，不是 QUEUED。
+ *
+ * 上面写库是 SUCCEEDED（审批即终点，运行已结束），
+ * 早期却返回 QUEUED —— 前端会显示"排队中"并一直轮询，
+ * 而实际上这个 run 永远不会再被任何 worker 处理。
+ *
+ * `deliveryIds` 必须带出事务，由事务外的统一入口入队（P2-3）：
+ * `broadcastEvent` 只写 `webhook_delivery` 行、**不负责投递**，
+ * 在事务内入队会让"事务回滚了但任务已发出"变成可能。
+ */
+async function approveTerminalRun(
+  ctx: ApprovalTxContext,
+  run: ApprovalRunRow,
+): Promise<ApprovalTxResult> {
+  const { tx, tenantId, runId, userId, comment } = ctx;
+  await tx.run.update({
+    where: { id: runId },
+    data: {
+      status: 'SUCCEEDED',
+      endedAt: new Date(),
+      output: {
+        ...(run.output && typeof run.output === 'object' ? run.output : {}),
+        approval: {
+          decision: 'approve',
+          by: userId,
+          at: new Date().toISOString(),
+          ...(comment ? { comment } : {}),
+        },
+        note: '审批节点为终点，无需继续执行',
+      } as never,
+    },
+  });
+
+  const succeededBroadcast = await broadcastEvent(tx, tenantId, {
+    event: 'run.succeeded',
+    occurredAt: new Date().toISOString(),
+    idempotencyKey: `run:${runId}:run.succeeded`,
+    data: { runId, agentVersionId: run.agentVersionId, status: 'succeeded' },
+  });
+
+  return {
+    runId,
+    status: 'SUCCEEDED' as const,
+    deduplicated: false,
+    pending: succeededBroadcast.pending,
+    approvalSeq: run.approvalSeq + 1,
+  };
+}
+
+/** 审批事务体：行锁 → 状态机分支。返回值由 handler 决定后续入队动作。 */
+async function decideApprovalInTx(ctx: ApprovalTxContext): Promise<ApprovalTxResult> {
+  const { tx, runId, decision, expectedApprovalSeq } = ctx;
+
+  /**
+   * ⚠️ **必须行锁（P1-4）。**
+   *
+   * 早期是 `findFirst` 读状态 → 后面无条件 `update`：
+   *   两个并发的 approve / reject 都读到 AWAITING_APPROVAL
+   *   → 都通过幂等检查 → 后一个覆盖前一个
+   *   → 审批人看到"已通过"，但实际可能是"已拒绝"，
+   *     或者同一 run 被投递两次（重复执行 + 双倍计费）。
+   *
+   * `SELECT ... FOR UPDATE` 让并发的审批请求串行化：
+   * 第二个请求会等第一个提交，然后读到新状态，走幂等分支。
+   */
+  await tx.$queryRaw`SELECT id FROM runs WHERE id = ${runId} AND tenant_id = ${ctx.tenantId} FOR UPDATE`;
+
+  const run = await tx.run.findFirst({
+    where: { id: runId, tenantId: ctx.tenantId },
+    select: {
+      id: true,
+      status: true,
+      output: true,
+      agentId: true,
+      agentVersionId: true,
+      // 独立列，不会被 worker 的 output 覆盖影响（见下方 approvalSeq 说明）
+      approvalSeq: true,
+      /** 用于识别"审批已通过、仅入队失败"的可重试状态 */
+      errorCode: true,
+    },
+  });
+  if (!run) throw new NotFoundError('运行不存在');
+
+  assertApprovalSeqFresh(run, expectedApprovalSeq);
+
+  const retried = await tryRetryFailedEnqueue(ctx, run);
+  if (retried) return retried;
+
+  if (run.status !== 'AWAITING_APPROVAL') {
+    return idempotentApprovalResult(run);
+  }
+
+  const nextNodeId = readSnapshot(run.output)?.nextNodeId ?? null;
+
+  if (decision === 'reject') {
+    return rejectApprovalRun(ctx, run);
+  }
+  // 通过：需要知道从哪继续；审批节点没有出边 = 审批就是终点，直接标记成功
+  if (!nextNodeId) {
+    return approveTerminalRun(ctx, run);
+  }
+  return approveResumeRun(ctx, run, nextNodeId);
+}
+
 export const approvalRoutes: FastifyPluginAsync = async (app) => {
   const router = app.withTypeProvider<ZodTypeProvider>();
 
@@ -306,332 +583,18 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
 
       let approvalCommitted = false;
       try {
-        const result = await withTenant(tenantId, async (tx) => {
-          /**
-           * ⚠️ **必须行锁（P1-4）。**
-           *
-           * 早期是 `findFirst` 读状态 → 后面无条件 `update`：
-           *   两个并发的 approve / reject 都读到 AWAITING_APPROVAL
-           *   → 都通过幂等检查 → 后一个覆盖前一个
-           *   → 审批人看到"已通过"，但实际可能是"已拒绝"，
-           *     或者同一 run 被投递两次（重复执行 + 双倍计费）。
-           *
-           * `SELECT ... FOR UPDATE` 让并发的审批请求串行化：
-           * 第二个请求会等第一个提交，然后读到新状态，走幂等分支。
-           */
-          await tx.$queryRaw`SELECT id FROM runs WHERE id = ${runId} AND tenant_id = ${tenantId} FOR UPDATE`;
-
-          const run = await tx.run.findFirst({
-            where: { id: runId, tenantId },
-            select: {
-              id: true,
-              status: true,
-              output: true,
-              agentId: true,
-              agentVersionId: true,
-              // 独立列，不会被 worker 的 output 覆盖影响（见下方 approvalSeq 说明）
-              approvalSeq: true,
-              /** 用于识别"审批已通过、仅入队失败"的可重试状态 */
-              errorCode: true,
-            },
-          });
-          if (!run) throw new NotFoundError('运行不存在');
-
-          /**
-           * ⚠️ **拒绝「针对上一个审批节点的迟到重试」（第十二轮 P1-3）。**
-           *
-           *   幂等检查（下面那段）只判断"当前是否在等审批"，无法区分
-           *   这个请求原本是发给哪个节点的。于是：
-           *
-           *     节点 1 审批通过（approvalSeq: 0 → 1）
-           *     → Worker 执行到节点 2，再次挂起
-           *     → 节点 1 的迟到重试到达
-           *     → 状态确实是 AWAITING_APPROVAL → **节点 2 被别人的旧请求放行**
-           *
-           *   `run.approvalSeq` 是"已经通过了几次审批"。
-           *   客户端审批第 N 个节点时必须声明 N；若此刻数据库已 >= N，
-           *   说明那个节点早就处理完了 —— 这次是重试，直接拒绝，
-           *   绝不能让它落到下一个节点上。
-           *
-           *   注意用 409（冲突）而不是 400：请求本身合法，只是时序过期了。
-           *   前端收到这个码应当刷新运行详情，而不是重试。
-           */
-          /**
-           * ⚠️ **区分"过期重试"与"同一请求的成功重试"（第十三轮 P2-1）。**
-           *
-           *   `run.approvalSeq` 是**已通过的次数**。客户端审批第 N 个节点时传 N。
-           *
-           *   两种「序号已经追上」的情形，含义完全不同：
-           *
-           *     A) **同一次审批的重复提交**（网络超时后客户端重发）
-           *        第一次成功了 → approvalSeq 从 N-1 变成 N
-           *        重试时传的仍是 N → `approvalSeq >= expected` 成立
-           *        但这次审批**已经生效**了，用户其实成功了。
-           *
-           *     B) **上一个节点的迟到重试**（真正要防的）
-           *        节点 N 早已通过，worker 已走到节点 N+1 并再次挂起
-           *        此时传 N 就是过期请求，绝不能放行节点 N+1。
-           *
-           *   两者的区分点：**run 当前的状态**。
-           *     · 情形 A：run 已不等待审批（QUEUED/RUNNING/SUCCEEDED/FAILED）
-           *       → 本次是重复提交，返回成功幂等结果（走到下面的 status 映射）
-           *     · 情形 B：run 又变成 AWAITING_APPROVAL（在等下一个节点）
-           *       → 本次是过期重试，必须拒绝
-           *
-           *   早期只判断序号，把 A 也拒成 409 ——
-           *   用户看到「已处理完成」，会以为审批失败而去找人重试。
-           */
-          const isWaitingAgain = run.status === 'AWAITING_APPROVAL';
-          if (run.approvalSeq >= expectedApprovalSeq && isWaitingAgain) {
-            throw new AppError(
-              'APPROVAL_ALREADY_DECIDED',
-              `第 ${expectedApprovalSeq} 次审批已经处理完成（当前已进行到第 ${run.approvalSeq + 1} 次），本次请求是过期重试`,
-              409,
-              { approvalSeq: run.approvalSeq, expectedApprovalSeq },
-            );
-          }
-
-          /**
-           * ⚠️ **入队失败后的重试必须能真的重试（第六次复审 P1）。**
-           *
-           *   首次 approve 走到入队时队列不可用：
-           *     · 事务已提交 → run 被标成 `FAILED` + `errorCode = QUEUE_UNAVAILABLE`
-           *     · 接口返回 503，提示"请重试"
-           *
-           *   但原样重试时，状态已经不是 AWAITING_APPROVAL → 走到下面的幂等分支
-           *   → 原样返回 `FAILED` + `deduplicated: true`，**永远不会重新入队**。
-           *
-           *   用户看到"请重试"，重试得到"已失败"—— 队列恢复后这个 run 仍然死着。
-           *   而它其实只差一次入队：审批早已通过、下游节点一个都没跑。
-           *
-           *   修复：把 `FAILED + QUEUE_UNAVAILABLE` 识别为「审批已通过、只是没投递出去」，
-           *   允许本次重试**重新入队**（幂等地推进 approvalSeq 并重新置 QUEUED）。
-           *
-           *   安全边界：
-           *     · 只对这种特定 errorCode 放开 —— 真正的业务失败（APPROVAL_REJECTED 等）
-           *       仍然走幂等返回，不会被"重试"变成成功
-           *     · 仍然要 decision === 'approve'（reject 重试没意义）
-           *     · 重新入队用与首次相同的 jobId 规则（approvalSeq 不变 → 幂等）
-           */
-          const retryableEnqueueFailure =
-            run.status === 'FAILED' &&
-            run.errorCode === 'QUEUE_UNAVAILABLE' &&
-            decision === 'approve';
-
-          if (retryableEnqueueFailure) {
-            const retrySnapshot = readSnapshot(run.output);
-            const retryNextNodeId = retrySnapshot?.nextNodeId ?? null;
-            if (retryNextNodeId) {
-              /**
-               * 不推进 approvalSeq：这次重试针对的是**同一次审批**，
-               * jobId 必须与首次一致，BullMQ 才能把它当作同一条任务。
-               */
-              const retrySeq = run.approvalSeq;
-              await tx.run.update({
-                where: { id: runId },
-                data: {
-                  status: 'QUEUED',
-                  errorCode: null,
-                  errorMessage: null,
-                  endedAt: null,
-                  /** 清掉可能残留的 owner，让 worker 能认领 */
-                  claimedByJobId: null,
-                },
-              });
-              return {
-                runId,
-                status: 'QUEUED' as const,
-                deduplicated: false,
-                nextNodeId: retryNextNodeId,
-                approvalSeq: retrySeq,
-              };
-            }
-            // 没有续跑目标（理论上不该出现）：退回幂等 FAILED 更安全
-          }
-
-          // 幂等：已经不在「等待审批」状态说明处理过了
-          if (run.status !== 'AWAITING_APPROVAL') {
-            /**
-             * 返回**数据库里的真实状态**，不要自己发明映射。
-             *
-             * 早期有两处错乱：
-             *   1. 已 SUCCEEDED 的运行再次提交时返回 `FAILED`
-             *      —— 审批人看到"失败"，实际这个运行早已成功完成
-             *   2. 已 RUNNING 的返回 `QUEUED`
-             *      —— 前端会以为还在排队，实际已在执行
-             *
-             * 幂等语义是"再调一次得到同样结论"，那就该原样返回当前状态。
-             */
-            const mapped =
-              run.status === 'RUNNING'
-                ? ('RUNNING' as const)
-                : run.status === 'SUCCEEDED'
-                  ? ('SUCCEEDED' as const)
-                  : run.status === 'FAILED' || run.status === 'CANCELLED'
-                    ? ('FAILED' as const)
-                    : ('QUEUED' as const);
-            return { runId, status: mapped, deduplicated: true, approvalSeq: run.approvalSeq };
-          }
-
-          const snapshot = readSnapshot(run.output);
-          const nextNodeId = snapshot?.nextNodeId ?? null;
-
-          // --- 拒绝：直接终止 ---
-          if (decision === 'reject') {
-            await tx.run.update({
-              where: { id: runId },
-              data: {
-                status: 'FAILED',
-                errorCode: 'APPROVAL_REJECTED',
-                errorMessage: comment ? `审批被拒绝：${comment}` : '审批被拒绝，运行已终止',
-                endedAt: new Date(),
-                output: {
-                  ...(run.output && typeof run.output === 'object' ? run.output : {}),
-                  approval: {
-                    decision: 'reject',
-                    by: userId,
-                    at: new Date().toISOString(),
-                    ...(comment ? { comment } : {}),
-                  },
-                } as never,
-              },
-            });
-
-            // 拒绝是终态：必须广播 run.failed（早期完全没发）
-            const rejectedBroadcast = await broadcastEvent(tx, tenantId, {
-              event: 'run.failed',
-              occurredAt: new Date().toISOString(),
-              idempotencyKey: `run:${runId}:run.failed`,
-              data: {
-                runId,
-                agentVersionId: run.agentVersionId,
-                status: 'failed',
-                error: comment ? `审批被拒绝：${comment}` : '审批被拒绝，运行已终止',
-              },
-            });
-            return {
-              runId,
-              status: 'FAILED' as const,
-              deduplicated: false,
-              // 带出事务的「待入队」容器（只能消费，不能读 id）
-              pending: rejectedBroadcast.pending,
-              // 拒绝也是"这次审批已决定"，序号同样前进
-              approvalSeq: run.approvalSeq + 1,
-            };
-          }
-
-          // --- 通过：需要知道从哪继续 ---
-          if (!nextNodeId) {
-            // 审批节点没有出边 = 审批就是终点，直接标记成功
-            await tx.run.update({
-              where: { id: runId },
-              data: {
-                status: 'SUCCEEDED',
-                endedAt: new Date(),
-                output: {
-                  ...(run.output && typeof run.output === 'object' ? run.output : {}),
-                  approval: {
-                    decision: 'approve',
-                    by: userId,
-                    at: new Date().toISOString(),
-                    ...(comment ? { comment } : {}),
-                  },
-                  note: '审批节点为终点，无需继续执行',
-                } as never,
-              },
-            });
-            /**
-             * ⚠️ **终态必须广播 Webhook。**
-             *
-             * 早期终点通过（SUCCEEDED）不发事件：订阅了 run.succeeded 的
-             * 外部系统永远收不到通知，只能靠轮询 —— 而 run 已不会再变化。
-             *
-             * idempotencyKey 与 Worker 用同一格式，保证两条路径的事件可互相去重。
-             */
-            const succeededBroadcast = await broadcastEvent(tx, tenantId, {
-              event: 'run.succeeded',
-              occurredAt: new Date().toISOString(),
-              idempotencyKey: `run:${runId}:run.succeeded`,
-              data: { runId, agentVersionId: run.agentVersionId, status: 'succeeded' },
-            });
-
-            /**
-             * ⚠️ 返回 **SUCCEEDED**，不是 QUEUED。
-             *
-             * 上面写库是 SUCCEEDED（审批即终点，运行已结束），
-             * 早期却返回 QUEUED —— 前端会显示"排队中"并一直轮询，
-             * 而实际上这个 run 永远不会再被任何 worker 处理。
-             *
-             * `deliveryIds` 必须带出事务，由事务外的统一入口入队（P2-3）：
-             * `broadcastEvent` 只写 `webhook_delivery` 行、**不负责投递**，
-             * 在事务内入队会让"事务回滚了但任务已发出"变成可能。
-             */
-            return {
-              runId,
-              status: 'SUCCEEDED' as const,
-              deduplicated: false,
-              pending: succeededBroadcast.pending,
-              approvalSeq: run.approvalSeq + 1,
-            };
-          }
-
-          // 重新置为 QUEUED：worker 会从 resumeFromNodeId 继续
-          //
-          // approvalSeq：本次是该 run 的第几次审批（从 1 开始）。
-          // 用于生成稳定的 jobId —— 同一事件不同时间戳是错的（见 enqueueResume 说明），
-          // 但两次不同的审批必须得到不同的 id，否则第二次会被去重丢弃。
-          //
-          // ⚠️ **必须用独立的数据库列，不能从 run.output 里读。**
-          //
-          //   早期从 `run.output.approvalSeq` 取。但 worker 恢复执行时会
-          //   **覆盖 output**（写入新的节点结果与 resume 快照），
-          //   序列号随之丢失 → 第二次审批又算出 1
-          //   → jobId 与第一次相同 → BullMQ 当作重复任务丢弃
-          //   → run 永远停在 QUEUED，且没有任何错误。
-          //
-          //   实测：含多个审批节点的 Agent 无法继续。
-          const approvalSeq = run.approvalSeq + 1;
-
-          /**
-           * ⚠️ 额度已在**事务外**预扣完毕（见 handler 开头的 precheck）。
-           *
-           *   这里只断言"该有时真的有"，**不再**在事务内调用 holdQuota ——
-           *   那会申请第二条连接，单连接池下与行锁互相等死（第六次复审 P1）。
-           *
-           *   若预检与服务端状态不一致（预检说不需要、实际需要），
-           *   说明状态在两次读之间变了。此时**宁可失败**也不要"没占额度就开始跑"：
-           *   放过去等于让一次 Agent 运行完全绕过配额。
-           */
-          if (!approvalHold) {
-            throw new AppError(
-              'APPROVAL_STATE_CHANGED',
-              '运行状态在审批过程中发生变化，请刷新后重试',
-              409,
-            );
-          }
-
-          await tx.run.update({
-            where: { id: runId },
-            data: {
-              status: 'QUEUED',
-              errorCode: null,
-              errorMessage: null,
-              endedAt: null,
-              approvalSeq,
-              output: {
-                ...(run.output && typeof run.output === 'object' ? run.output : {}),
-                approval: {
-                  decision: 'approve',
-                  by: userId,
-                  at: new Date().toISOString(),
-                  ...(comment ? { comment } : {}),
-                },
-              } as never,
-            },
-          });
-
-          return { runId, status: 'QUEUED' as const, deduplicated: false, nextNodeId, approvalSeq };
-        });
+        const result = await withTenant(tenantId, async (tx) =>
+          decideApprovalInTx({
+            tx,
+            tenantId,
+            runId,
+            userId,
+            decision,
+            comment,
+            expectedApprovalSeq,
+            approvalHold,
+          }),
+        );
 
         // 入队在事务外：事务回滚时不该有任务发出
         if (
@@ -727,3 +690,127 @@ export const approvalRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 };
+
+/**
+ * ⚠️ **入队失败后的重试必须能真的重试（第六次复审 P1）。**
+ *
+ *   首次 approve 走到入队时队列不可用：
+ *     · 事务已提交 → run 被标成 `FAILED` + `errorCode = QUEUE_UNAVAILABLE`
+ *     · 接口返回 503，提示"请重试"
+ *
+ *   但原样重试时，状态已经不是 AWAITING_APPROVAL → 会走到幂等分支
+ *   → 原样返回 `FAILED` + `deduplicated: true`，**永远不会重新入队**。
+ *
+ *   用户看到"请重试"，重试得到"已失败"—— 队列恢复后这个 run 仍然死着。
+ *   而它其实只差一次入队：审批早已通过、下游节点一个都没跑。
+ *
+ *   修复：把 `FAILED + QUEUE_UNAVAILABLE` 识别为「审批已通过、只是没投递出去」，
+ *   允许本次重试**重新入队**（幂等地推进 approvalSeq 并重新置 QUEUED）。
+ *
+ *   安全边界：
+ *     · 只对这种特定 errorCode 放开 —— 真正的业务失败（APPROVAL_REJECTED 等）
+ *       仍然走幂等返回，不会被"重试"变成成功
+ *     · 仍然要 decision === 'approve'（reject 重试没意义）
+ *     · 重新入队用与首次相同的 jobId 规则（approvalSeq 不变 → 幂等）
+ *
+ * 返回 null 表示不适用（调用方继续走常规分支）。
+ */
+async function tryRetryFailedEnqueue(
+  ctx: ApprovalTxContext,
+  run: ApprovalRunRow,
+): Promise<ApprovalTxResult | null> {
+  const { tx, runId, decision } = ctx;
+  const retryableEnqueueFailure =
+    run.status === 'FAILED' && run.errorCode === 'QUEUE_UNAVAILABLE' && decision === 'approve';
+  if (retryableEnqueueFailure) {
+    const retryNextNodeId = readSnapshot(run.output)?.nextNodeId ?? null;
+    // 没有续跑目标（理论上不该出现）：退回幂等 FAILED 更安全
+    if (!retryNextNodeId) return null;
+
+    /**
+     * 不推进 approvalSeq：这次重试针对的是**同一次审批**，
+     * jobId 必须与首次一致，BullMQ 才能把它当作同一条任务。
+     */
+    const retrySeq = run.approvalSeq;
+    await tx.run.update({
+      where: { id: runId },
+      data: {
+        status: 'QUEUED',
+        errorCode: null,
+        errorMessage: null,
+        endedAt: null,
+        /** 清掉可能残留的 owner，让 worker 能认领 */
+        claimedByJobId: null,
+      },
+    });
+    return {
+      runId,
+      status: 'QUEUED',
+      deduplicated: false,
+      nextNodeId: retryNextNodeId,
+      approvalSeq: retrySeq,
+    };
+  }
+  return null;
+}
+
+/**
+ * 通过且有下游节点：重新置 QUEUED，worker 从 resumeFromNodeId 继续。
+ *
+ * approvalSeq：本次是该 run 的第几次审批（从 1 开始）。
+ * 用于生成稳定的 jobId —— 同一事件不同时间戳是错的（见 enqueueResume 说明），
+ * 但两次不同的审批必须得到不同的 id，否则第二次会被去重丢弃。
+ *
+ * ⚠️ **必须用独立的数据库列，不能从 run.output 里读。**
+ *
+ *   早期从 `run.output.approvalSeq` 取。但 worker 恢复执行时会
+ *   **覆盖 output**（写入新的节点结果与 resume 快照），
+ *   序列号随之丢失 → 第二次审批又算出 1
+ *   → jobId 与第一次相同 → BullMQ 当作重复任务丢弃
+ *   → run 永远停在 QUEUED，且没有任何错误。
+ *
+ *   实测：含多个审批节点的 Agent 无法继续。
+ *
+ * ⚠️ 额度已在**事务外**预扣完毕（见 handler 开头的 precheck）。
+ *
+ *   这里只断言"该有时真的有"，**不再**在事务内调用 holdQuota ——
+ *   那会申请第二条连接，单连接池下与行锁互相等死（第六次复审 P1）。
+ *
+ *   若预检与服务端状态不一致（预检说不需要、实际需要），
+ *   说明状态在两次读之间变了。此时**宁可失败**也不要"没占额度就开始跑"：
+ *   放过去等于让一次 Agent 运行完全绕过配额。
+ */
+async function approveResumeRun(
+  ctx: ApprovalTxContext,
+  run: ApprovalRunRow,
+  nextNodeId: string,
+): Promise<ApprovalTxResult> {
+  const { tx, runId, userId, comment, approvalHold } = ctx;
+  const approvalSeq = run.approvalSeq + 1;
+
+  if (!approvalHold) {
+    throw new AppError('APPROVAL_STATE_CHANGED', '运行状态在审批过程中发生变化，请刷新后重试', 409);
+  }
+
+  await tx.run.update({
+    where: { id: runId },
+    data: {
+      status: 'QUEUED',
+      errorCode: null,
+      errorMessage: null,
+      endedAt: null,
+      approvalSeq,
+      output: {
+        ...(run.output && typeof run.output === 'object' ? run.output : {}),
+        approval: {
+          decision: 'approve',
+          by: userId,
+          at: new Date().toISOString(),
+          ...(comment ? { comment } : {}),
+        },
+      } as never,
+    },
+  });
+
+  return { runId, status: 'QUEUED', deduplicated: false, nextNodeId, approvalSeq };
+}

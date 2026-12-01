@@ -189,258 +189,195 @@ function resolvePath(path: string, scope: Record<string, unknown>): unknown {
   return current;
 }
 
+/** 跨跳共享的可变状态（重定向会改写 url/method/body/headers） */
+interface RedirectState {
+  currentUrl: string;
+  /** 历史所有跳的 IP（用于日志审计与返回结果） */
+  resolvedIps: string[];
+  /** 当前这一跳的 IP —— 实际建立连接时用的就是它 */
+  hopResolvedIps: string[];
+  method: string;
+  body?: string;
+  headers: Record<string, string>;
+}
+
+const CREDENTIAL_HEADER_RE =
+  /^(authorization|cookie|proxy-authorization|x-api-key.*|.*token.*|.*secret.*)$/i;
+
 /**
- * 执行 HTTP 工具。
+ * 跨源重定向的副作用（在更新 currentUrl **之前**调用）：
  *
- * 所有错误都被归一化为 `ok: false` 而不是抛出：
- *   工具调用失败应该让 Agent 知道「这个工具不能用了」并决定下一步，
- *   而不是让整个 run 崩溃。
+ * ⚠️ **跨源重定向必须剥离凭证与 body。**
+ *
+ * 原始实现把 `headers` 原样带到下一跳：
+ *   - `Authorization` / `Cookie` / 自定义 API Key 头 → **泄露给第三方站点**
+ *   - POST 的 body 继续发给重定向目标 → 内部数据外泄
+ *
+ * 这与浏览器行为不一致，也是 OWASP 明确列出的风险：
+ * 攻击者只需让一个合法 URL 302 到自己的服务器，就能拿到调用方的全部凭据。
+ *
+ * 规则（按 Fetch 规范简化）：
+ *   1. 跨源 → 删除所有凭证类头
+ *   2. 301/302 且原方法为 POST → 降级为 GET（浏览器同款行为）
+ *      303 → 一律 GET
+ *      307/308 → 保持方法与 body
  */
-export async function executeHttpTool(
-  config: HttpToolConfig,
-  input: ToolExecutionInput,
-  options: HttpToolOptions = {},
-): Promise<ToolExecutionResult> {
-  const startedAt = Date.now();
-  /**
-   * ⚠️ **必须保留"是否显式注入"这个信息（第十四轮）。**
-   *
-   *   早期写 `options.fetchImpl ?? fetch` —— 生产环境也总是有值（默认全局 fetch），
-   *   于是"有没有注入"无从区分。下面的 SSRF 修复要靠这个判断：
-   *     · 显式注入（测试）→ 走注入实现，不涉及真实 DNS
-   *     · 未注入（生产）  → 必须走 pinned lookup，否则 DNS rebinding 可绕过检查
-   *
-   *   直接判 `options.fetchImpl !== undefined` 而不是判变量是否有值。
-   */
-  const injectedFetch = options.fetchImpl;
-  // let：跨源 301/302/303 重定向需要按 RFC 降级为 GET
-  let method = config.method ?? 'GET';
-  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-
-  const scope: Record<string, unknown> = { ...input.context, ...input.args };
-
-  // --- 1) 模板替换 ---
-  const renderedUrl = renderTemplate(config.url, scope);
-
-  // --- 2) URL 安全校验（发请求之前） ---
-  let vetted: VettedUrl;
-  try {
-    vetted = await vetUrl(renderedUrl, options);
-  } catch (error) {
-    return {
-      ok: false,
-      status: 0,
-      body: null,
-      finalUrl: renderedUrl,
-      resolvedIps: [],
-      latencyMs: Date.now() - startedAt,
-      error: error instanceof SsrfError ? `${error.message}（${error.code}）` : String(error),
-    };
-  }
-
-  const headers: Record<string, string> = {
-    accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
-    'user-agent': 'Orbit-ToolCall/1.0',
-  };
-  for (const [key, value] of Object.entries(config.headers ?? {})) {
-    headers[key.toLowerCase()] = renderTemplate(value, scope);
-  }
-
-  // 非 GET 才带 body
-  let body: string | undefined;
-  if (method !== 'GET' && config.bodyTemplate) {
-    const rendered = renderTemplate(config.bodyTemplate, scope);
-    body = rendered;
-    if (!headers['content-type']) {
-      headers['content-type'] = 'application/json';
+function applyRedirectRules(state: RedirectState, nextUrl: URL, status: number): void {
+  const prevOrigin = new URL(state.currentUrl).origin;
+  const nextOrigin = nextUrl.origin;
+  if (prevOrigin !== nextOrigin) {
+    for (const key of Object.keys(state.headers)) {
+      if (CREDENTIAL_HEADER_RE.test(key.toLowerCase())) {
+        delete state.headers[key];
+      }
     }
   }
 
-  // --- 3) 发请求（手动处理重定向） ---
-  let currentUrl = vetted.url.toString();
-  /** 历史所有跳的 IP（用于日志审计与返回结果） */
-  let resolvedIps = vetted.resolvedIps;
-  /**
-   * **当前这一跳**的 IP —— 实际建立连接时用的就是它。
-   *
-   * 与 `resolvedIps` 分开：后者是累加的审计记录，
-   * 拿它去 lookup 会把上一跳的 IP 也塞进来。
-   */
-  let hopResolvedIps = vetted.resolvedIps;
-  let response: Response | null = null;
+  const shouldDowngradeToGet =
+    status === 303 || ((status === 301 || status === 302) && state.method.toUpperCase() === 'POST');
+  if (shouldDowngradeToGet) {
+    state.method = 'GET';
+    state.body = undefined;
+    // GET 不应再带 content-type（会让某些服务端困惑）
+    for (const key of Object.keys(state.headers)) {
+      if (key.toLowerCase() === 'content-type') delete state.headers[key];
+    }
+  }
+}
 
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    let hopResponse: Response;
-    try {
-      /**
-       * ⚠️ **请求必须钉在已校验的 IP 上（第十四轮）。**
-       *
-       *   早期这里直接 `fetch(currentUrl)` —— 那是**第二次 DNS 解析**。
-       *   `vetUrl` 与 `fetch` 之间若发生 DNS rebinding，检查就被绕过：
-       *     t0  vetUrl('evil.com') → 1.2.3.4（公网，放行）
-       *     t1  DNS 改指向 169.254.169.254
-       *     t2  fetch('evil.com')  → 元数据服务  ← 检查失效
-       *
-       *   现在把 `vetUrl` 的结果作为唯一连接目标（`pinnedLookup`）。
-       *
-       *   测试注入 `fetchImpl` 时仍走旧路径：单测不涉及真实 DNS，
-       *   保留注入点是为了让重定向/凭据剥离等逻辑可测。
-       */
-      hopResponse = injectedFetch
-        ? await injectedFetch(currentUrl, {
-            method,
-            headers,
-            ...(body !== undefined ? { body } : {}),
-            // **关键**：绝不自动跟随。跟随就等于把 SSRF 防护作废。
-            redirect: 'manual',
-            signal: AbortSignal.timeout(timeoutMs),
-          })
-        : await requestPinned(
-            currentUrl,
-            { method, headers, ...(body !== undefined ? { body } : {}), timeoutMs },
-            hopResolvedIps,
-          );
-    } catch (error) {
-      return {
+/**
+ * 校验并推进到重定向目标。
+ *
+ * 返回 `result` 表示这次跳转失败（调用方直接返回它）；
+ * 返回 `null` 表示状态已推进到下一跳。
+ */
+async function followRedirect(
+  state: RedirectState,
+  hopResponse: Response,
+  hop: number,
+  options: HttpToolOptions,
+  startedAt: number,
+): Promise<ToolExecutionResult | null> {
+  const fail = (status: number, error: string): ToolExecutionResult => ({
+    ok: false,
+    status,
+    body: null,
+    finalUrl: state.currentUrl,
+    resolvedIps: state.resolvedIps,
+    latencyMs: Date.now() - startedAt,
+    error,
+  });
+
+  const location = hopResponse.headers.get('location');
+  if (!location) {
+    return fail(hopResponse.status, `收到重定向响应（${hopResponse.status}）但没有 Location 头`);
+  }
+  if (hop === MAX_REDIRECTS) {
+    return fail(hopResponse.status, `重定向次数超过上限 ${MAX_REDIRECTS}`);
+  }
+
+  try {
+    /**
+     * ⚠️ 关键：重定向复验**不能用**调用方的 allowPrivateNetwork。
+     *    工具可能被显式允许访问内网（如内部 API），
+     *    但「初始 URL 允许内网」不等于「重定向到任何内网都允许」——
+     *    那会让一个合法的内部服务把我们 302 到 Redis / 元数据服务。
+     *    所以重定向一律按最严格策略校验。
+     */
+    const nextVetted = await vetRedirect(location, state.currentUrl, {
+      ...options,
+      allowPrivateNetwork: false,
+    });
+
+    applyRedirectRules(state, nextVetted.url, hopResponse.status);
+
+    state.currentUrl = nextVetted.url.toString();
+    state.resolvedIps = [...state.resolvedIps, ...nextVetted.resolvedIps];
+    // 下一跳只钉自己的 IP（重定向目标已单独过 vetRedirect 校验）
+    state.hopResolvedIps = nextVetted.resolvedIps;
+    return null;
+  } catch (error) {
+    return fail(
+      hopResponse.status,
+      error instanceof SsrfError
+        ? `重定向目标被拒绝：${error.message}（${error.code}）`
+        : `重定向目标非法：${String(error)}`,
+    );
+  } finally {
+    /**
+     * ⚠️ 必须关闭上一跳的响应体。
+     *
+     * `redirect: 'manual'` 下 3xx 响应也带 body（通常是错误页），
+     * 不 cancel 会一直占着连接/socket —— 重定向链一长就可能耗尽连接池。
+     */
+    await hopResponse.body?.cancel().catch(() => undefined);
+  }
+}
+
+/** 发一跳请求；传输层失败时返回归一化的错误结果 */
+async function sendHop(
+  state: RedirectState,
+  injectedFetch: typeof fetch | undefined,
+  timeoutMs: number,
+  startedAt: number,
+): Promise<{ response: Response } | { result: ToolExecutionResult }> {
+  try {
+    /**
+     * ⚠️ **请求必须钉在已校验的 IP 上（第十四轮）。**
+     *
+     *   早期这里直接 `fetch(currentUrl)` —— 那是**第二次 DNS 解析**。
+     *   `vetUrl` 与 `fetch` 之间若发生 DNS rebinding，检查就被绕过：
+     *     t0  vetUrl('evil.com') → 1.2.3.4（公网，放行）
+     *     t1  DNS 改指向 169.254.169.254
+     *     t2  fetch('evil.com')  → 元数据服务  ← 检查失效
+     *
+     *   现在把 `vetUrl` 的结果作为唯一连接目标（`pinnedLookup`）。
+     *
+     *   测试注入 `fetchImpl` 时仍走旧路径：单测不涉及真实 DNS，
+     *   保留注入点是为了让重定向/凭据剥离等逻辑可测。
+     */
+    const response = injectedFetch
+      ? await injectedFetch(state.currentUrl, {
+          method: state.method,
+          headers: state.headers,
+          ...(state.body !== undefined ? { body: state.body } : {}),
+          // **关键**：绝不自动跟随。跟随就等于把 SSRF 防护作废。
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+      : await requestPinned(
+          state.currentUrl,
+          {
+            method: state.method,
+            headers: state.headers,
+            ...(state.body !== undefined ? { body: state.body } : {}),
+            timeoutMs,
+          },
+          state.hopResolvedIps,
+        );
+    return { response };
+  } catch (error) {
+    return {
+      result: {
         ok: false,
         status: 0,
         body: null,
-        finalUrl: currentUrl,
-        resolvedIps,
+        finalUrl: state.currentUrl,
+        resolvedIps: state.resolvedIps,
         latencyMs: Date.now() - startedAt,
         error: `请求失败：${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-
-    // 304 之类非 3xx 重定向：直接当作结果
-    if (hopResponse.status < 300 || hopResponse.status >= 400) {
-      response = hopResponse;
-      break;
-    }
-
-    const location = hopResponse.headers.get('location');
-    if (!location) {
-      return {
-        ok: false,
-        status: hopResponse.status,
-        body: null,
-        finalUrl: currentUrl,
-        resolvedIps,
-        latencyMs: Date.now() - startedAt,
-        error: `收到重定向响应（${hopResponse.status}）但没有 Location 头`,
-      };
-    }
-
-    if (hop === MAX_REDIRECTS) {
-      return {
-        ok: false,
-        status: hopResponse.status,
-        body: null,
-        finalUrl: currentUrl,
-        resolvedIps,
-        latencyMs: Date.now() - startedAt,
-        error: `重定向次数超过上限 ${MAX_REDIRECTS}`,
-      };
-    }
-
-    // --- 4) 重定向目标必须重新过一遍防护 ---
-    // ⚠️ 关键：重定向复验**不能用**调用方的 allowPrivateNetwork。
-    //    工具可能被显式允许访问内网（如内部 API），
-    //    但「初始 URL 允许内网」不等于「重定向到任何内网都允许」——
-    //    那会让一个合法的内部服务把我们 302 到 Redis / 元数据服务。
-    //    所以重定向一律按最严格策略校验。
-    try {
-      const nextVetted = await vetRedirect(location, currentUrl, {
-        ...options,
-        allowPrivateNetwork: false,
-      });
-
-      /**
-       * ⚠️ **跨源重定向必须剥离凭证与 body。**
-       *
-       * 原始实现把 `headers` 原样带到下一跳：
-       *   - `Authorization` / `Cookie` / 自定义 API Key 头 → **泄露给第三方站点**
-       *   - POST 的 body 继续发给重定向目标 → 内部数据外泄
-       *
-       * 这与浏览器行为不一致，也是 OWASP 明确列出的风险：
-       * 攻击者只需让一个合法 URL 302 到自己的服务器，就能拿到调用方的全部凭据。
-       *
-       * 规则（按 Fetch 规范简化）：
-       *   1. 跨源 → 删除所有凭证类头
-       *   2. 301/302 且原方法为 POST → 降级为 GET（浏览器同款行为）
-       *      303 → 一律 GET
-       *      307/308 → 保持方法与 body
-       */
-      const prevOrigin = new URL(currentUrl).origin;
-      const nextOrigin = nextVetted.url.origin;
-      if (prevOrigin !== nextOrigin) {
-        for (const key of Object.keys(headers)) {
-          const lower = key.toLowerCase();
-          if (
-            lower === 'authorization' ||
-            lower === 'cookie' ||
-            lower === 'proxy-authorization' ||
-            lower.startsWith('x-api-key') ||
-            lower.includes('token') ||
-            lower.includes('secret')
-          ) {
-            delete headers[key];
-          }
-        }
-      }
-
-      // 方法/body 转换（无 3xx 时不变）
-      const status = hopResponse.status;
-      const shouldDowngradeToGet =
-        status === 303 || ((status === 301 || status === 302) && method.toUpperCase() === 'POST');
-      if (shouldDowngradeToGet) {
-        method = 'GET';
-        body = undefined;
-        // GET 不应再带 content-type（会让某些服务端困惑）
-        for (const key of Object.keys(headers)) {
-          if (key.toLowerCase() === 'content-type') delete headers[key];
-        }
-      }
-
-      currentUrl = nextVetted.url.toString();
-      resolvedIps = [...resolvedIps, ...nextVetted.resolvedIps];
-      // 下一跳只钉自己的 IP（重定向目标已单独过 vetRedirect 校验）
-      hopResolvedIps = nextVetted.resolvedIps;
-    } catch (error) {
-      return {
-        ok: false,
-        status: hopResponse.status,
-        body: null,
-        finalUrl: currentUrl,
-        resolvedIps,
-        latencyMs: Date.now() - startedAt,
-        error:
-          error instanceof SsrfError
-            ? `重定向目标被拒绝：${error.message}（${error.code}）`
-            : `重定向目标非法：${String(error)}`,
-      };
-    } finally {
-      /**
-       * ⚠️ 必须关闭上一跳的响应体。
-       *
-       * `redirect: 'manual'` 下 3xx 响应也带 body（通常是错误页），
-       * 不 cancel 会一直占着连接/socket —— 重定向链一长就可能耗尽连接池。
-       */
-      await hopResponse.body?.cancel().catch(() => undefined);
-    }
-  }
-
-  if (!response) {
-    return {
-      ok: false,
-      status: 0,
-      body: null,
-      finalUrl: currentUrl,
-      resolvedIps,
-      latencyMs: Date.now() - startedAt,
-      error: '请求未得到响应',
+      },
     };
   }
+}
+
+/** 读取响应体并归一化为最终结果 */
+async function finishWithResponse(
+  response: Response,
+  state: RedirectState,
+  startedAt: number,
+): Promise<ToolExecutionResult> {
+  const { currentUrl, resolvedIps } = state;
 
   // --- 5) 读取响应体（有大小上限） ---
   let text: string;
@@ -479,6 +416,113 @@ export async function executeHttpTool(
     latencyMs: Date.now() - startedAt,
     ...(response.ok ? {} : { error: `HTTP ${response.status}` }),
   };
+}
+
+/**
+ * 执行 HTTP 工具。
+ *
+ * 所有错误都被归一化为 `ok: false` 而不是抛出：
+ *   工具调用失败应该让 Agent 知道「这个工具不能用了」并决定下一步，
+ *   而不是让整个 run 崩溃。
+ */
+export async function executeHttpTool(
+  config: HttpToolConfig,
+  input: ToolExecutionInput,
+  options: HttpToolOptions = {},
+): Promise<ToolExecutionResult> {
+  const startedAt = Date.now();
+  /**
+   * ⚠️ **必须保留"是否显式注入"这个信息（第十四轮）。**
+   *
+   *   早期写 `options.fetchImpl ?? fetch` —— 生产环境也总是有值（默认全局 fetch），
+   *   于是"有没有注入"无从区分。下面的 SSRF 修复要靠这个判断：
+   *     · 显式注入（测试）→ 走注入实现，不涉及真实 DNS
+   *     · 未注入（生产）  → 必须走 pinned lookup，否则 DNS rebinding 可绕过检查
+   *
+   *   直接判 `options.fetchImpl !== undefined` 而不是判变量是否有值。
+   */
+  const injectedFetch = options.fetchImpl;
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  const scope: Record<string, unknown> = { ...input.context, ...input.args };
+
+  // --- 1) 模板替换 ---
+  const renderedUrl = renderTemplate(config.url, scope);
+
+  // --- 2) URL 安全校验（发请求之前） ---
+  let vetted: VettedUrl;
+  try {
+    vetted = await vetUrl(renderedUrl, options);
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      body: null,
+      finalUrl: renderedUrl,
+      resolvedIps: [],
+      latencyMs: Date.now() - startedAt,
+      error: error instanceof SsrfError ? `${error.message}（${error.code}）` : String(error),
+    };
+  }
+
+  const headers: Record<string, string> = {
+    accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+    'user-agent': 'Orbit-ToolCall/1.0',
+  };
+  for (const [key, value] of Object.entries(config.headers ?? {})) {
+    headers[key.toLowerCase()] = renderTemplate(value, scope);
+  }
+
+  // 非 GET 才带 body
+  const method = config.method ?? 'GET';
+  let body: string | undefined;
+  if (method !== 'GET' && config.bodyTemplate) {
+    body = renderTemplate(config.bodyTemplate, scope);
+    if (!headers['content-type']) {
+      headers['content-type'] = 'application/json';
+    }
+  }
+
+  const state: RedirectState = {
+    currentUrl: vetted.url.toString(),
+    resolvedIps: vetted.resolvedIps,
+    hopResolvedIps: vetted.resolvedIps,
+    method,
+    body,
+    headers,
+  };
+
+  // --- 3) 发请求（手动处理重定向） ---
+  let response: Response | null = null;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const sent = await sendHop(state, injectedFetch, timeoutMs, startedAt);
+    if ('result' in sent) return sent.result;
+    const hopResponse = sent.response;
+
+    // 304 之类非 3xx 重定向：直接当作结果
+    if (hopResponse.status < 300 || hopResponse.status >= 400) {
+      response = hopResponse;
+      break;
+    }
+
+    const redirectResult = await followRedirect(state, hopResponse, hop, options, startedAt);
+    if (redirectResult) return redirectResult;
+  }
+
+  if (!response) {
+    return {
+      ok: false,
+      status: 0,
+      body: null,
+      finalUrl: state.currentUrl,
+      resolvedIps: state.resolvedIps,
+      latencyMs: Date.now() - startedAt,
+      error: '请求未得到响应',
+    };
+  }
+
+  return finishWithResponse(response, state, startedAt);
 }
 
 /** 按上限读取响应体，超出则截断并注明（而不是 OOM） */

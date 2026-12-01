@@ -196,7 +196,7 @@ M4 ── M5 (企业化)
 | 任务                 | 状态    | 说明                                                              |
 | -------------------- | ------- | ----------------------------------------------------------------- |
 | M1-1 文档上传与解析  | ✅ 部分 | 支持 txt/md/html/csv/json（**零新增依赖**）；PDF/DOCX 留待下轮    |
-| M1-2 嵌入与索引      | ⏳      | 流水线骨架已就绪，批量写入待优化（当前逐条 INSERT）               |
+| M1-2 嵌入与索引      | ✅      | 流水线骨架已就绪，chunk 入库已改批量 INSERT（CHUNK_INSERT_BATCH） |
 | M1-3 混合检索        | ✅      | 三条路（向量/tsvector/trigram）+ RRF 融合，真实 pgvector 验证通过 |
 | M1-4 Playground 问答 | ✅      | `POST /v1/chat` SSE 流式 + 引用；前端页面已做，前后端契约已验证   |
 | M1-5 文档管理 UI     | ✅      | 知识库列表/创建/上传/状态轮询/删除；文档列表与级联删除            |
@@ -218,5 +218,5 @@ PDF 需要 `pdf-parse`、DOCX 需要 `mammoth`。这两个包质量参差、体�
 ### 现存限制
 
 - 单文件 ≤ 50MB；知识库容量上限 500MB 为占位值（未接 Plan.limits.kbBytes）
-- 文档入库逐条 INSERT chunk，万级以上需改批量
-- 对象存储仅有本地与内存实现（S3 未做，但抽象层已就位）
+- chunk 入库已批量化（`INSERT ... SELECT ... FROM (VALUES ...)`，每批 CHUNK_INSERT_BATCH 条）
+- 对象存储支持 local / memory / s3（`STORAGE_DRIVER=s3`，SigV4 直连，无需 AWS SDK）

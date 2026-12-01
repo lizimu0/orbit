@@ -164,7 +164,7 @@ describe('安全边界：必须拒绝危险输入', () => {
   });
 
   it('超长表达式被拒绝（防解析炸弹）', () => {
-    expect(() => evaluateExpression('1+'.repeat(2000) + '1')).toThrow(/过长/);
+    expect(() => evaluateExpression(`${'1+'.repeat(2000)}1`)).toThrow(/过长/);
   });
 
   it('空表达式报错', () => {

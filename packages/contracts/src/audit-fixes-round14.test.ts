@@ -32,7 +32,7 @@ describe('计费：流被中断时的 token 估算', () => {
      *
      *   现在直接对 chatMessages 求和 —— 与网关实际发送的内容一一对应。
      */
-    expect(chat).toMatch(/inputTokens = chatMessages\.reduce\(/);
+    expect(chat).toMatch(/inputTokens = params\.chatMessages\.reduce\(/);
     // 旧的错误写法不能残留
     expect(chat).not.toMatch(
       /estimateTokens\(prepared\.systemPrompt\)\s*\+\s*estimateTokens\(citationsText\)/,

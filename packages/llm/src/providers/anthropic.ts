@@ -176,6 +176,88 @@ function mapHttpError(status: number, body: string): ProviderError {
   });
 }
 
+// ---------------------------------------------------------------------------
+// 流式事件解析
+// ---------------------------------------------------------------------------
+
+type StreamEmitted =
+  | { type: 'text'; delta: string }
+  | {
+      type: 'usage';
+      usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number };
+    }
+  | { type: 'finish'; reason: ReturnType<typeof normalizeStopReason> };
+
+/**
+ * 流式过程中的用量累计状态。
+ *
+ * ⚠️ Anthropic 只在 **message_start** 事件里给 input_tokens，
+ * 后面的 message_delta 只有 output_tokens。必须先捕获再在 delta 里引用，
+ * 否则流式请求永久漏计全部输入 token（含 RAG 上下文，往往是最贵的部分）。
+ * 非流式路径能拿到 usage，所以这个缺陷只在流式下存在，很容易漏测。
+ */
+interface StreamUsageState {
+  inputTokens: number;
+  cachedInputTokens?: number;
+}
+
+/** 处理单个 SSE 事件，返回要向上游发出的增量（可能为 null 表示忽略） */
+function handleStreamEvent(
+  eventName: string,
+  parsed: Record<string, unknown>,
+  usage: StreamUsageState,
+): StreamEmitted | null {
+  if (eventName === 'message_start') {
+    // 输入 token 只在这里出现
+    const messageUsage = (parsed.message as { usage?: Record<string, number> } | undefined)?.usage;
+    if (typeof messageUsage?.input_tokens === 'number')
+      usage.inputTokens = messageUsage.input_tokens;
+    if (typeof messageUsage?.cache_read_input_tokens === 'number') {
+      usage.cachedInputTokens = messageUsage.cache_read_input_tokens;
+    }
+    return null;
+  }
+
+  if (eventName === 'content_block_delta') {
+    const delta = parsed.delta as { type?: string; text?: string } | undefined;
+    if (delta?.type === 'text_delta' && delta.text) {
+      return { type: 'text', delta: delta.text };
+    }
+    return null;
+  }
+
+  if (eventName === 'message_delta') {
+    const deltaUsage = parsed.usage as { output_tokens?: number } | undefined;
+    if (deltaUsage?.output_tokens !== undefined) {
+      return {
+        type: 'usage',
+        usage: {
+          inputTokens: usage.inputTokens,
+          outputTokens: deltaUsage.output_tokens,
+          ...(usage.cachedInputTokens !== undefined
+            ? { cachedInputTokens: usage.cachedInputTokens }
+            : {}),
+        },
+      };
+    }
+    const stop = (parsed.delta as { stop_reason?: string } | undefined)?.stop_reason;
+    if (stop) return { type: 'finish', reason: normalizeStopReason(stop) };
+    return null;
+  }
+
+  if (eventName === 'error') {
+    const err = parsed.error as { message?: string } | undefined;
+    throw new ProviderError({
+      message: err?.message ?? 'Anthropic 流式错误',
+      kind: 'server',
+      provider: 'anthropic',
+      retryable: true,
+    });
+  }
+
+  return null;
+}
+
 export class AnthropicProvider implements Provider {
   readonly kind: ProviderKind = 'anthropic';
   readonly credentialLabel: string;
@@ -320,18 +402,7 @@ export class AnthropicProvider implements Provider {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    /**
-     * 从 `message_start` 捕获的输入 token。
-     *
-     * ⚠️ Anthropic 只在 **message_start** 事件里给 input_tokens，
-     * 后面的 message_delta 只有 output_tokens。
-     *
-     * 早期没处理 message_start，message_delta 里直接写死 `inputTokens: 0` ——
-     * **流式请求永久漏计全部输入 token**（含 RAG 上下文，往往是最贵的部分）。
-     * 非流式路径能拿到 usage，所以这个缺陷只在流式下存在，很容易漏测。
-     */
-    let inputTokens = 0;
-    let cachedInputTokens: number | undefined;
+    const usage: StreamUsageState = { inputTokens: 0 };
 
     /**
      * 解析一帧原始 SSE 文本，返回要向上游发出的增量（可能为空）。
@@ -339,15 +410,7 @@ export class AnthropicProvider implements Provider {
      * 抽成函数是为了让**主循环**与**EOF 残留帧**共用同一套解析逻辑：
      * 之前 EOF 那段是单独写的，容易与主循环行为漂移。
      */
-    type Emitted =
-      | { type: 'text'; delta: string }
-      | {
-          type: 'usage';
-          usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number };
-        }
-      | { type: 'finish'; reason: ReturnType<typeof normalizeStopReason> };
-
-    const parseFrame = (rawEvent: string): Emitted | null => {
+    const parseFrame = (rawEvent: string): StreamEmitted | null => {
       let eventName = '';
       let dataLine = '';
       for (const line of rawEvent.split(/\r?\n/)) {
@@ -363,52 +426,7 @@ export class AnthropicProvider implements Provider {
         return null;
       }
 
-      if (eventName === 'message_start') {
-        // 输入 token 只在这里出现
-        const usage = (parsed.message as { usage?: Record<string, number> } | undefined)?.usage;
-        if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
-        if (typeof usage?.cache_read_input_tokens === 'number') {
-          cachedInputTokens = usage.cache_read_input_tokens;
-        }
-        return null;
-      }
-
-      if (eventName === 'content_block_delta') {
-        const delta = parsed.delta as { type?: string; text?: string } | undefined;
-        if (delta?.type === 'text_delta' && delta.text) {
-          return { type: 'text', delta: delta.text };
-        }
-        return null;
-      }
-
-      if (eventName === 'message_delta') {
-        const usage = parsed.usage as { output_tokens?: number } | undefined;
-        if (usage?.output_tokens !== undefined) {
-          return {
-            type: 'usage',
-            usage: {
-              inputTokens,
-              outputTokens: usage.output_tokens,
-              ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-            },
-          };
-        }
-        const stop = (parsed.delta as { stop_reason?: string } | undefined)?.stop_reason;
-        if (stop) return { type: 'finish', reason: normalizeStopReason(stop) };
-        return null;
-      }
-
-      if (eventName === 'error') {
-        const err = parsed.error as { message?: string } | undefined;
-        throw new ProviderError({
-          message: err?.message ?? 'Anthropic 流式错误',
-          kind: 'server',
-          provider: 'anthropic',
-          retryable: true,
-        });
-      }
-
-      return null;
+      return handleStreamEvent(eventName, parsed, usage);
     };
 
     try {

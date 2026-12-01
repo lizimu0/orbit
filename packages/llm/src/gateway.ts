@@ -118,6 +118,110 @@ export class DefaultLlmGateway implements LlmGateway {
   }
 
   /**
+   * 单个候选的重试循环：最多 maxRetries+1 次调用。
+   *
+   * `attemptStart` 是全局尝试计数的起点（跨候选连续编号，便于遥测对齐），
+   * 返回值里的 `attempts` 是本候选实际消耗的次数，调用方负责累加。
+   */
+  private async runCandidateAttempts(params: {
+    alias: string;
+    candidate: RouteCandidate;
+    provider: Provider;
+    request: Omit<CompletionRequest, 'model'>;
+    signal?: AbortSignal;
+    perCallTimeout: number;
+    deadline: number;
+    startedAt: number;
+    attemptStart: number;
+  }): Promise<
+    | { ok: true; completion: GatewayCompletion; attempts: number }
+    | { ok: false; error: unknown; attempts: number }
+  > {
+    const { alias, candidate, provider, request, signal, perCallTimeout, deadline } = params;
+    const maxRetries = candidate.maxRetries ?? 1;
+    let attemptCounter = params.attemptStart;
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      attemptCounter += 1;
+      const callStartedAt = Date.now();
+
+      try {
+        const payload: CompletionRequest = {
+          ...request,
+          model: candidate.model,
+          ...(candidate.overrides ?? {}),
+        };
+
+        const timeoutSignal = AbortSignal.timeout(perCallTimeout);
+        const composed = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+        const result = await provider.complete(payload, composed);
+        const pricing = await this.pricingFor(candidate.provider, result.model);
+        const costUsd = computeCompletionCost(result.usage, pricing);
+        const latencyMs = Date.now() - callStartedAt;
+
+        this.emit({
+          alias,
+          provider: candidate.provider,
+          model: result.model,
+          attempt: attemptCounter,
+          latencyMs,
+          usage: result.usage,
+          costUsd,
+          streamed: false,
+        });
+
+        return {
+          ok: true,
+          attempts: attemptCounter - params.attemptStart,
+          completion: {
+            ...result,
+            alias,
+            provider: candidate.provider,
+            credentialLabel: provider.credentialLabel,
+            costUsd,
+            attempts: attemptCounter,
+            latencyMs: Date.now() - params.startedAt,
+          },
+        };
+      } catch (error) {
+        lastError = error;
+        const latencyMs = Date.now() - callStartedAt;
+        const described = describeError(error);
+        this.emit({
+          alias,
+          provider: candidate.provider,
+          model: candidate.model,
+          attempt: attemptCounter,
+          latencyMs,
+          error: described,
+          streamed: false,
+        });
+
+        // 不可重试 → 跳出内层循环，换下一个候选（降级）
+        if (!isRetryable(error)) break;
+
+        // 可重试且还有剩余次数 → 退避后重试
+        if (attempt < maxRetries) {
+          const retryAfter =
+            error instanceof ProviderError && error.retryAfterMs ? error.retryAfterMs : undefined;
+          const delay = retryAfter ?? backoffDelay(attempt + 1);
+          if (Date.now() + delay >= deadline) break;
+          await sleep(delay);
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      attempts: attemptCounter - params.attemptStart,
+      // 内层循环走完仍失败：把最后一次错误带出去，由调用方决定降级
+      error: lastError,
+    };
+  }
+
+  /**
    * 主流程：遍历候选，每个候选内做重试。
    * 返回第一个成功的结果，并带上真实用量与成本。
    */
@@ -138,75 +242,23 @@ export class DefaultLlmGateway implements LlmGateway {
       if (Date.now() >= deadline) break;
 
       const provider = await this.options.resolveProvider(candidate.provider);
-      const maxRetries = candidate.maxRetries ?? 1;
       const perCallTimeout = candidate.timeoutMs ?? Math.max(deadline - Date.now(), 1_000);
 
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        attemptCounter += 1;
-        const callStartedAt = Date.now();
+      const outcome = await this.runCandidateAttempts({
+        alias,
+        candidate,
+        provider,
+        request,
+        signal,
+        perCallTimeout,
+        deadline,
+        startedAt,
+        attemptStart: attemptCounter,
+      });
+      attemptCounter += outcome.attempts;
 
-        try {
-          const payload: CompletionRequest = {
-            ...request,
-            model: candidate.model,
-            ...(candidate.overrides ?? {}),
-          };
-
-          const timeoutSignal = AbortSignal.timeout(perCallTimeout);
-          const composed = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-
-          const result = await provider.complete(payload, composed);
-          const pricing = await this.pricingFor(candidate.provider, result.model);
-          const costUsd = computeCompletionCost(result.usage, pricing);
-          const latencyMs = Date.now() - callStartedAt;
-
-          this.emit({
-            alias,
-            provider: candidate.provider,
-            model: result.model,
-            attempt: attemptCounter,
-            latencyMs,
-            usage: result.usage,
-            costUsd,
-            streamed: false,
-          });
-
-          return {
-            ...result,
-            alias,
-            provider: candidate.provider,
-            credentialLabel: provider.credentialLabel,
-            costUsd,
-            attempts: attemptCounter,
-            latencyMs: Date.now() - startedAt,
-          };
-        } catch (error) {
-          lastError = error;
-          const latencyMs = Date.now() - callStartedAt;
-          const described = describeError(error);
-          this.emit({
-            alias,
-            provider: candidate.provider,
-            model: candidate.model,
-            attempt: attemptCounter,
-            latencyMs,
-            error: described,
-            streamed: false,
-          });
-
-          // 不可重试 → 跳出内层循环，换下一个候选（降级）
-          if (!isRetryable(error)) break;
-
-          // 可重试且还有剩余次数 → 退避后重试
-          if (attempt < maxRetries) {
-            const retryAfter =
-              error instanceof ProviderError && error.retryAfterMs ? error.retryAfterMs : undefined;
-            const delay = retryAfter ?? backoffDelay(attempt + 1);
-            if (Date.now() + delay >= deadline) break;
-            await sleep(delay);
-          }
-        }
-      }
+      if (outcome.ok) return outcome.completion;
+      lastError = outcome.error;
 
       if (this.options.fallbackEnabled === false) break;
     }

@@ -63,9 +63,68 @@ export interface Invariant {
  *    正则会把后面的代码误删。所以这里做**逐字符状态机**：
  *    只在 `code` 状态下识别注释起始，字符串/模板字面量里不认。
  */
+type CommentState = 'code' | 'line' | 'block' | 'single' | 'double' | 'backtick';
+
+interface StripStep {
+  state: CommentState;
+  /** 追加到输出的内容（注释被替换成空格，字符串内容原样保留） */
+  emit: string;
+  /** 是否跳过下一个字符（成对符号的第二个字符） */
+  skipNext: boolean;
+}
+
+/** code 状态下是否构成注释起始；返回注释类型或 null */
+function commentStart(kind: 'ts' | 'sql', ch: string, next: string): 'line' | 'block' | null {
+  if (kind === 'ts' && ch === '/' && next === '/') return 'line';
+  if (kind === 'sql' && ch === '-' && next === '-') return 'line';
+  if (ch === '/' && next === '*') return 'block';
+  return null;
+}
+
+/** code 状态下的字符串引号 → 对应状态 */
+function quoteState(ch: string): CommentState | null {
+  if (ch === "'") return 'single';
+  if (ch === '"') return 'double';
+  if (ch === '`') return 'backtick';
+  return null;
+}
+
+/** 单个字符在给定状态下的转移。抽成纯函数后 stripComments 主循环只剩分发。 */
+function stripStep(kind: 'ts' | 'sql', state: CommentState, ch: string, next: string): StripStep {
+  const plain = (newState: CommentState, emit: string, skipNext = false): StripStep => ({
+    state: newState,
+    emit,
+    skipNext,
+  });
+
+  switch (state) {
+    case 'line':
+      return plain('line', ' ');
+    case 'block':
+      return ch === '*' && next === '/' ? plain('code', '  ', true) : plain('block', ' ');
+    case 'single':
+      // PostgreSQL 的 '' 是转义的单引号
+      if (ch === "'" && next === "'") return plain('single', "''", true);
+      return plain(ch === "'" ? 'code' : 'single', ch);
+    case 'double':
+    case 'backtick': {
+      const quote = state === 'double' ? '"' : '`';
+      if (ch === '\\' && next !== '') return plain(state, ch + next, true);
+      return plain(ch === quote ? 'code' : state, ch);
+    }
+    case 'code': {
+      const comment = commentStart(kind, ch, next);
+      if (comment) return plain(comment, '  ', true);
+      const quoted = quoteState(ch);
+      if (quoted) return plain(quoted, ch);
+      return plain('code', ch);
+    }
+  }
+}
+
 export function stripComments(source: string, kind: 'ts' | 'sql'): string {
   const out: string[] = [];
-  let state: 'code' | 'line' | 'block' | 'single' | 'double' | 'backtick' = 'code';
+  let state: CommentState = 'code';
 
   for (let i = 0; i < source.length; i += 1) {
     const ch = source[i] ?? '';
@@ -78,101 +137,10 @@ export function stripComments(source: string, kind: 'ts' | 'sql'): string {
       continue;
     }
 
-    switch (state) {
-      case 'code': {
-        if (kind === 'ts' && ch === '/' && next === '/') {
-          state = 'line';
-          out.push(' ');
-          i += 1;
-          out.push(' ');
-          break;
-        }
-        if (kind === 'ts' && ch === '/' && next === '*') {
-          state = 'block';
-          out.push(' ');
-          i += 1;
-          out.push(' ');
-          break;
-        }
-        if (kind === 'sql' && ch === '-' && next === '-') {
-          state = 'line';
-          out.push(' ');
-          i += 1;
-          out.push(' ');
-          break;
-        }
-        if (kind === 'sql' && ch === '/' && next === '*') {
-          state = 'block';
-          out.push(' ');
-          i += 1;
-          out.push(' ');
-          break;
-        }
-        if (ch === "'") {
-          state = 'single';
-          out.push(ch);
-          break;
-        }
-        if (ch === '"') {
-          state = 'double';
-          out.push(ch);
-          break;
-        }
-        if (ch === '`') {
-          state = 'backtick';
-          out.push(ch);
-          break;
-        }
-        out.push(ch);
-        break;
-      }
-      case 'line': {
-        out.push(' ');
-        break;
-      }
-      case 'block': {
-        if (ch === '*' && next === '/') {
-          state = 'code';
-          out.push(' ');
-          i += 1;
-          out.push(' ');
-          break;
-        }
-        out.push(' ');
-        break;
-      }
-      case 'single': {
-        out.push(ch);
-        // PostgreSQL 的 '' 是转义的单引号
-        if (ch === "'" && next === "'") {
-          out.push(next);
-          i += 1;
-          break;
-        }
-        if (ch === "'") state = 'code';
-        break;
-      }
-      case 'double': {
-        out.push(ch);
-        if (ch === '\\' && next !== '') {
-          out.push(next);
-          i += 1;
-          break;
-        }
-        if (ch === '"') state = 'code';
-        break;
-      }
-      case 'backtick': {
-        out.push(ch);
-        if (ch === '\\' && next !== '') {
-          out.push(next);
-          i += 1;
-          break;
-        }
-        if (ch === '`') state = 'code';
-        break;
-      }
-    }
+    const step = stripStep(kind, state, ch, next);
+    state = step.state;
+    out.push(step.emit);
+    if (step.skipNext) i += 1;
   }
 
   return out.join('');
@@ -194,32 +162,46 @@ export function lineAt(source: string, line: number): string {
  *   `retriever.retrieve({ ... })` 的对象字面量可能几十行，
  *   固定窗口（上一个版本用过 500/3000 字符）会随无关改动而漏判或误判。
  */
+/**
+ * 从 `openIdx`（开括号位置）做配平扫描到匹配的闭括号，跳过字符串字面量。
+ *
+ * 供 extractCall / extractFunctionBody / extractBrace 共用：
+ * 三者原来是同一份状态机的三份拷贝，改一处漏两处就会判错。
+ * 配平失败（没遇到闭括号）时返回剩余全部，让调用方按"可疑"处理。
+ */
+export function scanBalanced(source: string, openIdx: number, open: string, close: string): string {
+  let depth = 0;
+  let state: 'code' | 'single' | 'double' | 'backtick' = 'code';
+
+  for (let i = openIdx; i < source.length; i += 1) {
+    const ch = source[i] ?? '';
+    if (state !== 'code') {
+      if (
+        (state === 'single' && ch === "'") ||
+        (state === 'double' && ch === '"') ||
+        (state === 'backtick' && ch === '`')
+      ) {
+        state = 'code';
+      }
+      continue;
+    }
+    if (ch === "'") state = 'single';
+    else if (ch === '"') state = 'double';
+    else if (ch === '`') state = 'backtick';
+    else if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return source.slice(openIdx, i + 1);
+    }
+  }
+
+  return source.slice(openIdx);
+}
+
 export function extractCall(source: string, startIndex: number): string {
   const open = source.indexOf('(', startIndex);
   if (open < 0) return '';
-
-  let depth = 0;
-  let i = open;
-  let state: 'code' | 'single' | 'double' | 'backtick' = 'code';
-
-  for (; i < source.length; i += 1) {
-    const ch = source[i] ?? '';
-    if (state === 'code') {
-      if (ch === "'") state = 'single';
-      else if (ch === '"') state = 'double';
-      else if (ch === '`') state = 'backtick';
-      else if (ch === '(') depth += 1;
-      else if (ch === ')') {
-        depth -= 1;
-        if (depth === 0) return source.slice(open, i + 1);
-      }
-    } else if (state === 'single' && ch === "'") state = 'code';
-    else if (state === 'double' && ch === '"') state = 'code';
-    else if (state === 'backtick' && ch === '`') state = 'code';
-  }
-
-  // 没配平：返回剩余全部，让调用方按"可疑"处理
-  return source.slice(open);
+  return scanBalanced(source, open, '(', ')');
 }
 
 /** 找到所有匹配位置（1-based 行号 + 索引） */

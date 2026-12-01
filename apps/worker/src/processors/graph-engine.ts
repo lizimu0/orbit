@@ -60,6 +60,84 @@ export interface GraphValidation {
  *   4. 没有不可达节点（通常是配置残留，白占执行预算）
  *   5. 不支持的节点类型（明确报错而不是运行时才失败）
  */
+const VALID_NODE_TYPES: NodeType[] = [
+  'llm',
+  'tool',
+  'retrieve',
+  'condition',
+  'loop',
+  'approval',
+  'transform',
+];
+
+/** 收集节点：校验元素形态、id 唯一性、类型白名单 */
+function collectNodes(rawNodes: unknown[], errors: string[], nodes: Map<string, GraphNode>): void {
+  for (const raw of rawNodes) {
+    if (!raw || typeof raw !== 'object') {
+      errors.push('nodes 中存在非对象元素');
+      continue;
+    }
+    const node = raw as GraphNode;
+    if (typeof node.id !== 'string' || node.id.length === 0) {
+      errors.push('存在没有 id 的节点');
+      continue;
+    }
+    if (nodes.has(node.id)) {
+      errors.push(`节点 id 重复：${node.id}`);
+      continue;
+    }
+    if (!VALID_NODE_TYPES.includes(node.type)) {
+      errors.push(`节点 ${node.id} 的类型 "${String(node.type)}" 不受支持`);
+    }
+    nodes.set(node.id, node);
+  }
+}
+
+/** 校验边两端节点都存在（拼错 id 是最常见的配置错误） */
+function collectEdgeErrors(
+  rawEdges: unknown[],
+  nodes: Map<string, GraphNode>,
+  errors: string[],
+): void {
+  for (const raw of rawEdges) {
+    if (!raw || typeof raw !== 'object') {
+      errors.push('edges 中存在非对象元素');
+      continue;
+    }
+    const edge = raw as GraphEdge;
+    if (!nodes.has(edge.from)) {
+      errors.push(`边 ${String(edge.from)}→${String(edge.to)} 的起点节点不存在`);
+    }
+    if (!nodes.has(edge.to)) {
+      errors.push(`边 ${String(edge.from)}→${String(edge.to)} 的终点节点不存在`);
+    }
+  }
+}
+
+/** 可达性检查：从 entry 出发能到达哪些节点 */
+function checkReachability(
+  entry: string,
+  edges: GraphEdge[],
+  nodes: Map<string, GraphNode>,
+  errors: string[],
+): void {
+  const reachable = new Set<string>();
+  const queue = [entry];
+  while (queue.length > 0) {
+    const current = queue.pop();
+    if (!current || reachable.has(current)) continue;
+    reachable.add(current);
+    for (const edge of edges) {
+      if (edge.from === current && !reachable.has(edge.to)) queue.push(edge.to);
+    }
+  }
+
+  const unreachable = [...nodes.keys()].filter((id) => !reachable.has(id));
+  if (unreachable.length > 0) {
+    errors.push(`以下节点从 entry 不可达：${unreachable.join(', ')}`);
+  }
+}
+
 export function validateGraph(graph: unknown): GraphValidation {
   const errors: string[] = [];
   const nodes = new Map<string, GraphNode>();
@@ -81,73 +159,19 @@ export function validateGraph(graph: unknown): GraphValidation {
     errors.push('edges 必须是数组');
   }
 
-  const VALID_TYPES: NodeType[] = [
-    'llm',
-    'tool',
-    'retrieve',
-    'condition',
-    'loop',
-    'approval',
-    'transform',
-  ];
-
-  for (const raw of candidate.nodes) {
-    if (!raw || typeof raw !== 'object') {
-      errors.push('nodes 中存在非对象元素');
-      continue;
-    }
-    const node = raw as GraphNode;
-    if (typeof node.id !== 'string' || node.id.length === 0) {
-      errors.push('存在没有 id 的节点');
-      continue;
-    }
-    if (nodes.has(node.id)) {
-      errors.push(`节点 id 重复：${node.id}`);
-      continue;
-    }
-    if (!VALID_TYPES.includes(node.type)) {
-      errors.push(`节点 ${node.id} 的类型 "${String(node.type)}" 不受支持`);
-    }
-    nodes.set(node.id, node);
-  }
+  collectNodes(candidate.nodes, errors, nodes);
 
   const edges = Array.isArray(candidate.edges) ? candidate.edges : [];
-
-  for (const raw of edges) {
-    if (!raw || typeof raw !== 'object') {
-      errors.push('edges 中存在非对象元素');
-      continue;
-    }
-    const edge = raw as GraphEdge;
-    if (!nodes.has(edge.from)) {
-      errors.push(`边 ${String(edge.from)}→${String(edge.to)} 的起点节点不存在`);
-    }
-    if (!nodes.has(edge.to)) {
-      errors.push(`边 ${String(edge.from)}→${String(edge.to)} 的终点节点不存在`);
-    }
-  }
+  collectEdgeErrors(edges, nodes, errors);
 
   if (typeof candidate.entry === 'string' && !nodes.has(candidate.entry)) {
     errors.push(`入口节点 "${candidate.entry}" 不存在`);
   }
 
-  // 可达性检查：从 entry 出发能到达哪些节点
+  // 只有前面全部通过才做可达性检查：错误图的遍历结果没有意义，
+  // 且会把「不可达」误报成一堆噪音（真实原因是 id 拼错等）。
   if (typeof candidate.entry === 'string' && nodes.has(candidate.entry) && errors.length === 0) {
-    const reachable = new Set<string>();
-    const queue = [candidate.entry];
-    while (queue.length > 0) {
-      const current = queue.pop();
-      if (!current || reachable.has(current)) continue;
-      reachable.add(current);
-      for (const edge of edges) {
-        if (edge.from === current && !reachable.has(edge.to)) queue.push(edge.to);
-      }
-    }
-
-    const unreachable = [...nodes.keys()].filter((id) => !reachable.has(id));
-    if (unreachable.length > 0) {
-      errors.push(`以下节点从 entry 不可达：${unreachable.join(', ')}`);
-    }
+    checkReachability(candidate.entry, edges, nodes, errors);
   }
 
   return { valid: errors.length === 0, errors, nodes };

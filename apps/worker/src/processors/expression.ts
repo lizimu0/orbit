@@ -50,6 +50,64 @@ interface Token {
 /** 允许的运算符，按最长匹配优先排序 */
 const OPERATORS = ['===', '!==', '==', '!=', '>=', '<=', '&&', '||', '>', '<', '!'] as const;
 
+interface ScanResult {
+  token: Token;
+  next: number;
+}
+
+/** 数字（不支持负数：负号由一元运算符处理会引入复杂度，yaml 里写 0-1 即可） */
+function scanNumber(source: string, start: number): ScanResult {
+  let index = start;
+  let value = '';
+  while (index < source.length && /[\d.]/.test(source[index] as string)) {
+    value += source[index];
+    index += 1;
+  }
+  if (Number.isNaN(Number(value))) {
+    throw new ExpressionError(`数字格式非法：${value}`);
+  }
+  return { token: { type: 'number', value, position: index }, next: index };
+}
+
+/** 字符串（单引号或双引号，不支持转义以外的复杂形式） */
+function scanString(source: string, start: number): ScanResult {
+  const quote = source[start] as string;
+  let index = start + 1;
+  let value = '';
+  let closed = false;
+  while (index < source.length) {
+    const current = source[index] as string;
+    if (current === '\\' && index + 1 < source.length) {
+      const next = source[index + 1] as string;
+      value += next === 'n' ? '\n' : next === 't' ? '\t' : next;
+      index += 2;
+      continue;
+    }
+    if (current === quote) {
+      closed = true;
+      index += 1;
+      break;
+    }
+    value += current;
+    index += 1;
+  }
+  if (!closed) throw new ExpressionError('字符串未闭合');
+  return { token: { type: 'string', value, position: index }, next: index };
+}
+
+/** 标识符 / 关键字 */
+function scanIdentifier(source: string, start: number): ScanResult {
+  let index = start;
+  let value = '';
+  while (index < source.length && /[A-Za-z0-9_$]/.test(source[index] as string)) {
+    value += source[index];
+    index += 1;
+  }
+  const type =
+    value === 'true' || value === 'false' ? 'boolean' : value === 'null' ? 'null' : 'identifier';
+  return { token: { type, value, position: index }, next: index };
+}
+
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
   let index = 0;
@@ -63,61 +121,24 @@ function tokenize(source: string): Token[] {
       continue;
     }
 
-    // 数字（不支持负数：负号由一元运算符处理会引入复杂度，yaml 里写 0-1 即可）
     if (/\d/.test(char)) {
-      let value = '';
-      while (index < source.length && /[\d.]/.test(source[index] as string)) {
-        value += source[index];
-        index += 1;
-      }
-      if (Number.isNaN(Number(value))) {
-        throw new ExpressionError(`数字格式非法：${value}`);
-      }
-      tokens.push({ type: 'number', value, position: index });
+      const scanned = scanNumber(source, index);
+      tokens.push(scanned.token);
+      index = scanned.next;
       continue;
     }
 
-    // 字符串（单引号或双引号，不支持转义以外的复杂形式）
     if (char === "'" || char === '"') {
-      const quote = char;
-      let value = '';
-      index += 1;
-      let closed = false;
-      while (index < source.length) {
-        const current = source[index] as string;
-        if (current === '\\' && index + 1 < source.length) {
-          const next = source[index + 1] as string;
-          value += next === 'n' ? '\n' : next === 't' ? '\t' : next;
-          index += 2;
-          continue;
-        }
-        if (current === quote) {
-          closed = true;
-          index += 1;
-          break;
-        }
-        value += current;
-        index += 1;
-      }
-      if (!closed) throw new ExpressionError('字符串未闭合');
-      tokens.push({ type: 'string', value, position: index });
+      const scanned = scanString(source, index);
+      tokens.push(scanned.token);
+      index = scanned.next;
       continue;
     }
 
-    // 标识符 / 关键字
     if (/[A-Za-z_$]/.test(char)) {
-      let value = '';
-      while (index < source.length && /[A-Za-z0-9_$]/.test(source[index] as string)) {
-        value += source[index];
-        index += 1;
-      }
-      if (value === 'true' || value === 'false') {
-        tokens.push({ type: 'boolean', value, position: index });
-      } else if (value === 'null') {
-        tokens.push({ type: 'null', value, position: index });
-      } else {
-        tokens.push({ type: 'identifier', value, position: index });
-      }
+      const scanned = scanIdentifier(source, index);
+      tokens.push(scanned.token);
+      index = scanned.next;
       continue;
     }
 

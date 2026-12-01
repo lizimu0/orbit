@@ -1,4 +1,4 @@
-import { findMatches, type Invariant, lineAt, type Violation } from './framework.js';
+import { findMatches, type Invariant, lineAt, scanBalanced, type Violation } from './framework.js';
 
 /**
  * 可靠性类不变量。
@@ -76,24 +76,7 @@ export const runFinalizeMustRetry: Invariant = {
 function extractFunctionBody(source: string, startIndex: number): string {
   const braceStart = source.indexOf('{', startIndex);
   if (braceStart < 0) return '';
-  let depth = 0;
-  let state: 'code' | 'single' | 'double' | 'backtick' = 'code';
-  for (let i = braceStart; i < source.length; i += 1) {
-    const ch = source[i] ?? '';
-    if (state === 'code') {
-      if (ch === "'") state = 'single';
-      else if (ch === '"') state = 'double';
-      else if (ch === '`') state = 'backtick';
-      else if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) return source.slice(braceStart, i + 1);
-      }
-    } else if (state === 'single' && ch === "'") state = 'code';
-    else if (state === 'double' && ch === '"') state = 'code';
-    else if (state === 'backtick' && ch === '`') state = 'code';
-  }
-  return source.slice(braceStart);
+  return scanBalanced(source, braceStart, '{', '}');
 }
 
 // ---------------------------------------------------------------------------

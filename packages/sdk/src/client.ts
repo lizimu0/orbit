@@ -195,9 +195,32 @@ function createStreamHandle(response: Response, signal?: AbortSignal): ChatStrea
       return;
     }
 
+    yield* pump(reader);
+  }
+
+  /** 实际读取循环：逐帧解析并更新聚合状态 */
+  async function* pump(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<SseEvent> {
     const decoder = new TextDecoder();
     let buffer = '';
     const combinedSignal = signal ?? undefined;
+
+    /**
+     * 把 buffer 里所有完整帧解析出来并清空对应片段。
+     * 一次 read 可能携带多帧，统一在这里收集，主循环只负责 yield。
+     */
+    const drainFrames = (): SseEvent[] => {
+      const events: SseEvent[] = [];
+      let boundary = findBoundary(buffer);
+      while (boundary !== -1) {
+        const raw = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary.length);
+        boundary = findBoundary(buffer);
+
+        const event = parseFrame(raw);
+        if (event) events.push(event);
+      }
+      return events;
+    };
 
     try {
       while (true) {
@@ -208,15 +231,7 @@ function createStreamHandle(response: Response, signal?: AbortSignal): ChatStrea
 
         buffer += decoder.decode(value, { stream: true });
 
-        let boundary = findBoundary(buffer);
-        while (boundary !== -1) {
-          const raw = buffer.slice(0, boundary.index);
-          buffer = buffer.slice(boundary.index + boundary.length);
-          boundary = findBoundary(buffer);
-
-          const event = parseFrame(raw);
-          if (!event) continue;
-
+        for (const event of drainFrames()) {
           // 先更新聚合状态，再 yield —— 保证调用方读到的是「含当前事件」的值
           applyToState(state, event);
           yield event;

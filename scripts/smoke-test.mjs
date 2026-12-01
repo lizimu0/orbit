@@ -241,60 +241,56 @@ async function authed(path, options = {}) {
   });
 }
 
-async function level2Business() {
-  if (!accessToken) return;
-
-  // 1. 列出项目（验证数据库读取 + RLS 不误伤）
-  let projectId = null;
+/** 通用 GET 检查：ok → 解析 JSON交给 evaluate 判定；失败/异常统一记录 */
+async function getJsonCheck(name, path, evaluate, hint) {
   try {
-    const response = await authed('/v1/projects');
-    if (response.ok) {
-      const data = await response.json();
-      projectId = data.items?.[0]?.id ?? null;
-      record('读取项目列表', true, `${data.items?.length ?? 0} 个项目`);
-    } else {
-      record('读取项目列表', false, `HTTP ${response.status}`, '检查数据库连接与 RLS 策略');
+    const response = await authed(path);
+    if (!response.ok) {
+      record(name, false, `HTTP ${response.status}`, hint);
+      return;
     }
+    const data = await response.json();
+    const { pass, detail } = evaluate(data);
+    record(name, pass, detail, pass ? undefined : hint);
   } catch (error) {
-    record('读取项目列表', false, String(error).slice(0, 80));
+    record(name, false, String(error).slice(0, 80));
   }
+}
 
-  // 2. 用量接口（验证汇总链路）
-  try {
-    const response = await authed('/v1/usage');
-    if (response.ok) {
-      const data = await response.json();
-      record(
-        '读取用量汇总',
-        typeof data.tokensUsed === 'number',
-        `tokens=${data.tokensUsed} cost=$${data.costUsd}`,
+/** 读完 SSE 流，提取 token/done/error 三个信号 */
+async function readChatStream(response) {
+  const reader = response.body?.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let sawToken = false;
+  let sawDone = false;
+  let providerError = null;
+
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    if (buffer.includes('"type":"token"')) sawToken = true;
+    if (buffer.includes('"type":"done"')) {
+      sawDone = true;
+      break;
+    }
+    // 捕获模型层错误（最常见的部署问题是没配 API key）
+    if (buffer.includes('"type":"error"')) {
+      const match = /"message":"((?:[^"\\]|\\.)*)"/.exec(
+        buffer.slice(buffer.indexOf('"type":"error"')),
       );
-    } else {
-      record('读取用量汇总', false, `HTTP ${response.status}`);
+      if (match) providerError = match[1];
+      break;
     }
-  } catch (error) {
-    record('读取用量汇总', false, String(error).slice(0, 80));
+    if (buffer.length > 200_000) break;
   }
+  reader?.releaseLock?.();
+  return { sawToken, sawDone, providerError };
+}
 
-  // 3. 审计日志（验证 append-only 表可读）
-  try {
-    const response = await authed('/v1/audit-logs');
-    if (response.ok) {
-      const data = await response.json();
-      record('读取审计日志', true, `${data.total} 条记录`);
-    } else {
-      record('读取审计日志', false, `HTTP ${response.status}`);
-    }
-  } catch (error) {
-    record('读取审计日志', false, String(error).slice(0, 80));
-  }
-
-  // 4. SSE 流式问答（最关键的端到端路径）
-  if (!projectId) {
-    skip('SSE 流式问答', '没有可用项目');
-    return;
-  }
-
+/** 4. SSE 流式问答（最关键的端到端路径） */
+async function checkSseChat() {
   try {
     const response = await authed('/v1/chat', {
       method: 'POST',
@@ -321,34 +317,7 @@ async function level2Business() {
       return;
     }
 
-    // 读取流，确认收到了 token 与 done
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let sawToken = false;
-    let sawDone = false;
-    let providerError = null;
-
-    while (reader) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      if (buffer.includes('"type":"token"')) sawToken = true;
-      if (buffer.includes('"type":"done"')) {
-        sawDone = true;
-        break;
-      }
-      // 捕获模型层错误（最常见的部署问题是没配 API key）
-      if (buffer.includes('"type":"error"')) {
-        const match = /"message":"((?:[^"\\]|\\.)*)"/.exec(
-          buffer.slice(buffer.indexOf('"type":"error"')),
-        );
-        if (match) providerError = match[1];
-        break;
-      }
-      if (buffer.length > 200_000) break;
-    }
-    reader?.releaseLock?.();
+    const { sawToken, sawDone, providerError } = await readChatStream(response);
 
     // 没有凭据是**部署配置缺失**而非代码缺陷：
     // 此时整条链路（路由 → SSE → 网关 → 归一化错误）都是通的，
@@ -367,6 +336,41 @@ async function level2Business() {
   } catch (error) {
     record('SSE 流式问答', false, String(error).slice(0, 80), '检查模型 API 与反向代理缓冲设置');
   }
+}
+
+async function level2Business() {
+  if (!accessToken) return;
+
+  // 1. 列出项目（验证数据库读取 + RLS 不误伤）
+  let projectId = null;
+  await getJsonCheck(
+    '读取项目列表',
+    '/v1/projects',
+    (data) => {
+      projectId = data.items?.[0]?.id ?? null;
+      return { pass: true, detail: `${data.items?.length ?? 0} 个项目` };
+    },
+    '检查数据库连接与 RLS 策略',
+  );
+
+  // 2. 用量接口（验证汇总链路）
+  await getJsonCheck('读取用量汇总', '/v1/usage', (data) => ({
+    pass: typeof data.tokensUsed === 'number',
+    detail: `tokens=${data.tokensUsed} cost=$${data.costUsd}`,
+  }));
+
+  // 3. 审计日志（验证 append-only 表可读）
+  await getJsonCheck('读取审计日志', '/v1/audit-logs', (data) => ({
+    pass: true,
+    detail: `${data.total} 条记录`,
+  }));
+
+  // 4. SSE 流式问答（最关键的端到端路径）
+  if (!projectId) {
+    skip('SSE 流式问答', '没有可用项目');
+    return;
+  }
+  await checkSseChat();
 }
 
 // =============================================================================

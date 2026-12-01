@@ -38,119 +38,112 @@ const DEFAULT_BASE_URLS: Record<ProviderKind, string | undefined> = {
   'azure-openai': undefined,
 };
 
+const trimEnv = (v: string | undefined): string | undefined => {
+  const t = v?.trim();
+  return t ? t : undefined;
+};
+
+/** 有 key 就返回凭据，否则 null */
+function envKeyCredential(
+  apiKey: string | undefined,
+  baseUrl: string | undefined,
+  label: string,
+): Credential | null {
+  if (!apiKey) return null;
+  return { apiKey, ...(baseUrl ? { baseUrl } : {}), label };
+}
+
+/**
+ * embedding 专用端点的凭据解析。
+ *
+ * ⚠️ 必须过滤**空字符串**，不能用 `??`。
+ *
+ * `.env` 里写 `EMBEDDING_API_KEY=`（声明但未填）时，值是 `''` 而非
+ * `undefined` —— `??` 只在 null/undefined 时回退，所以 `'' ?? x` 得到 `''`，
+ * 随后 `if (!apiKey) return null` 直接失败。
+ *
+ * 后果：用户在 .env 里留了一行空的 EMBEDDING_API_KEY 占位，
+ * 即使 OPENAI_API_KEY 完全可用，embedding 也会报「没有可用候选」——
+ * 排查方向会被误导到"供应商没配"。
+ *
+ * ⚠️ **key 与 baseUrl 必须成对回退，不能各自独立回退。**
+ *
+ * 反例（早期实现）：
+ *   apiKey  = EMBEDDING_API_KEY ?? OPENAI_API_KEY
+ *   baseUrl = EMBEDDING_BASE_URL ?? OPENAI_BASE_URL
+ *
+ * 如果只配了 `EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1`
+ * 而没配 `EMBEDDING_API_KEY`，就会把 **OpenAI 的密钥发给 SiliconFlow**。
+ * 这是一次真实的凭据泄露：对方拿到了能用的第三方 key，
+ * 而本方日志里看不出任何异常。
+ *
+ * 正确规则：
+ *   - 配了 EMBEDDING_BASE_URL → 必须同时配 EMBEDDING_API_KEY（否则直接失败）
+ *   - 完全没配 embedding 专用端点 → 才回退到 OPENAI_* 这一对
+ *
+ * 宁可明确报错，也不要把一家供应商的密钥发给另一家。
+ */
+function embedCredential(source: NodeJS.ProcessEnv): Credential | null {
+  const embeddingBaseUrl = trimEnv(source.EMBEDDING_BASE_URL);
+  const embeddingApiKey = trimEnv(source.EMBEDDING_API_KEY);
+  const openaiBaseUrl = trimEnv(source.OPENAI_BASE_URL);
+  const openaiApiKey = trimEnv(source.OPENAI_API_KEY);
+
+  if (embeddingBaseUrl) {
+    // 用了专用端点：只接受专用 key，绝不回落
+    if (!embeddingApiKey) return null;
+    return { apiKey: embeddingApiKey, baseUrl: embeddingBaseUrl, label: 'platform:openai-embed' };
+  }
+
+  // 没配专用端点：整体回退到 OPENAI 这一对（key 与 url 同源）
+  if (!openaiApiKey || !openaiBaseUrl) return null;
+  return { apiKey: openaiApiKey, baseUrl: openaiBaseUrl, label: 'platform:openai-embed' };
+}
+
+/** 本地推理端点（Ollama / vLLM）的凭据 */
+function compatCredential(source: NodeJS.ProcessEnv): Credential | null {
+  const baseUrl = source.LOCAL_OPENAI_COMPAT_BASE_URL?.trim();
+  if (!baseUrl) return null;
+  // 本地推理通常不校验 key，但要避免把空字符串
+  // 塞进 Authorization 头（`Bearer ` 后面什么都没有，有些实现会 401）。
+  //
+  // `??` 在这里不够：.env 里 `OPENAI_API_KEY=` 得到的是 '' 而非 undefined。
+  const localKey = source.OPENAI_API_KEY?.trim();
+  return {
+    apiKey: localKey || 'not-needed',
+    baseUrl,
+    label: 'local:compat',
+  };
+}
+
+/** 各供应商对应的环境变量名与默认 baseUrl */
+const ENV_KEY_CREDENTIALS: Partial<
+  Record<ProviderKind, { keyVar: string; baseUrl?: string; label: string }>
+> = {
+  openai: { keyVar: 'OPENAI_API_KEY', label: 'platform:openai' },
+  anthropic: { keyVar: 'ANTHROPIC_API_KEY', label: 'platform:anthropic' },
+  google: { keyVar: 'GOOGLE_AI_API_KEY', label: 'platform:google' },
+  deepseek: { keyVar: 'DEEPSEEK_API_KEY', label: 'platform:deepseek' },
+  dashscope: { keyVar: 'DASHSCOPE_API_KEY', label: 'platform:dashscope' },
+  moonshot: { keyVar: 'MOONSHOT_API_KEY', label: 'platform:moonshot' },
+};
+
 /** 从环境变量构造平台级凭据解析器 */
 export function envCredentialResolver(source: NodeJS.ProcessEnv = process.env): CredentialResolver {
   return (kind) => {
-    switch (kind) {
-      case 'openai': {
-        const apiKey = source.OPENAI_API_KEY;
-        if (!apiKey) return null;
-        return {
-          apiKey,
-          baseUrl: source.OPENAI_BASE_URL || DEFAULT_BASE_URLS.openai,
-          label: 'platform:openai',
-        };
-      }
-      case 'openai-embed': {
-        /**
-         * 向量化专用端点：优先用自己的 key/baseURL，缺省回落到 OPENAI_*。
-         *
-         * ⚠️ 必须过滤**空字符串**，不能用 `??`。
-         *
-         * `.env` 里写 `EMBEDDING_API_KEY=`（声明但未填）时，值是 `''` 而非
-         * `undefined` —— `??` 只在 null/undefined 时回退，所以 `'' ?? x` 得到 `''`，
-         * 随后 `if (!apiKey) return null` 直接失败。
-         *
-         * 后果：用户在 .env 里留了一行空的 EMBEDDING_API_KEY 占位，
-         * 即使 OPENAI_API_KEY 完全可用，embedding 也会报「没有可用候选」——
-         * 排查方向会被误导到"供应商没配"。
-         */
-        const trim = (v: string | undefined): string | undefined => {
-          const t = v?.trim();
-          return t ? t : undefined;
-        };
+    if (kind === 'openai-embed') return embedCredential(source);
+    if (kind === 'openai-compat') return compatCredential(source);
+    if (kind === 'azure-openai') return null;
 
-        /**
-         * ⚠️ **key 与 baseUrl 必须成对回退，不能各自独立回退。**
-         *
-         * 反例（早期实现）：
-         *   apiKey  = EMBEDDING_API_KEY ?? OPENAI_API_KEY
-         *   baseUrl = EMBEDDING_BASE_URL ?? OPENAI_BASE_URL
-         *
-         * 如果只配了 `EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1`
-         * 而没配 `EMBEDDING_API_KEY`，就会把 **OpenAI 的密钥发给 SiliconFlow**。
-         * 这是一次真实的凭据泄露：对方拿到了能用的第三方 key，
-         * 而本方日志里看不出任何异常。
-         *
-         * 正确规则：
-         *   - 配了 EMBEDDING_BASE_URL → 必须同时配 EMBEDDING_API_KEY（否则直接失败）
-         *   - 完全没配 embedding 专用端点 → 才回退到 OPENAI_* 这一对
-         *
-         * 宁可明确报错，也不要把一家供应商的密钥发给另一家。
-         */
-        const embeddingBaseUrl = trim(source.EMBEDDING_BASE_URL);
-        const embeddingApiKey = trim(source.EMBEDDING_API_KEY);
-        const openaiBaseUrl = trim(source.OPENAI_BASE_URL);
-        const openaiApiKey = trim(source.OPENAI_API_KEY);
+    const spec = ENV_KEY_CREDENTIALS[kind];
+    if (!spec) return null;
 
-        if (embeddingBaseUrl) {
-          // 用了专用端点：只接受专用 key，绝不回落
-          if (!embeddingApiKey) return null;
-          return {
-            apiKey: embeddingApiKey,
-            baseUrl: embeddingBaseUrl,
-            label: 'platform:openai-embed',
-          };
-        }
-
-        // 没配专用端点：整体回退到 OPENAI 这一对（key 与 url 同源）
-        if (!openaiApiKey || !openaiBaseUrl) return null;
-        return { apiKey: openaiApiKey, baseUrl: openaiBaseUrl, label: 'platform:openai-embed' };
-      }
-      case 'anthropic': {
-        const apiKey = source.ANTHROPIC_API_KEY;
-        if (!apiKey) return null;
-        return { apiKey, baseUrl: DEFAULT_BASE_URLS.anthropic, label: 'platform:anthropic' };
-      }
-      case 'google': {
-        const apiKey = source.GOOGLE_AI_API_KEY;
-        if (!apiKey) return null;
-        return { apiKey, baseUrl: DEFAULT_BASE_URLS.google, label: 'platform:google' };
-      }
-      case 'deepseek': {
-        const apiKey = source.DEEPSEEK_API_KEY;
-        if (!apiKey) return null;
-        return { apiKey, baseUrl: DEFAULT_BASE_URLS.deepseek, label: 'platform:deepseek' };
-      }
-      case 'dashscope': {
-        const apiKey = source.DASHSCOPE_API_KEY;
-        if (!apiKey) return null;
-        return { apiKey, baseUrl: DEFAULT_BASE_URLS.dashscope, label: 'platform:dashscope' };
-      }
-      case 'moonshot': {
-        const apiKey = source.MOONSHOT_API_KEY;
-        if (!apiKey) return null;
-        return { apiKey, baseUrl: DEFAULT_BASE_URLS.moonshot, label: 'platform:moonshot' };
-      }
-      case 'openai-compat': {
-        const baseUrl = source.LOCAL_OPENAI_COMPAT_BASE_URL?.trim();
-        if (!baseUrl) return null;
-        // 本地推理（Ollama / vLLM）通常不校验 key，但要避免把空字符串
-        // 塞进 Authorization 头（`Bearer ` 后面什么都没有，有些实现会 401）。
-        //
-        // `??` 在这里不够：.env 里 `OPENAI_API_KEY=` 得到的是 '' 而非 undefined。
-        const localKey = source.OPENAI_API_KEY?.trim();
-        return {
-          apiKey: localKey || 'not-needed',
-          baseUrl,
-          label: 'local:compat',
-        };
-      }
-      case 'azure-openai':
-        return null;
-      default:
-        return null;
-    }
+    // openai 允许用 OPENAI_BASE_URL 覆盖默认端点；其余供应商只用默认值
+    const baseUrl =
+      kind === 'openai'
+        ? source.OPENAI_BASE_URL || DEFAULT_BASE_URLS.openai
+        : DEFAULT_BASE_URLS[kind];
+    return envKeyCredential(source[spec.keyVar], baseUrl, spec.label);
   };
 }
 

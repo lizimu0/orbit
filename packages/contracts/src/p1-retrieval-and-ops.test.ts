@@ -38,7 +38,7 @@ describe('P1-7: 检索路必须用 SAVEPOINT 隔离', () => {
      * 外部 HTTP 调用（最长 60s）若在事务里执行：
      * 一直占着连接，且会撞上 15s 事务超时。
      */
-    expect(retriever).toMatch(/options\.queryVector \?\? \(await this\.options\.embedQuery/);
+    expect(retriever).toMatch(/queryVector \?\? \(await this\.options\.embedQuery/);
   });
 });
 

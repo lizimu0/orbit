@@ -1,7 +1,7 @@
 import type { SseEvent } from '@orbit/contracts';
 import { withTenant } from '@orbit/db';
 import { estimateTokens } from '@orbit/llm';
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { NotFoundError } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
@@ -15,7 +15,12 @@ import {
 } from '../../middleware/auth.js';
 import { requireTenantId, requireTenantWrite, resolveTenant } from '../../middleware/tenant.js';
 import { chatBodySchema } from './schemas.js';
-import { assertGatewayConfigured, CONTEXT_BUDGET_TOKENS, runChat } from './service.js';
+import {
+  assertGatewayConfigured,
+  type ChatContext,
+  CONTEXT_BUDGET_TOKENS,
+  runChat,
+} from './service.js';
 
 /**
  * SSE 序列化。
@@ -65,6 +70,123 @@ async function resolveChatProject(params: {
 
     return project.id;
   });
+}
+
+type ChatInput = Parameters<typeof runChat>[0];
+
+/**
+ * 非流式分支：聚合 SSE 事件成完整响应，便于 SDK / 测试使用。
+ */
+async function handleNonStreamChat(params: {
+  body: ChatInput;
+  context: ChatContext;
+  reply: FastifyReply;
+  requestId: string;
+}): Promise<FastifyReply> {
+  const { body, context, reply, requestId } = params;
+  const events: SseEvent[] = [];
+  for await (const event of runChat(body, context)) {
+    events.push(event);
+  }
+  const content = events
+    .filter((e): e is { type: 'token'; delta: string } => e.type === 'token')
+    .map((e) => e.delta)
+    .join('');
+  const citationsEvent = events.find(
+    (e): e is Extract<SseEvent, { type: 'citations' }> => e.type === 'citations',
+  );
+  const usageEvent = events.find(
+    (e): e is Extract<SseEvent, { type: 'usage' }> => e.type === 'usage',
+  );
+  const startEvent = events.find(
+    (e): e is Extract<SseEvent, { type: 'start' }> => e.type === 'start',
+  );
+  const errorEvent = events.find(
+    (e): e is Extract<SseEvent, { type: 'error' }> => e.type === 'error',
+  );
+
+  if (errorEvent && content.length === 0) {
+    return reply.status(502).send({
+      error: {
+        code: errorEvent.code,
+        message: errorEvent.message,
+        requestId,
+      },
+    });
+  }
+
+  return reply.status(200).send({
+    runId: startEvent?.runId ?? '',
+    conversationId: '',
+    messageId: startEvent?.messageId ?? '',
+    content,
+    citations: citationsEvent?.citations ?? [],
+    usage: {
+      inputTokens: usageEvent?.inputTokens ?? 0,
+      outputTokens: usageEvent?.outputTokens ?? 0,
+    },
+  });
+}
+
+/**
+ * 流式分支：把「客户端断开」经 AbortController 传给上游，
+ * 否则生成会继续烧 token。
+ */
+async function handleStreamChat(params: {
+  body: ChatInput;
+  context: ChatContext;
+  reply: FastifyReply;
+  tenantId: string;
+}): Promise<FastifyReply> {
+  const { body, context, reply, tenantId } = params;
+  const controller = new AbortController();
+  reply.raw.once('close', () => {
+    if (!reply.raw.writableEnded) {
+      controller.abort();
+    }
+  });
+
+  for (const [name, value] of Object.entries(reply.getHeaders())) {
+    if (value !== undefined) reply.raw.setHeader(name, value);
+  }
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    // 关闭 nginx 等反代的缓冲，否则 token 会攒着一次性下发（流式失去意义）
+    'x-accel-buffering': 'no',
+  });
+
+  let finished = false;
+
+  try {
+    for await (const event of runChat(body, context, controller.signal)) {
+      if (reply.raw.destroyed) continue;
+      reply.raw.write(toSseFrame(event));
+      if (event.type === 'done') finished = true;
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error({ err: message, tenantId }, '问答流异常');
+    // 流已开始，不能再改状态码；只能用 SSE 事件告知
+    if (!reply.raw.destroyed) {
+      reply.raw.write(
+        toSseFrame({ type: 'error', code: 'INTERNAL_ERROR', message: '服务内部错误' }),
+      );
+    }
+  } finally {
+    if (!reply.raw.destroyed) {
+      reply.raw.end();
+    }
+  }
+
+  if (!finished && !reply.raw.destroyed) {
+    logger.warn({ tenantId }, '问答流未正常结束');
+  }
+
+  // 已手动接管 response，告诉 Fastify 不要再发送
+  return reply;
 }
 
 export const chatRoutes: FastifyPluginAsync = async (app) => {
@@ -130,106 +252,17 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
           knowledgeBaseIds: request.body.knowledgeBaseIds,
         });
         const actor = apiKeyId ? { apiKeyId } : { userId: requireUserId(request) };
-        const context = { tenantId, projectId, ...actor };
+        const context: ChatContext = { tenantId, projectId, ...actor };
 
         const wantsStream = request.body.stream !== false;
-
-        if (!wantsStream) {
-          // 非流式：聚合成完整响应，便于 SDK / 测试使用
-          const events: SseEvent[] = [];
-          for await (const event of runChat(request.body, context)) {
-            events.push(event);
-          }
-          const content = events
-            .filter((e): e is { type: 'token'; delta: string } => e.type === 'token')
-            .map((e) => e.delta)
-            .join('');
-          const citationsEvent = events.find(
-            (e): e is Extract<SseEvent, { type: 'citations' }> => e.type === 'citations',
-          );
-          const usageEvent = events.find(
-            (e): e is Extract<SseEvent, { type: 'usage' }> => e.type === 'usage',
-          );
-          const startEvent = events.find(
-            (e): e is Extract<SseEvent, { type: 'start' }> => e.type === 'start',
-          );
-          const errorEvent = events.find(
-            (e): e is Extract<SseEvent, { type: 'error' }> => e.type === 'error',
-          );
-
-          if (errorEvent && content.length === 0) {
-            return reply.status(502).send({
-              error: {
-                code: errorEvent.code,
-                message: errorEvent.message,
-                requestId: request.requestId,
-              },
+        return wantsStream
+          ? handleStreamChat({ body: request.body, context, reply, tenantId })
+          : handleNonStreamChat({
+              body: request.body,
+              context,
+              reply,
+              requestId: request.requestId,
             });
-          }
-
-          return reply.status(200).send({
-            runId: startEvent?.runId ?? '',
-            conversationId: '',
-            messageId: startEvent?.messageId ?? '',
-            content,
-            citations: citationsEvent?.citations ?? [],
-            usage: {
-              inputTokens: usageEvent?.inputTokens ?? 0,
-              outputTokens: usageEvent?.outputTokens ?? 0,
-            },
-          });
-        }
-
-        // --- 流式 ---
-        // 用 AbortController 把「客户端断开」传给上游：否则生成会继续烧 token
-        const controller = new AbortController();
-        reply.raw.once('close', () => {
-          if (!reply.raw.writableEnded) {
-            controller.abort();
-          }
-        });
-
-        for (const [name, value] of Object.entries(reply.getHeaders())) {
-          if (value !== undefined) reply.raw.setHeader(name, value);
-        }
-        reply.hijack();
-        reply.raw.writeHead(200, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache, no-transform',
-          connection: 'keep-alive',
-          // 关闭 nginx 等反代的缓冲，否则 token 会攒着一次性下发（流式失去意义）
-          'x-accel-buffering': 'no',
-        });
-
-        let finished = false;
-
-        try {
-          for await (const event of runChat(request.body, context, controller.signal)) {
-            if (reply.raw.destroyed) continue;
-            reply.raw.write(toSseFrame(event));
-            if (event.type === 'done') finished = true;
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          logger.error({ err: message, tenantId }, '问答流异常');
-          // 流已开始，不能再改状态码；只能用 SSE 事件告知
-          if (!reply.raw.destroyed) {
-            reply.raw.write(
-              toSseFrame({ type: 'error', code: 'INTERNAL_ERROR', message: '服务内部错误' }),
-            );
-          }
-        } finally {
-          if (!reply.raw.destroyed) {
-            reply.raw.end();
-          }
-        }
-
-        if (!finished && !reply.raw.destroyed) {
-          logger.warn({ tenantId }, '问答流未正常结束');
-        }
-
-        // 已手动接管 response，告诉 Fastify 不要再发送
-        return reply;
       }
     },
   );

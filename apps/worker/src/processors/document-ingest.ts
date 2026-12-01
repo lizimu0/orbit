@@ -1,14 +1,20 @@
-import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES, resolveStorageDir } from '@orbit/config';
+import {
+  getEnv,
+  PLATFORM_EMBEDDING_DIMENSIONS,
+  QUEUE_NAMES,
+  resolveStorageDir,
+} from '@orbit/config';
 import {
   broadcastEvent,
   EMPTY_PENDING_DELIVERIES,
   type PendingDeliveryIds,
+  Prisma,
   prisma,
   recordUsage,
   withTenant,
 } from '@orbit/db';
 import { createGateway, type LlmGateway } from '@orbit/llm';
-import { InMemoryStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
+import { createStorage, type ObjectStorage } from '@orbit/storage';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
 import { getQueue } from '../queues.js';
@@ -50,6 +56,11 @@ export interface DocumentIngestJob {
 }
 
 const EMBED_BATCH_SIZE = 64;
+/**
+ * chunks 入库的批量大小。每行约 5 个参数 + ~15KB 向量字面量，
+ * 200 行 ≈ 3MB SQL / 1000 参数，远低于 PG 的参数上限（65535）与单语句大小限制。
+ */
+const CHUNK_INSERT_BATCH = 200;
 const MAX_PARSE_BYTES = 50 * 1024 * 1024;
 
 /**
@@ -78,11 +89,20 @@ let storage: ObjectStorage | null = null;
  */
 export function getStorage(): ObjectStorage {
   if (storage) return storage;
-  const baseDir = resolveStorageDir();
-  storage =
-    process.env.NODE_ENV === 'test' || process.env.STORAGE_DRIVER === 'memory'
-      ? new InMemoryStorage()
-      : new LocalFileStorage(baseDir);
+  const env = getEnv();
+  storage = createStorage({
+    driver: process.env.STORAGE_DRIVER,
+    isTest: process.env.NODE_ENV === 'test',
+    localDir: resolveStorageDir(),
+    s3: {
+      endpoint: env.S3_ENDPOINT,
+      region: env.S3_REGION,
+      bucket: env.S3_BUCKET,
+      accessKeyId: env.S3_ACCESS_KEY_ID,
+      secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+      forcePathStyle: env.S3_FORCE_PATH_STYLE,
+    },
+  });
   return storage;
 }
 
@@ -260,12 +280,25 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
         await tx.documentChunk.deleteMany({ where: { documentId, tenantId } });
 
         // 注意：embedding 是 Unsupported("vector") 列，Prisma Client 无法直接写，
-        // 必须用原生 SQL。TODO(M1-2): 换成单条 INSERT ... VALUES (...),(...) 的批量写法，
-        // 现在是逐条插入，只适合千级 chunk；万级以上要改。
-        for (const [index, chunk] of chunks.entries()) {
-          const vector = embeddings[index];
-          if (!vector) continue;
-          const literal = `[${vector.join(',')}]`;
+        // 必须用原生 SQL。
+        //
+        // 逐条 INSERT 每条一次网络往返，万级 chunk 会非常慢（文档 §4.2 的已知缺陷），
+        // 改成「VALUES 批量 + 单语句」，每批 CHUNK_INSERT_BATCH 行。
+        // tenant/project/kb 仍从 documents 行现取（与原来一致），
+        // 不依赖 job 载荷里的 id，防止载荷被篡改后写错归属。
+        for (let start = 0; start < chunks.length; start += CHUNK_INSERT_BATCH) {
+          const end = Math.min(start + CHUNK_INSERT_BATCH, chunks.length);
+          const rows: Prisma.Sql[] = [];
+          for (let i = start; i < end; i++) {
+            const chunk = chunks[i];
+            const vector = embeddings[i];
+            // 与原来一致：缺嵌入的 chunk 跳过（上游已保证数量一致，这里是防御）
+            if (!chunk || !vector) continue;
+            rows.push(
+              Prisma.sql`(${chunk.ordinal}::int, ${chunk.content}, ${chunk.tokenCount}::int, ${JSON.stringify(chunk.metadata)}::jsonb, ${`[${vector.join(',')}]`}::vector)`,
+            );
+          }
+          if (rows.length === 0) continue;
           await tx.$executeRaw`
             INSERT INTO document_chunks
               (id, tenant_id, project_id, knowledge_base_id, document_id, ordinal,
@@ -273,14 +306,11 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             SELECT
               gen_random_uuid()::text,
               d.tenant_id, d.project_id, d.knowledge_base_id, d.id,
-              ${chunk.ordinal},
-              ${chunk.content},
-              ${chunk.tokenCount},
-              ${JSON.stringify(chunk.metadata)}::jsonb,
-              md5(${chunk.content}),
-              ${literal}::vector,
-              now()
+              v.ordinal, v.content, v.token_count, v.metadata,
+              md5(v.content), v.embedding, now()
             FROM documents d
+            CROSS JOIN (VALUES ${Prisma.join(rows)})
+              AS v(ordinal, content, token_count, metadata, embedding)
             WHERE d.id = ${documentId}
           `;
         }

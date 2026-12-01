@@ -156,6 +156,71 @@ function mapHttpError(status: number, body: string, kind: ProviderKind): Provide
   });
 }
 
+/**
+ * 把一个 SSE chunk 转成要发出的增量（可能为空）。
+ *
+ * `pendingToolCalls` 由调用方持有：工具调用的 id/name 通常只在第一帧给出，
+ * 后续帧只有 arguments 片段，需要跨帧累计。
+ */
+function* processOpenAiChunk(
+  chunk: OpenAiChunk,
+  pendingToolCalls: Map<number, { id: string; name: string; args: string }>,
+): Generator<StreamChunk> {
+  /**
+   * ⚠️ 流内错误必须抛出（P1-9）。
+   *
+   * 部分供应商（Azure、某些兼容层）会在流中途返回
+   * `{"error": {"message": "..."}}` 而不是 HTTP 错误码。
+   * 早期直接忽略：客户端看到"回答提前结束"，没有任何错误信息，
+   * 排查时只能怀疑网络。
+   */
+  const streamError = (chunk as { error?: { message?: string; type?: string } }).error;
+  if (streamError) {
+    throw new ProviderError({
+      message: streamError.message ?? '供应商在流中返回错误',
+      kind: 'server',
+      provider: 'openai-compat',
+      retryable: false,
+    });
+  }
+
+  const delta = chunk.choices?.[0]?.delta;
+  if (delta?.content) {
+    yield { type: 'text', delta: delta.content };
+  }
+  for (const tc of delta?.tool_calls ?? []) {
+    const slot = pendingToolCalls.get(tc.index) ?? { id: '', name: '', args: '' };
+    if (tc.id) slot.id = tc.id;
+    if (tc.function?.name) slot.name = tc.function.name;
+    if (tc.function?.arguments) slot.args += tc.function.arguments;
+    pendingToolCalls.set(tc.index, slot);
+    yield {
+      type: 'tool_call',
+      index: tc.index,
+      ...(tc.id ? { id: tc.id } : {}),
+      ...(tc.function?.name ? { name: tc.function.name } : {}),
+      ...(tc.function?.arguments ? { argumentsDelta: tc.function.arguments } : {}),
+    };
+  }
+  // finish_reason 在这一帧里出现时收尾
+  const finish = chunk.choices?.[0]?.finish_reason;
+  if (finish) {
+    yield { type: 'finish', reason: normalizeFinishReason(finish) };
+  }
+  if (chunk.usage) {
+    yield {
+      type: 'usage',
+      usage: {
+        inputTokens: chunk.usage.prompt_tokens ?? 0,
+        outputTokens: chunk.usage.completion_tokens ?? 0,
+        ...(chunk.usage.prompt_tokens_details?.cached_tokens !== undefined
+          ? { cachedInputTokens: chunk.usage.prompt_tokens_details.cached_tokens }
+          : {}),
+      },
+    };
+  }
+}
+
 export class OpenAiCompatProvider implements Provider {
   readonly kind: ProviderKind;
   readonly credentialLabel: string;
@@ -362,59 +427,7 @@ export class OpenAiCompatProvider implements Provider {
           continue;
         }
 
-        /**
-         * ⚠️ 流内错误必须抛出（P1-9）。
-         *
-         * 部分供应商（Azure、某些兼容层）会在流中途返回
-         * `{"error": {"message": "..."}}` 而不是 HTTP 错误码。
-         * 早期直接忽略：客户端看到"回答提前结束"，没有任何错误信息，
-         * 排查时只能怀疑网络。
-         */
-        const streamError = (chunk as { error?: { message?: string; type?: string } }).error;
-        if (streamError) {
-          throw new ProviderError({
-            message: streamError.message ?? '供应商在流中返回错误',
-            kind: 'server',
-            provider: 'openai-compat',
-            retryable: false,
-          });
-        }
-
-        const delta = chunk.choices?.[0]?.delta;
-        if (delta?.content) {
-          yield { type: 'text', delta: delta.content };
-        }
-        for (const tc of delta?.tool_calls ?? []) {
-          const slot = pendingToolCalls.get(tc.index) ?? { id: '', name: '', args: '' };
-          if (tc.id) slot.id = tc.id;
-          if (tc.function?.name) slot.name = tc.function.name;
-          if (tc.function?.arguments) slot.args += tc.function.arguments;
-          pendingToolCalls.set(tc.index, slot);
-          yield {
-            type: 'tool_call',
-            index: tc.index,
-            ...(tc.id ? { id: tc.id } : {}),
-            ...(tc.function?.name ? { name: tc.function.name } : {}),
-            ...(tc.function?.arguments ? { argumentsDelta: tc.function.arguments } : {}),
-          };
-        }
-        // finish_reason 在这一帧里出现时收尾
-        const finish = chunk.choices?.[0]?.finish_reason;
-        if (finish) {
-          yield { type: 'finish', reason: normalizeFinishReason(finish) };
-        }
-        if (chunk.usage) {
-          yield {
-            type: 'usage',
-            usage: {
-              inputTokens: chunk.usage.prompt_tokens ?? 0,
-              outputTokens: chunk.usage.completion_tokens ?? 0,
-              ...(chunk.usage.prompt_tokens_details?.cached_tokens !== undefined
-                ? { cachedInputTokens: chunk.usage.prompt_tokens_details.cached_tokens }
-                : {}),
-            },
-          };
-        }
+        yield* processOpenAiChunk(chunk, pendingToolCalls);
       }
     };
 

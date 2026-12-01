@@ -1,16 +1,15 @@
 import { mkdir } from 'node:fs/promises';
-import { resolveStorageDir } from '@orbit/config';
-import { InMemoryStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
+import { getEnv, resolveStorageDir } from '@orbit/config';
+import { createStorage, type ObjectStorage } from '@orbit/storage';
 
 /**
  * 对象存储的进程级单例。
  *
- * 选择逻辑：
+ * 选择逻辑在 `@orbit/storage` 的 `createStorage`（api 与 worker 共用，
+ * 防止两边驱动不一致导致「写进去读不到」）：
  *   - NODE_ENV=test 或 STORAGE_DRIVER=memory → 内存（测试用，重启即丢）
+ *   - STORAGE_DRIVER=s3 → S3 兼容存储（AWS S3 / MinIO / R2，见 env.S3_*）
  *   - 其余 → 本地文件系统（开发默认，目录见下）
- *
- * 生产应切到 S3 实现：只需新增一个实现类并在 driverFor() 里返回，业务代码零改动。
- * TODO(M2): STORAGE_DRIVER=s3 → S3Storage（需 @aws-sdk/client-s3）。
  */
 let storage: ObjectStorage | null = null;
 
@@ -33,10 +32,20 @@ function storageBaseDir(): string {
 }
 
 function driverFor(): ObjectStorage {
-  if (process.env.NODE_ENV === 'test' || process.env.STORAGE_DRIVER === 'memory') {
-    return new InMemoryStorage();
-  }
-  return new LocalFileStorage(storageBaseDir());
+  const env = getEnv();
+  return createStorage({
+    driver: process.env.STORAGE_DRIVER,
+    isTest: process.env.NODE_ENV === 'test',
+    localDir: storageBaseDir(),
+    s3: {
+      endpoint: env.S3_ENDPOINT,
+      region: env.S3_REGION,
+      bucket: env.S3_BUCKET,
+      accessKeyId: env.S3_ACCESS_KEY_ID,
+      secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+      forcePathStyle: env.S3_FORCE_PATH_STYLE,
+    },
+  });
 }
 
 export function getStorage(): ObjectStorage {
@@ -51,6 +60,8 @@ export function __setStorageForTests(next: ObjectStorage | null): void {
 
 /** 启动时确保本地存储目录存在（否则首次上传会因父目录缺失而失败） */
 export async function ensureStorageReady(): Promise<void> {
-  if (process.env.NODE_ENV === 'test' || process.env.STORAGE_DRIVER === 'memory') return;
+  // memory / s3 驱动不需要本地目录
+  const driver = process.env.STORAGE_DRIVER ?? 'local';
+  if (process.env.NODE_ENV === 'test' || driver !== 'local') return;
   await mkdir(storageBaseDir(), { recursive: true });
 }

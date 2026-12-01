@@ -1,4 +1,11 @@
-import { extractCall, findMatches, type Invariant, lineAt, type Violation } from './framework.js';
+import {
+  extractCall,
+  findMatches,
+  type Invariant,
+  lineAt,
+  scanBalanced,
+  type Violation,
+} from './framework.js';
 
 /**
  * 检索与 embedding 相关的不变量。
@@ -113,24 +120,7 @@ export const embeddingUsageMustCarryPriced: Invariant = {
 
 /** 取出 `{...}` 的完整文本（花括号配平，跳过字符串） */
 function extractBrace(source: string, braceStart: number): string {
-  let depth = 0;
-  let state: 'code' | 'single' | 'double' | 'backtick' = 'code';
-  for (let i = braceStart; i < source.length; i += 1) {
-    const ch = source[i] ?? '';
-    if (state === 'code') {
-      if (ch === "'") state = 'single';
-      else if (ch === '"') state = 'double';
-      else if (ch === '`') state = 'backtick';
-      else if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) return source.slice(braceStart, i + 1);
-      }
-    } else if (state === 'single' && ch === "'") state = 'code';
-    else if (state === 'double' && ch === '"') state = 'code';
-    else if (state === 'backtick' && ch === '`') state = 'code';
-  }
-  return source.slice(braceStart);
+  return scanBalanced(source, braceStart, '{', '}');
 }
 
 /**

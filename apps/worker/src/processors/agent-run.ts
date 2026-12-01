@@ -9,6 +9,7 @@ import {
   lookupPrice,
   type PendingDeliveryIds,
   recordUsageEvent,
+  type TenantTx,
   withTenant,
 } from '@orbit/db';
 import {
@@ -411,7 +412,7 @@ function buildLlmPrompt(
   }
 
   if (contextBlock) {
-    return RAG_SYSTEM_PROMPT.replace('{{context}}', contextBlock) + `\n\n用户问题：${inputText}`;
+    return `${RAG_SYSTEM_PROMPT.replace('{{context}}', contextBlock)}\n\n用户问题：${inputText}`;
   }
 
   void context;
@@ -1105,6 +1106,91 @@ function readResumeSnapshot(output: unknown): ResumeSnapshot | null {
 // 落库与汇总
 // ---------------------------------------------------------------------------
 
+type StepUsage = NonNullable<NodeExecution['usage']>;
+
+/**
+ * 把一步的模型用量落成 usage_events（与 step 同事务）。
+ *
+ * 拆出来是为了让 `persistStep` 的事务回调保持扁平：
+ *   LLM token 两条 + embedding 一条，三种计价口径各自独立。
+ */
+async function recordStepUsageEvents(
+  tx: TenantTx,
+  params: {
+    tenantId: string;
+    projectId: string;
+    runId: string;
+    stepId: string;
+    usage: StepUsage;
+  },
+): Promise<void> {
+  const { tenantId, projectId, runId, stepId, usage } = params;
+
+  // 步骤与用量同事务写入。循环和审批续跑中的每次实际模型调用都有自己的步骤 ID。
+  const inputCostUsd = usage.inputCostUsd ?? (usage.outputTokens === 0 ? usage.costUsd : 0);
+  const quantities = [
+    { kind: 'LLM_INPUT_TOKENS', quantity: usage.inputTokens, costUsd: inputCostUsd },
+    {
+      kind: 'LLM_OUTPUT_TOKENS',
+      quantity: usage.outputTokens,
+      costUsd: roundUsd(usage.costUsd - inputCostUsd),
+    },
+  ] as const;
+  for (const { kind, quantity, costUsd } of quantities) {
+    if (quantity === 0) continue;
+    await recordUsageEvent(
+      tx,
+      {
+        tenantId,
+        projectId,
+        runId,
+        kind,
+        quantity,
+        provider: usage.provider,
+        model: usage.model,
+        credentialSource: usage.credentialSource ?? 'PLATFORM',
+        occurredAt: usage.occurredAt ?? new Date(),
+        idempotencyKey: `run-step:${stepId}:${kind}`,
+      },
+      { unitCostUsd: costUsd / quantity, costUsd, priced: usage.priced ?? false },
+    );
+  }
+
+  /**
+   * 检索节点的查询 embedding 用量（第十三轮 P2-2）。
+   *
+   * ⚠️ 早期完全没有这条 —— `retrieve` 节点花掉的 embedding 成本
+   *   在看板、账单、配额里**全都看不见**。
+   *   与 chat 侧（`run:<id>:embedding`）同样是"单独一条事件"，
+   *   因为它的计价单位与 LLM token 不同。
+   *
+   * 幂等键按 step 维度：同一步骤重试不会重复计费。
+   */
+  if (usage.embedding && usage.embedding.tokens > 0) {
+    const { tokens, costUsd, model, priced } = usage.embedding;
+    await recordUsageEvent(
+      tx,
+      {
+        tenantId,
+        projectId,
+        runId,
+        kind: 'EMBEDDING_TOKENS',
+        quantity: tokens,
+        provider: usage.provider,
+        model,
+        credentialSource: usage.credentialSource ?? 'PLATFORM',
+        occurredAt: usage.occurredAt ?? new Date(),
+        idempotencyKey: `run-step:${stepId}:embedding`,
+      },
+      {
+        unitCostUsd: tokens > 0 ? costUsd / tokens : 0,
+        costUsd,
+        priced,
+      },
+    );
+  }
+}
+
 async function persistStep(
   tenantId: string,
   runId: string,
@@ -1140,70 +1226,7 @@ async function persistStep(
       select: { id: true },
     });
     if (!usage) return;
-
-    // 步骤与用量同事务写入。循环和审批续跑中的每次实际模型调用都有自己的步骤 ID。
-    const inputCostUsd = usage.inputCostUsd ?? (usage.outputTokens === 0 ? usage.costUsd : 0);
-    const quantities = [
-      { kind: 'LLM_INPUT_TOKENS', quantity: usage.inputTokens, costUsd: inputCostUsd },
-      {
-        kind: 'LLM_OUTPUT_TOKENS',
-        quantity: usage.outputTokens,
-        costUsd: roundUsd(usage.costUsd - inputCostUsd),
-      },
-    ] as const;
-    for (const { kind, quantity, costUsd } of quantities) {
-      if (quantity === 0) continue;
-      await recordUsageEvent(
-        tx,
-        {
-          tenantId,
-          projectId,
-          runId,
-          kind,
-          quantity,
-          provider: usage.provider,
-          model: usage.model,
-          credentialSource: usage.credentialSource ?? 'PLATFORM',
-          occurredAt: usage.occurredAt ?? new Date(),
-          idempotencyKey: `run-step:${step.id}:${kind}`,
-        },
-        { unitCostUsd: costUsd / quantity, costUsd, priced: usage.priced ?? false },
-      );
-    }
-
-    /**
-     * 检索节点的查询 embedding 用量（第十三轮 P2-2）。
-     *
-     * ⚠️ 早期完全没有这条 —— `retrieve` 节点花掉的 embedding 成本
-     *   在看板、账单、配额里**全都看不见**。
-     *   与 chat 侧（`run:<id>:embedding`）同样是"单独一条事件"，
-     *   因为它的计价单位与 LLM token 不同。
-     *
-     * 幂等键按 step 维度：同一步骤重试不会重复计费。
-     */
-    if (usage.embedding && usage.embedding.tokens > 0) {
-      const { tokens, costUsd, model, priced } = usage.embedding;
-      await recordUsageEvent(
-        tx,
-        {
-          tenantId,
-          projectId,
-          runId,
-          kind: 'EMBEDDING_TOKENS',
-          quantity: tokens,
-          provider: usage.provider,
-          model,
-          credentialSource: usage.credentialSource ?? 'PLATFORM',
-          occurredAt: usage.occurredAt ?? new Date(),
-          idempotencyKey: `run-step:${step.id}:embedding`,
-        },
-        {
-          unitCostUsd: tokens > 0 ? costUsd / tokens : 0,
-          costUsd,
-          priced,
-        },
-      );
-    }
+    await recordStepUsageEvents(tx, { tenantId, projectId, runId, stepId: step.id, usage });
   });
 }
 

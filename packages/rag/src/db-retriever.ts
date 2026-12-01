@@ -69,6 +69,10 @@ export interface DbRetrieverOptions {
 
 const DEFAULT_PER_ROUTE = 30;
 
+/** SAVEPOINT 隔离的执行结果 */
+type IsolatedResult<T> = { ok: true; value: T } | { ok: false; error: unknown };
+type IsolatedRunner = <T>(label: string, fn: () => Promise<T>) => Promise<IsolatedResult<T>>;
+
 /** SQL 返回的 Decimal/numeric 在 pg 里可能是字符串，统一转数字 */
 function toNumber(value: unknown): number | undefined {
   if (value === null || value === undefined) return undefined;
@@ -99,6 +103,163 @@ export class DbRetriever implements Retriever {
 
   constructor(options: DbRetrieverOptions) {
     this.options = options;
+  }
+
+  /** 向量路：取查询向量（必要时在事务内现算）→ 维度校验 → 向量 SQL */
+  private async vectorSearchChunks(
+    executor: SearchExecutor,
+    params: {
+      tenantId: string;
+      knowledgeBaseIds: string[];
+      query: string;
+      queryVector?: number[];
+      perRouteLimit: number;
+      minScore?: number;
+      expectedDimensions?: number;
+    },
+  ): Promise<RetrievedChunk[]> {
+    /**
+     * 只有显式声明 `computeVectorInsideTransaction: true` 时才会走到
+     * `embedQuery` —— 那会把外部 HTTP 拉进事务（最长 60s）。
+     * 生产代码不该用那个分支，见 `VectorInput` 的说明。
+     */
+    const vector = params.queryVector ?? (await this.options.embedQuery(params.query));
+
+    /**
+     * 维度校验：与数据库 CHECK 约束同源（ADR-013 的 1536）。
+     *
+     * 可通过 `expectedDimensions` 覆盖（测试与未来换模型时用）。
+     * 默认值来自平台常量，**不在 rag 包里硬编码** —— 那会让
+     * 这个纯函数包依赖具体业务配置。
+     */
+    const expected = params.expectedDimensions ?? this.options.expectedDimensions ?? 1536;
+    if (vector.length !== expected) {
+      throw new Error(
+        `查询向量维度错误：期望 ${expected}，实际 ${vector.length}。` +
+          '检查 EMBEDDING_MODEL 是否与平台向量列一致。',
+      );
+    }
+
+    const rows = await executor.query<SearchRow>(VECTOR_SEARCH_SQL, [
+      params.tenantId,
+      params.knowledgeBaseIds,
+      `[${vector.join(',')}]`,
+      params.perRouteLimit,
+    ]);
+    const minScore = params.minScore ?? this.options.minVectorScore ?? 0;
+    return rows.map(toChunk).filter((c) => (c.vectorScore ?? 0) >= minScore);
+  }
+
+  /** 关键词路（tsvector） */
+  private async keywordSearchChunks(
+    executor: SearchExecutor,
+    params: {
+      tenantId: string;
+      knowledgeBaseIds: string[];
+      query: string;
+      perRouteLimit: number;
+    },
+  ): Promise<RetrievedChunk[]> {
+    const rows = await executor.query<SearchRow>(KEYWORD_SEARCH_SQL, [
+      params.tenantId,
+      params.knowledgeBaseIds,
+      params.query,
+      params.perRouteLimit,
+    ]);
+    return rows.map(toChunk);
+  }
+
+  /** trigram 兜底路：这是中文检索**实际生效的那条路**，不是可选优化 */
+  private async trigramSearchChunks(
+    executor: SearchExecutor,
+    params: {
+      tenantId: string;
+      knowledgeBaseIds: string[];
+      keywords: string[];
+      perRouteLimit: number;
+    },
+  ): Promise<RetrievedChunk[]> {
+    const rows = await executor.query<SearchRow>(TRIGRAM_SEARCH_SQL, [
+      params.tenantId,
+      params.knowledgeBaseIds,
+      params.keywords,
+      params.perRouteLimit,
+    ]);
+    return rows.map(toChunk);
+  }
+
+  /**
+   * 关键词路（tsvector）+ trigram 兜底。
+   *
+   * 注意中文的实际行为：`simple` 配置按标点切词，会把「退款政策：七天无理由退货」
+   * 变成两个词条 `退款政策` / `七天无理由退货`，**整段中文是一个词条**。
+   * 所以查询「退款」时 tsquery 是 `'退款'`，与 `退款政策` 不相等 → 匹配失败。
+   * 实测：to_tsvector('simple','退款政策：七天无理由退货') @@ websearch_to_tsquery('simple','退款') = false
+   *
+   * 结论：中文场景下 tsvector 路几乎只对「完整词条完全一致」有效，
+   *       真正起作用的是下面的 trigram 兜底。英文则 tsvector 效果正常。
+   */
+  private async keywordRoutes(
+    executor: SearchExecutor,
+    params: {
+      tenantId: string;
+      knowledgeBaseIds: string[];
+      query: string;
+      perRouteLimit: number;
+      enableKeyword: boolean;
+    },
+    runIsolated: IsolatedRunner,
+  ): Promise<Array<{ chunks: RetrievedChunk[]; weight?: number }>> {
+    if (!params.enableKeyword) return [];
+    const routes: Array<{ chunks: RetrievedChunk[]; weight?: number }> = [];
+    const { tenantId, knowledgeBaseIds, query, perRouteLimit } = params;
+
+    const keywordResult = await runIsolated('keyword', () =>
+      this.keywordSearchChunks(executor, { tenantId, knowledgeBaseIds, query, perRouteLimit }),
+    );
+
+    if (keywordResult.ok) {
+      if (keywordResult.value.length > 0) routes.push({ chunks: keywordResult.value });
+    } else {
+      // 记录而非静默：tsvector 路失败说明索引或 SQL 有问题，需要排查
+      console.warn(
+        '[rag] 关键词(tsvector)检索失败:',
+        keywordResult.error instanceof Error ? keywordResult.error.message : keywordResult.error,
+      );
+    }
+
+    // --- trigram 兜底 ---
+    //
+    // ⚠️ 必须传入**拆好的关键词数组**，不能传整句。
+    //   整句 ILIKE 对自然语言问句永远匹配不到（文档里不会恰好有一模一样的整句），
+    //   实测会导致中文检索静默退化为纯向量，而纯向量排序可能是错的。
+    const keywords = extractKeywords(query);
+    if (this.options.enableTrigram !== false && keywords.length > 0) {
+      const trigramResult = await runIsolated('trigram', () =>
+        this.trigramSearchChunks(executor, {
+          tenantId,
+          knowledgeBaseIds,
+          keywords,
+          perRouteLimit,
+        }),
+      );
+
+      if (trigramResult.ok) {
+        // 与 tsvector 路区分权重：子串匹配更粗，权重略低
+        if (trigramResult.value.length > 0) {
+          routes.push({ chunks: trigramResult.value, weight: 0.8 });
+        }
+      } else {
+        // pg_trgm 扩展未安装时这里会失败。**必须记录**：
+        // 一旦 trigram 不可用，中文检索会静默退化为纯向量检索，质量明显下降而不自知。
+        console.warn(
+          '[rag] trigram 检索不可用（可能缺少 pg_trgm 扩展），中文关键词召回将缺失:',
+          trigramResult.error instanceof Error ? trigramResult.error.message : trigramResult.error,
+        );
+      }
+    }
+
+    return routes;
   }
 
   async retrieve(
@@ -135,10 +296,10 @@ export class DbRetriever implements Retriever {
      *
      *   SAVEPOINT 让失败的子事务可以回滚到该点，连接仍可用。
      */
-    const runIsolated = async <T>(
+    const runIsolated: IsolatedRunner = async <T>(
       label: string,
       fn: () => Promise<T>,
-    ): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> => {
+    ): Promise<IsolatedResult<T>> => {
       const savepoint = `sp_${label}`;
       try {
         await executor.query(`SAVEPOINT ${savepoint}`, []);
@@ -174,38 +335,17 @@ export class DbRetriever implements Retriever {
      */
     const skipVector = options.skipVectorOnMissingQueryVector === true;
     if (shouldVectorSearch(query) && !skipVector) {
-      const result = await runIsolated('vector', async () => {
-        /**
-         * 只有显式声明 `computeVectorInsideTransaction: true` 时才会走到
-         * `embedQuery` —— 那会把外部 HTTP 拉进事务（最长 60s）。
-         * 生产代码不该用那个分支，见 `VectorInput` 的说明。
-         */
-        const vector = options.queryVector ?? (await this.options.embedQuery(query));
-
-        /**
-         * 维度校验：与数据库 CHECK 约束同源（ADR-013 的 1536）。
-         *
-         * 可通过 `expectedDimensions` 覆盖（测试与未来换模型时用）。
-         * 默认值来自平台常量，**不在 rag 包里硬编码** —— 那会让
-         * 这个纯函数包依赖具体业务配置。
-         */
-        const expected = options.expectedDimensions ?? this.options.expectedDimensions ?? 1536;
-        if (vector.length !== expected) {
-          throw new Error(
-            `查询向量维度错误：期望 ${expected}，实际 ${vector.length}。` +
-              '检查 EMBEDDING_MODEL 是否与平台向量列一致。',
-          );
-        }
-
-        const rows = await executor.query<SearchRow>(VECTOR_SEARCH_SQL, [
+      const result = await runIsolated('vector', () =>
+        this.vectorSearchChunks(executor, {
           tenantId,
           knowledgeBaseIds,
-          `[${vector.join(',')}]`,
+          query,
+          queryVector: options.queryVector,
           perRouteLimit,
-        ]);
-        const minScore = options.minScore ?? this.options.minVectorScore ?? 0;
-        return rows.map(toChunk).filter((c) => (c.vectorScore ?? 0) >= minScore);
-      });
+          minScore: options.minScore,
+          expectedDimensions: options.expectedDimensions,
+        }),
+      );
 
       if (result.ok) {
         routes.push({ chunks: result.value });
@@ -219,70 +359,20 @@ export class DbRetriever implements Retriever {
       }
     }
 
-    // --- 关键词路（tsvector）---
-    // 注意中文的实际行为：`simple` 配置按标点切词，会把「退款政策：七天无理由退货」
-    // 变成两个词条 `退款政策` / `七天无理由退货`，**整段中文是一个词条**。
-    // 所以查询「退款」时 tsquery 是 `'退款'`，与 `退款政策` 不相等 → 匹配失败。
-    // 实测：to_tsvector('simple','退款政策：七天无理由退货') @@ websearch_to_tsquery('simple','退款') = false
-    //
-    // 结论：中文场景下 tsvector 路几乎只对「完整词条完全一致」有效，
-    //       真正起作用的是下面的 trigram 兜底。英文则 tsvector 效果正常。
-    if (options.enableKeyword !== false) {
-      const keywordResult = await runIsolated('keyword', async () => {
-        const rows = await executor.query<SearchRow>(KEYWORD_SEARCH_SQL, [
+    // 关键词路（tsvector）+ trigram 兜底，见 keywordRoutes 的注释
+    routes.push(
+      ...(await this.keywordRoutes(
+        executor,
+        {
           tenantId,
           knowledgeBaseIds,
           query,
           perRouteLimit,
-        ]);
-        return rows.map(toChunk);
-      });
-
-      if (keywordResult.ok) {
-        if (keywordResult.value.length > 0) routes.push({ chunks: keywordResult.value });
-      } else {
-        // 记录而非静默：tsvector 路失败说明索引或 SQL 有问题，需要排查
-        console.warn(
-          '[rag] 关键词(tsvector)检索失败:',
-          keywordResult.error instanceof Error ? keywordResult.error.message : keywordResult.error,
-        );
-      }
-
-      // --- trigram 兜底 ---
-      // 这是中文检索**实际生效的那条路**，不是可选优化。
-      //
-      // ⚠️ 必须传入**拆好的关键词数组**，不能传整句。
-      //   整句 ILIKE 对自然语言问句永远匹配不到（文档里不会恰好有一模一样的整句），
-      //   实测会导致中文检索静默退化为纯向量，而纯向量排序可能是错的。
-      const keywords = extractKeywords(query);
-      if (this.options.enableTrigram !== false && keywords.length > 0) {
-        const trigramResult = await runIsolated('trigram', async () => {
-          const rows = await executor.query<SearchRow>(TRIGRAM_SEARCH_SQL, [
-            tenantId,
-            knowledgeBaseIds,
-            keywords,
-            perRouteLimit,
-          ]);
-          return rows.map(toChunk);
-        });
-
-        if (trigramResult.ok) {
-          // 与 tsvector 路区分权重：子串匹配更粗，权重略低
-          if (trigramResult.value.length > 0) {
-            routes.push({ chunks: trigramResult.value, weight: 0.8 });
-          }
-        } else {
-          // pg_trgm 扩展未安装时这里会失败。**必须记录**：
-          // 一旦 trigram 不可用，中文检索会静默退化为纯向量检索，质量明显下降而不自知。
-          console.warn(
-            '[rag] trigram 检索不可用（可能缺少 pg_trgm 扩展），中文关键词召回将缺失:',
-            trigramResult.error instanceof Error
-              ? trigramResult.error.message
-              : trigramResult.error,
-          );
-        }
-      }
-    }
+          enableKeyword: options.enableKeyword !== false,
+        },
+        runIsolated,
+      )),
+    );
 
     if (routes.length === 0) return [];
 

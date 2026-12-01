@@ -147,6 +147,96 @@ export class HttpClient {
   }
 
   /**
+   * 单次 HTTP 交换：发请求、记 debug、解析响应。
+   *
+   * 只在**传输层**失败时抛错（网络错误 / AbortError）；
+   * HTTP 错误以 outcome 返回，由 request 决定是否重试 ——
+   * 因为重试与否依赖 attempt/maxRetries/retryable，单次交换不该知道这些。
+   */
+  private async sendOnce<T>(
+    spec: RequestSpec,
+    url: string,
+    timeoutMs: number,
+    attempt: number,
+  ): Promise<{ ok: true; value: T } | { ok: false; error: OrbitApiError; retryAfterMs?: number }> {
+    const startedAt = Date.now();
+
+    // 每次尝试都用新的超时信号：复用会被上一次的超时污染
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = spec.signal ? AbortSignal.any([spec.signal, timeoutSignal]) : timeoutSignal;
+
+    const response = await this.fetchImpl(url, {
+      method: spec.method,
+      headers: this.buildHeaders(
+        spec.body !== undefined ? { 'content-type': 'application/json' } : undefined,
+      ),
+      ...(spec.body !== undefined ? { body: JSON.stringify(spec.body) } : {}),
+      signal,
+    });
+
+    this.options.onDebug?.({
+      method: spec.method ?? 'GET',
+      path: spec.path,
+      status: response.status,
+      attempt,
+      durationMs: Date.now() - startedAt,
+    });
+
+    if (response.ok) {
+      // 204 无 body
+      if (response.status === 204) return { ok: true, value: undefined as T };
+      const text = await response.text();
+      return { ok: true, value: (text.length > 0 ? JSON.parse(text) : undefined) as T };
+    }
+
+    const retryAfterMs = parseRetryAfter(response.headers.get('retry-after')) ?? undefined;
+    return { ok: false, error: await this.parseError(response), retryAfterMs };
+  }
+
+  /**
+   * 传输层错误的分类处置：返回 'retry' 表示已完成退避等待、可以重试；
+   * 否则抛出应该交给调用方的错误。
+   */
+  private async handleTransportError(
+    error: unknown,
+    ctx: {
+      spec: RequestSpec;
+      retryable: boolean;
+      attempt: number;
+      maxRetries: number;
+      timeoutMs: number;
+    },
+  ): Promise<'retry'> {
+    // 用户主动中止：不重试，原样抛出
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      if (ctx.spec.signal?.aborted) throw error;
+      // 超时（不是用户中止）：当作可重试。
+      // 非幂等请求不重试：超时时服务端可能已经处理了
+      const timeoutError = new OrbitNetworkError(`请求超时（${ctx.timeoutMs}ms）`);
+      if (ctx.retryable && ctx.attempt <= ctx.maxRetries) {
+        await sleep(backoffDelay(ctx.attempt), ctx.spec.signal);
+        return 'retry';
+      }
+      throw timeoutError;
+    }
+
+    // API 错误：已经决定不重试的，直接抛
+    if (error instanceof OrbitApiError) throw error;
+
+    // 网络层错误 → 可重试。
+    // 非幂等请求不重试：连接断开时服务端可能已收到并处理
+    const networkError = new OrbitNetworkError(
+      `网络请求失败：${error instanceof Error ? error.message : String(error)}`,
+      error,
+    );
+    if (ctx.retryable && ctx.attempt <= ctx.maxRetries) {
+      await sleep(backoffDelay(ctx.attempt), ctx.spec.signal);
+      return 'retry';
+    }
+    throw networkError;
+  }
+
+  /**
    * 发起请求并解析 JSON。
    *
    * 重试策略：
@@ -171,85 +261,39 @@ export class HttpClient {
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
-      const startedAt = Date.now();
-
-      // 每次尝试都用新的超时信号：复用会被上一次的超时污染
-      const timeoutSignal = AbortSignal.timeout(timeoutMs);
-      const signal = spec.signal ? AbortSignal.any([spec.signal, timeoutSignal]) : timeoutSignal;
-
       try {
-        const response = await this.fetchImpl(url, {
-          method: spec.method,
-          headers: this.buildHeaders(
-            spec.body !== undefined ? { 'content-type': 'application/json' } : undefined,
-          ),
-          ...(spec.body !== undefined ? { body: JSON.stringify(spec.body) } : {}),
-          signal,
-        });
+        const outcome = await this.sendOnce<T>(spec, url, timeoutMs, attempt);
 
-        this.options.onDebug?.({
-          method: spec.method,
-          path: spec.path,
-          status: response.status,
-          attempt,
-          durationMs: Date.now() - startedAt,
-        });
+        if (outcome.ok) return outcome.value;
 
-        if (response.ok) {
-          // 204 无 body
-          if (response.status === 204) return undefined as T;
-          const text = await response.text();
-          return (text.length > 0 ? JSON.parse(text) : undefined) as T;
-        }
-
-        const error = await this.parseError(response);
-
-        // 可重试且还有额度。
-        //
-        // ⚠️ **必须同时满足幂等条件**，否则会重复创建资源：
-        //    POST /v1/runs（发起 Agent 运行）如果因为 500 被重试，
-        //    会创建两次运行、扣两次费 —— 即使有 idempotencyKey 也依赖调用方传入。
-        //
-        // 判定规则：
-        //   - GET / PUT / DELETE / HEAD / OPTIONS：天然幂等，可重试
-        //   - POST / PATCH：只有显式声明 idempotent: true 才重试
-        //     （调用方传了 idempotencyKey 时才应该这么声明）
-        if (isRetryableStatus(response.status) && attempt <= maxRetries && retryable) {
-          lastError = error;
-          const retryAfter = parseRetryAfter(response.headers.get('retry-after'));
-          await sleep(retryAfter ?? backoffDelay(attempt), spec.signal);
+        /**
+         * 可重试且还有额度。
+         *
+         * ⚠️ **必须同时满足幂等条件**，否则会重复创建资源：
+         *    POST /v1/runs（发起 Agent 运行）如果因为 500 被重试，
+         *    会创建两次运行、扣两次费 —— 即使有 idempotencyKey 也依赖调用方传入。
+         *
+         * 判定规则：
+         *   - GET / PUT / DELETE / HEAD / OPTIONS：天然幂等，可重试
+         *   - POST / PATCH：只有显式声明 idempotent: true 才重试
+         *     （调用方传了 idempotencyKey 时才应该这么声明）
+         */
+        if (isRetryableStatus(outcome.error.status) && attempt <= maxRetries && retryable) {
+          lastError = outcome.error;
+          await sleep(outcome.retryAfterMs ?? backoffDelay(attempt), spec.signal);
           continue;
         }
 
-        throw error;
+        throw outcome.error;
       } catch (error) {
-        // 用户主动中止：不重试，原样抛出
-        if (error instanceof DOMException && error.name === 'AbortError') {
-          if (spec.signal?.aborted) throw error;
-          // 超时（不是用户中止）：当作可重试
-          lastError = new OrbitNetworkError(`请求超时（${timeoutMs}ms）`);
-          // 非幂等请求不重试：超时时服务端可能已经处理了
-          if (retryable && attempt <= maxRetries) {
-            await sleep(backoffDelay(attempt), spec.signal);
-            continue;
-          }
-          throw lastError;
-        }
-
-        // API 错误：已经决定不重试的，直接抛
-        if (error instanceof OrbitApiError) throw error;
-
-        // 网络层错误 → 可重试
-        lastError = new OrbitNetworkError(
-          `网络请求失败：${error instanceof Error ? error.message : String(error)}`,
-          error,
-        );
-        // 非幂等请求不重试：连接断开时服务端可能已收到并处理
-        if (retryable && attempt <= maxRetries) {
-          await sleep(backoffDelay(attempt), spec.signal);
-          continue;
-        }
-        throw lastError;
+        // 返回 'retry' 表示已退避完可以重试；否则该函数自己抛出终态错误
+        await this.handleTransportError(error, {
+          spec,
+          retryable,
+          attempt,
+          maxRetries,
+          timeoutMs,
+        });
       }
     }
 

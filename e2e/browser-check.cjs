@@ -85,6 +85,150 @@ async function startServer() {
   throw new Error('Next 服务未能在 20 秒内启动');
 }
 
+/** 单页渲染 + JS 错误检查 */
+async function checkPage(browser, target) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+
+  // 收集该页面的运行时错误
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      // 忽略预期内的网络错误（没有后端）
+      if (
+        text.includes('Failed to fetch') ||
+        text.includes('ERR_CONNECTION_REFUSED') ||
+        text.includes('401') ||
+        text.includes('NetworkError')
+      ) {
+        return;
+      }
+      errors.push(`console: ${text}`);
+    }
+  });
+
+  try {
+    const response = await page.goto(`${BASE}${target.path}`, {
+      waitUntil: 'networkidle',
+      timeout: 20_000,
+    });
+
+    const status = response?.status() ?? 0;
+    const body = await page.textContent('body');
+    const hasExpected = target.expect.test(body ?? '');
+
+    // 关键：不能是白屏。Next 的默认错误页会有 "Application error"
+    const isWhiteScreen = !body || body.trim().length < 20;
+    const hasAppError = /Application error|Unhandled Runtime Error/i.test(body ?? '');
+
+    record(
+      `${target.name} 渲染`,
+      status === 200 && hasExpected && !isWhiteScreen && !hasAppError,
+      `status=${status}${isWhiteScreen ? ' 白屏' : ''}${hasAppError ? ' 运行时错误页' : ''}`,
+    );
+
+    /**
+     * 过滤"预期内的业务错误"。
+     *
+     * 有些页面会故意用无效凭据访问，后端返回 4xx 是**正确行为**
+     * （前端据此展示错误提示）。把这类 4xx 当 JS 错误会让检查永远失败，
+     * 也会掩盖真正的渲染异常。
+     *
+     * `target.allowConsole` 是需要放行的模式数组；未声明则一个都不放行。
+     */
+    const allowed = target.allowConsole ?? [];
+    const unexpected = errors.filter((e) => !allowed.some((pattern) => pattern.test(e)));
+
+    record(
+      `${target.name} 无 JS 错误`,
+      unexpected.length === 0,
+      unexpected.slice(0, 2).join(' | ') ||
+        (errors.length > 0 ? `仅预期内错误 ${errors.length} 条` : '无'),
+    );
+  } catch (error) {
+    record(`${target.name} 渲染`, false, String(error).slice(0, 100));
+  } finally {
+    await context.close();
+  }
+}
+
+/** 登录页表单交互验证 */
+async function checkLoginInteraction(browser) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+
+  try {
+    await page.goto(`${BASE}/login`, { waitUntil: 'networkidle', timeout: 20_000 });
+
+    const emailInput = page.locator('input[type="email"], input[name="email"]').first();
+    const passwordInput = page.locator('input[type="password"]').first();
+
+    const hasEmail = (await emailInput.count()) > 0;
+    const hasPassword = (await passwordInput.count()) > 0;
+    record('登录页有邮箱与密码输入框', hasEmail && hasPassword);
+
+    if (hasEmail) {
+      await emailInput.fill('test@example.com');
+      const value = await emailInput.inputValue();
+      record('邮箱输入框可输入', value === 'test@example.com', value);
+    }
+
+    // 提交按钮存在且可点击（不真的提交，因为没有后端）
+    const submit = page.locator('button[type="submit"]').first();
+    const hasSubmit = (await submit.count()) > 0;
+    record('登录页有提交按钮', hasSubmit);
+
+    record('登录页交互无 JS 错误', errors.length === 0, errors[0] ?? '无');
+  } catch (error) {
+    record('登录页交互', false, String(error).slice(0, 100));
+  } finally {
+    await context.close();
+  }
+}
+
+/** 客户端路由导航：点击链接不整页刷新 */
+async function checkClientNav(browser) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.goto(`${BASE}/login`, { waitUntil: 'networkidle', timeout: 20_000 });
+    // 找一个指向注册页的链接
+    const registerLink = page.locator('a[href*="register"]').first();
+    if ((await registerLink.count()) > 0) {
+      await registerLink.click();
+      await page.waitForURL(/register/, { timeout: 10_000 });
+      record('登录 → 注册 导航', page.url().includes('register'), page.url());
+    } else {
+      record('登录 → 注册 导航', false, '未找到注册链接');
+    }
+  } catch (error) {
+    record('客户端路由导航', false, String(error).slice(0, 100));
+  } finally {
+    await context.close();
+  }
+}
+
+/** 响应式：窄屏不出现横向滚动 */
+async function checkMobileLayout(browser) {
+  const context = await browser.newContext({ viewport: { width: 375, height: 812 } });
+  const page = await context.newPage();
+  try {
+    await page.goto(`${BASE}/login`, { waitUntil: 'networkidle', timeout: 20_000 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2,
+    );
+    record('移动端无横向溢出', !overflow, overflow ? '出现横向滚动' : 'OK');
+  } catch (error) {
+    record('移动端布局', false, String(error).slice(0, 100));
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   PORT = await findFreePort(3100);
   /**
@@ -154,153 +298,23 @@ async function main() {
     ];
 
     for (const target of pages) {
-      const context = await browser.newContext();
-      const page = await context.newPage();
-
-      // 收集该页面的运行时错误
-      const errors = [];
-      page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
-      page.on('console', (msg) => {
-        if (msg.type() === 'error') {
-          const text = msg.text();
-          // 忽略预期内的网络错误（没有后端）
-          if (
-            text.includes('Failed to fetch') ||
-            text.includes('ERR_CONNECTION_REFUSED') ||
-            text.includes('401') ||
-            text.includes('NetworkError')
-          ) {
-            return;
-          }
-          errors.push(`console: ${text}`);
-        }
-      });
-
-      try {
-        const response = await page.goto(`${BASE}${target.path}`, {
-          waitUntil: 'networkidle',
-          timeout: 20_000,
-        });
-
-        const status = response?.status() ?? 0;
-        const body = await page.textContent('body');
-        const hasExpected = target.expect.test(body ?? '');
-
-        // 关键：不能是白屏。Next 的默认错误页会有 "Application error"
-        const isWhiteScreen = !body || body.trim().length < 20;
-        const hasAppError = /Application error|Unhandled Runtime Error/i.test(body ?? '');
-
-        record(
-          `${target.name} 渲染`,
-          status === 200 && hasExpected && !isWhiteScreen && !hasAppError,
-          `status=${status}${isWhiteScreen ? ' 白屏' : ''}${hasAppError ? ' 运行时错误页' : ''}`,
-        );
-
-        /**
-         * 过滤"预期内的业务错误"。
-         *
-         * 有些页面会故意用无效凭据访问，后端返回 4xx 是**正确行为**
-         * （前端据此展示错误提示）。把这类 4xx 当 JS 错误会让检查永远失败，
-         * 也会掩盖真正的渲染异常。
-         *
-         * `target.allowConsole` 是需要放行的模式数组；未声明则一个都不放行。
-         */
-        const allowed = target.allowConsole ?? [];
-        const unexpected = errors.filter((e) => !allowed.some((pattern) => pattern.test(e)));
-
-        record(
-          `${target.name} 无 JS 错误`,
-          unexpected.length === 0,
-          unexpected.slice(0, 2).join(' | ') ||
-            (errors.length > 0 ? `仅预期内错误 ${errors.length} 条` : '无'),
-        );
-      } catch (error) {
-        record(`${target.name} 渲染`, false, String(error).slice(0, 100));
-      } finally {
-        await context.close();
-      }
+      await checkPage(browser, target);
     }
 
     // -----------------------------------------------------------------------
     // 交互验证：登录页表单可输入、按钮可点击
     // -----------------------------------------------------------------------
-    {
-      const context = await browser.newContext();
-      const page = await context.newPage();
-      const errors = [];
-      page.on('pageerror', (error) => errors.push(error.message));
-
-      try {
-        await page.goto(`${BASE}/login`, { waitUntil: 'networkidle', timeout: 20_000 });
-
-        const emailInput = page.locator('input[type="email"], input[name="email"]').first();
-        const passwordInput = page.locator('input[type="password"]').first();
-
-        const hasEmail = (await emailInput.count()) > 0;
-        const hasPassword = (await passwordInput.count()) > 0;
-        record('登录页有邮箱与密码输入框', hasEmail && hasPassword);
-
-        if (hasEmail) {
-          await emailInput.fill('test@example.com');
-          const value = await emailInput.inputValue();
-          record('邮箱输入框可输入', value === 'test@example.com', value);
-        }
-
-        // 提交按钮存在且可点击（不真的提交，因为没有后端）
-        const submit = page.locator('button[type="submit"]').first();
-        const hasSubmit = (await submit.count()) > 0;
-        record('登录页有提交按钮', hasSubmit);
-
-        record('登录页交互无 JS 错误', errors.length === 0, errors[0] ?? '无');
-      } catch (error) {
-        record('登录页交互', false, String(error).slice(0, 100));
-      } finally {
-        await context.close();
-      }
-    }
+    await checkLoginInteraction(browser);
 
     // -----------------------------------------------------------------------
     // 客户端路由导航：点击链接不整页刷新
     // -----------------------------------------------------------------------
-    {
-      const context = await browser.newContext();
-      const page = await context.newPage();
-      try {
-        await page.goto(`${BASE}/login`, { waitUntil: 'networkidle', timeout: 20_000 });
-        // 找一个指向注册页的链接
-        const registerLink = page.locator('a[href*="register"]').first();
-        if ((await registerLink.count()) > 0) {
-          await registerLink.click();
-          await page.waitForURL(/register/, { timeout: 10_000 });
-          record('登录 → 注册 导航', page.url().includes('register'), page.url());
-        } else {
-          record('登录 → 注册 导航', false, '未找到注册链接');
-        }
-      } catch (error) {
-        record('客户端路由导航', false, String(error).slice(0, 100));
-      } finally {
-        await context.close();
-      }
-    }
+    await checkClientNav(browser);
 
     // -----------------------------------------------------------------------
     // 响应式：窄屏不出现横向滚动
     // -----------------------------------------------------------------------
-    {
-      const context = await browser.newContext({ viewport: { width: 375, height: 812 } });
-      const page = await context.newPage();
-      try {
-        await page.goto(`${BASE}/login`, { waitUntil: 'networkidle', timeout: 20_000 });
-        const overflow = await page.evaluate(
-          () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2,
-        );
-        record('移动端无横向溢出', !overflow, overflow ? '出现横向滚动' : 'OK');
-      } catch (error) {
-        record('移动端布局', false, String(error).slice(0, 100));
-      } finally {
-        await context.close();
-      }
-    }
+    await checkMobileLayout(browser);
   } finally {
     await browser.close();
     server.kill();

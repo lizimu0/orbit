@@ -335,6 +335,55 @@ function smtpSend(input: {
       );
     }
 
+    /**
+     * 处理缓冲里的一行 SMTP 响应。
+     *
+     * ⚠️ **多行响应的续行判定必须在所有阶段生效（复审 P2）。**
+     *
+     *   RFC 5321 允许任何响应是多行（`220-xxx\r\n220 yyy`）。
+     *   上一版只在 `ehlo` 阶段拼接续行，其余阶段**逐行推进状态机**：
+     *
+     *     服务端发 `220-foo\r\n220 bar\r\n`
+     *     → 读到第 1 行就 `advance()` 到 ehlo 并发出 EHLO
+     *     → 第 2 行 `220 bar` 随即被当成 **EHLO 的响应**处理
+     *     → 状态机整体错位一格，后续 AUTH / MAIL / DATA 全部对不上
+     *
+     *   症状极隐蔽：多数服务端只发单行 220，所以本地和常见服务商都正常；
+     *   而发多行 banner 的（部分企业网关、反垃圾前置）会静默失败或超时。
+     *
+     *   现在：先判续行（第 4 个字符是 `-`），续行只累积到当前阶段的缓冲、
+     *   不推进状态机；只有**最后一行**（第 4 个字符是空格）才 `advance()`。
+     *
+     * 返回 'stop' 表示应停止消费缓冲里剩余的行（已 finish 或会话结束）。
+     */
+    function consumeResponseLine(line: string): 'next' | 'stop' {
+      /** 续行标记：`250-` 的 `-`；最后一行是 `250 `（空格） */
+      const isContinuation = line.length >= 4 && line[3] === '-';
+
+      // EHLO/EHLO 后的能力列表要拼完整才能判断 STARTTLS
+      if (phase === 'ehlo' || phase === 'afterTlsEhlo' || phase === 'greeting') {
+        ehloBuffer += `${line}\n`;
+        if (isContinuation) return 'next';
+      } else if (isContinuation) {
+        // 其他阶段的多行响应：续行直接忽略（协议里没有需要累积的语义）
+        return 'next';
+      }
+
+      const code = Number(line.slice(0, 3));
+      if (Number.isFinite(code) && code >= 400) {
+        finish(new Error(`SMTP ${code}: ${line}`));
+        return 'stop';
+      }
+
+      try {
+        advance();
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+        return 'stop';
+      }
+      return settled ? 'stop' : 'next';
+    }
+
     function attach(target: Socket | TLSSocket): void {
       target.on('error', (error: Error) => finish(error));
       target.on('data', (chunk: Buffer) => {
@@ -342,22 +391,6 @@ function smtpSend(input: {
 
         /**
          * 逐行消费：SMTP 响应以 CRLF 分隔，一个 TCP 包可能含多行。
-         *
-         * ⚠️ **多行响应的续行判定必须在所有阶段生效（复审 P2）。**
-         *
-         *   RFC 5321 允许任何响应是多行（`220-xxx\r\n220 yyy`）。
-         *   上一版只在 `ehlo` 阶段拼接续行，其余阶段**逐行推进状态机**：
-         *
-         *     服务端发 `220-foo\r\n220 bar\r\n`
-         *     → 读到第 1 行就 `advance()` 到 ehlo 并发出 EHLO
-         *     → 第 2 行 `220 bar` 随即被当成 **EHLO 的响应**处理
-         *     → 状态机整体错位一格，后续 AUTH / MAIL / DATA 全部对不上
-         *
-         *   症状极隐蔽：多数服务端只发单行 220，所以本地和常见服务商都正常；
-         *   而发多行 banner 的（部分企业网关、反垃圾前置）会静默失败或超时。
-         *
-         *   现在：先判续行（第 4 个字符是 `-`），续行只累积到当前阶段的缓冲、
-         *   不推进状态机；只有**最后一行**（第 4 个字符是空格）才 `advance()`。
          */
         let idx = buffer.indexOf('\n');
         while (idx >= 0) {
@@ -366,31 +399,7 @@ function smtpSend(input: {
           const line = rawLine.replace(/\r?\n$/, '');
           idx = buffer.indexOf('\n');
 
-          /** 续行标记：`250-` 的 `-`；最后一行是 `250 `（空格） */
-          const isContinuation = line.length >= 4 && line[3] === '-';
-
-          // EHLO/EHLO 后的能力列表要拼完整才能判断 STARTTLS
-          if (phase === 'ehlo' || phase === 'afterTlsEhlo' || phase === 'greeting') {
-            ehloBuffer += `${line}\n`;
-            if (isContinuation) continue;
-          } else if (isContinuation) {
-            // 其他阶段的多行响应：续行直接忽略（协议里没有需要累积的语义）
-            continue;
-          }
-
-          const code = Number(line.slice(0, 3));
-          if (Number.isFinite(code) && code >= 400) {
-            finish(new Error(`SMTP ${code}: ${line}`));
-            return;
-          }
-
-          try {
-            advance();
-          } catch (error) {
-            finish(error instanceof Error ? error : new Error(String(error)));
-            return;
-          }
-          if (settled) return;
+          if (consumeResponseLine(line) === 'stop') return;
         }
       });
     }

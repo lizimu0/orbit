@@ -155,6 +155,96 @@ function tailOverlap(text: string, overlapTokens: number): string {
     : tail;
 }
 
+interface RawChunk {
+  content: string;
+  metadata: Record<string, unknown>;
+}
+
+/** markdown 策略：按标题切分，标题路径拼进正文（metadata 不参与全文检索） */
+function chunkMarkdownSections(text: string, chunkSize: number): RawChunk[] {
+  const raw: RawChunk[] = [];
+  const sections = splitMarkdown(text);
+  if (sections.length === 0) {
+    raw.push({ content: text.trim(), metadata: {} });
+    return raw;
+  }
+
+  for (const section of sections) {
+    const pieces = splitBySentences(section.body, chunkSize);
+
+    /**
+     * ⚠️ 只有标题、没有正文的 section 也必须产出 chunk。
+     *
+     * 早期只在 `pieces` 上循环 —— 空 body 得到空数组，整节被丢弃。
+     * 后果：一份**只有标题的 Markdown 大纲**（如目录页）会切出 0 个 chunk，
+     * 而入库流程要求 chunks.length > 0，于是上传直接失败：
+     *   「切分后没有得到任何片段」。
+     *
+     * 用户看到的是"上传失败"，很难联想到"因为我的文档只有标题"。
+     * 现在退化为「标题即内容」，至少能索引、能搜到。
+     */
+    if (pieces.length === 0) {
+      const fallback = section.headingMarkdownChain || section.heading;
+      if (fallback.trim().length > 0) {
+        raw.push({
+          content: fallback,
+          metadata: {
+            heading: section.heading,
+            ...(section.headingMarkdown ? { headingMarkdown: section.headingMarkdown } : {}),
+            ...(section.level ? { headingLevel: section.level } : {}),
+            headingOnly: true,
+          },
+        });
+      }
+      continue;
+    }
+
+    for (const piece of pieces) {
+      if (piece.trim().length === 0) continue;
+      raw.push({
+        /**
+         * chunk 正文 = 标题路径（Markdown 形式）+ 该节正文。
+         *
+         * ── 为什么带**完整路径**而不是只带自己的标题 ──
+         *
+         * 只有 `## 流程` 时，脱离上下文看不出这是「退款政策」的流程，
+         * 检索命中后模型也无法知道所属文档/章节 —— 实测这类块
+         * 在跨文档检索里很容易被误判为通用内容。
+         *
+         * 带上父级（`# 退款政策` → `## 流程`）后每块自解释，
+         * 代价只是每块多十几个 token。
+         *
+         * ── 为什么不只放 metadata ──
+         *
+         * metadata 不进全文检索（ILIKE / tsvector 只看 content），
+         * 标题若只在 metadata 里，按标题关键词搜索时会漏掉。
+         */
+        content: section.headingMarkdownChain
+          ? `${section.headingMarkdownChain}\n\n${piece}`
+          : piece,
+        metadata: {
+          heading: section.heading,
+          ...(section.headingMarkdown ? { headingMarkdown: section.headingMarkdown } : {}),
+          ...(section.level ? { headingLevel: section.level } : {}),
+        },
+      });
+    }
+  }
+  return raw;
+}
+
+/** fixed 策略：按字符窗口切，带 offset 元数据 */
+function chunkFixed(text: string, chunkSize: number, overlap: number): RawChunk[] {
+  const raw: RawChunk[] = [];
+  const charLimit = Math.floor(chunkSize * 2.5);
+  const step = Math.max(charLimit - Math.floor(overlap * 2.5), 1);
+  for (let i = 0; i < text.length; i += step) {
+    const slice = text.slice(i, i + charLimit).trim();
+    if (slice.length > 0) raw.push({ content: slice, metadata: { offset: i } });
+  }
+  return raw;
+}
+
 /**
  * 主入口：把文档正文切成 chunk 列表。
  */
@@ -165,87 +255,17 @@ export function chunkDocument(text: string, options: ChunkOptions = {}): Chunk[]
 
   if (!text.trim()) return [];
 
-  const raw: Array<{ content: string; metadata: Record<string, unknown> }> = [];
-
+  let raw: RawChunk[];
   if (strategy === 'markdown') {
-    const sections = splitMarkdown(text);
-    if (sections.length === 0) {
-      raw.push({ content: text.trim(), metadata: {} });
-    }
-    for (const section of sections) {
-      const pieces = splitBySentences(section.body, chunkSize);
-
-      /**
-       * ⚠️ 只有标题、没有正文的 section 也必须产出 chunk。
-       *
-       * 早期只在 `pieces` 上循环 —— 空 body 得到空数组，整节被丢弃。
-       * 后果：一份**只有标题的 Markdown 大纲**（如目录页）会切出 0 个 chunk，
-       * 而入库流程要求 chunks.length > 0，于是上传直接失败：
-       *   「切分后没有得到任何片段」。
-       *
-       * 用户看到的是"上传失败"，很难联想到"因为我的文档只有标题"。
-       * 现在退化为「标题即内容」，至少能索引、能搜到。
-       */
-      if (pieces.length === 0) {
-        const fallback = section.headingMarkdownChain || section.heading;
-        if (fallback.trim().length > 0) {
-          raw.push({
-            content: fallback,
-            metadata: {
-              heading: section.heading,
-              ...(section.headingMarkdown ? { headingMarkdown: section.headingMarkdown } : {}),
-              ...(section.level ? { headingLevel: section.level } : {}),
-              headingOnly: true,
-            },
-          });
-        }
-        continue;
-      }
-
-      for (const piece of pieces) {
-        if (piece.trim().length === 0) continue;
-        raw.push({
-          /**
-           * chunk 正文 = 标题路径（Markdown 形式）+ 该节正文。
-           *
-           * ── 为什么带**完整路径**而不是只带自己的标题 ──
-           *
-           * 只有 `## 流程` 时，脱离上下文看不出这是「退款政策」的流程，
-           * 检索命中后模型也无法知道所属文档/章节 —— 实测这类块
-           * 在跨文档检索里很容易被误判为通用内容。
-           *
-           * 带上父级（`# 退款政策` → `## 流程`）后每块自解释，
-           * 代价只是每块多十几个 token。
-           *
-           * ── 为什么不只放 metadata ──
-           *
-           * metadata 不进全文检索（ILIKE / tsvector 只看 content），
-           * 标题若只在 metadata 里，按标题关键词搜索时会漏掉。
-           */
-          content: section.headingMarkdownChain
-            ? `${section.headingMarkdownChain}\n\n${piece}`
-            : piece,
-          metadata: {
-            heading: section.heading,
-            ...(section.headingMarkdown ? { headingMarkdown: section.headingMarkdown } : {}),
-            ...(section.level ? { headingLevel: section.level } : {}),
-          },
-        });
-      }
-    }
+    raw = chunkMarkdownSections(text, chunkSize);
   } else if (strategy === 'fixed') {
-    const charLimit = Math.floor(chunkSize * 2.5);
-    const step = Math.max(charLimit - Math.floor(overlap * 2.5), 1);
-    for (let i = 0; i < text.length; i += step) {
-      const slice = text.slice(i, i + charLimit).trim();
-      if (slice.length > 0) raw.push({ content: slice, metadata: { offset: i } });
-    }
+    raw = chunkFixed(text, chunkSize, overlap);
   } else {
     // recursive 与 semantic 共用句子级聚合，差异在 semantic 更偏好句末边界
-    const pieces = splitBySentences(text, chunkSize);
-    for (const piece of pieces) {
-      raw.push({ content: piece, metadata: {} });
-    }
+    raw = splitBySentences(text, chunkSize).map((piece) => ({
+      content: piece,
+      metadata: {},
+    }));
   }
 
   // 加重叠：把上一块尾部拼到当前块开头（仅对非 markdown 策略）

@@ -167,72 +167,123 @@ export function escapeLikePattern(keyword: string): string {
  *
  * 剩下的就是实词，交给 ILIKE 做子串匹配（中文里「密钥」能命中「API 密钥管理」）。
  */
+/**
+ * 可安全剥离的疑问短语。
+ *
+ * ⚠️ **只收多字短语，不收单字。**
+ *
+ * 单字（「是」「能」「否」「有」「会」）在中文里既是疑问成分也是实词成分：
+ *   - "是否可以退款" 剥掉「是」→ "否可以退款"（还把语义弄反了）
+ *   - "能否退款" 剥掉「能」→ "否退款"
+ * 无法靠规则可靠区分，所以一律保留 —— 留着只是多一个词，
+ * 剥错却会查到完全无关的内容。
+ */
+const KEYWORD_STOP_PHRASES = [
+  '多长时间',
+  '什么时候',
+  '多久',
+  '什么',
+  '怎么',
+  '如何',
+  '怎样',
+  '为什么',
+  '哪些',
+  '哪个',
+  '请问',
+  '我想',
+  '想知道',
+  '知道',
+  '帮我',
+  '查询',
+];
+
+/** 语气词：只在**末尾**剥（"…吗/呢/吧"），剥掉不影响语义 */
+const TRAILING_PARTICLES = ['吗', '呢', '吧', '啊', '呀'];
+
+/**
+ * 在**疑问词与并列连接词**处断开。
+ *
+ * ── 为什么不能只按空白切 ──
+ *
+ * 中文问句通常**没有空格**。只按空白切的话，整句是一个 segment，
+ * 而后续只保留**前缀片段** → 句尾的语义全部丢失。
+ *
+ * 实测（丢后半段）：
+ *   "密钥过期后如何重新生成" → 只有「密钥过期后如」「密钥过期」「密钥过」
+ *                              「重新生成」完全没出现
+ *   "超出配额会返回什么状态码以及如何提升" → 「提升」丢失
+ *
+ * ── 怎么切 ──
+ *
+ * 在**疑问词与并列连接词**处断开：
+ *   - 疑问词（如何/怎么/什么/多少/哪些…）：它们把句子分成「主题」与「疑问部分」
+ *   - 并列连接词（以及/或者/还有/并且…）
+ *
+ * **不按单个虚词切**（「的」「是」「了」）—— 那会把词切碎，实测踩过。
+ *
+ * 这样 "密钥过期后如何重新生成" 得到：
+ *   "密钥过期后" → "密钥过期"
+ *   "重新生成"    → 完整保留 ✅
+ */
+const SEGMENT_SEPARATORS =
+  /(?:以及如何|以及|并且|同时|还有|或者|还是|另外|然后|接着|再加上|而且|如何|怎么|怎样|什么|为什么|哪些|哪个|多少|多久)/gu;
+
+/** 清洗单个分段：剥语气词与首尾疑问短语；不足 2 字返回 null */
+function cleanKeywordSegment(segment: string): string | null {
+  let cleaned = segment.trim();
+
+  // 1) 末尾语气词
+  for (const p of TRAILING_PARTICLES) {
+    if (cleaned.length > p.length && cleaned.endsWith(p)) {
+      cleaned = cleaned.slice(0, -p.length).trim();
+    }
+  }
+
+  // 2) 首尾的多字疑问短语（循环，处理 "请问…多久" 这类首尾都有）
+  let changed = true;
+  while (changed && cleaned.length >= 2) {
+    changed = false;
+    for (const stop of KEYWORD_STOP_PHRASES) {
+      // 只有剥掉后仍剩 ≥2 字才剥，避免把整词剥空
+      if (cleaned.length > stop.length + 1 && cleaned.startsWith(stop)) {
+        cleaned = cleaned.slice(stop.length).trim();
+        changed = true;
+      }
+      if (cleaned.length > stop.length + 1 && cleaned.endsWith(stop)) {
+        cleaned = cleaned.slice(0, -stop.length).trim();
+        changed = true;
+      }
+    }
+  }
+
+  return cleaned.length >= 2 ? cleaned : null;
+}
+
+/**
+ * 长片段额外拆出**前缀片段**（不做滑动窗口）。
+ *
+ * 例：「密钥最多创建几个」整体在文档里不存在，但前缀
+ *     「密钥最多创建」「密钥最多」也不存在，而「密钥」存在 ——
+ *     所以逐步缩短前缀，保留能在文档里命中的片段。
+ *
+ * 为什么只取前缀不取中间/后缀：
+ *   「密钥最多创建几个」的语义重心在开头（密钥），中文问句通常「主题在前、疑问在后」。
+ *   取中间会切出「最多创建」这类无意义的组合（实测毫无召回）。
+ *
+ * ⚠️ **最短前缀仍要求 ≥3 字**。
+ *   2 字前缀太短，会切出「是否」「两步」「情况」这类泛词 ——
+ *   它们在几乎每个块里都出现，命中等于没命中，反而稀释排序权重。
+ */
+function prefixFragments(cleaned: string): string[] {
+  if (cleaned.length <= 4) return [];
+  return [6, 4, 3].filter((len) => len < cleaned.length).map((len) => cleaned.slice(0, len));
+}
+
 export function extractKeywords(query: string, maxKeywords = 8): string[] {
-  /**
-   * 可安全剥离的疑问短语。
-   *
-   * ⚠️ **只收多字短语，不收单字。**
-   *
-   * 单字（「是」「能」「否」「有」「会」）在中文里既是疑问成分也是实词成分：
-   *   - "是否可以退款" 剥掉「是」→ "否可以退款"（还把语义弄反了）
-   *   - "能否退款" 剥掉「能」→ "否退款"
-   * 无法靠规则可靠区分，所以一律保留 —— 留着只是多一个词，
-   * 剥错却会查到完全无关的内容。
-   */
-  const STOP_PHRASES = [
-    '多长时间',
-    '什么时候',
-    '多久',
-    '什么',
-    '怎么',
-    '如何',
-    '怎样',
-    '为什么',
-    '哪些',
-    '哪个',
-    '请问',
-    '我想',
-    '想知道',
-    '知道',
-    '帮我',
-    '查询',
-  ];
-
-  /** 语气词：只在**末尾**剥（"…吗/呢/吧"），剥掉不影响语义 */
-  const TRAILING_PARTICLES = ['吗', '呢', '吧', '啊', '呀'];
-
   const normalized = query
     .replace(/[，。？！、；：""''（）【】《》,.?!;:()[\]<>]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-
-  /**
-   * 切分。
-   *
-   * ── 为什么不能只按空白切 ──
-   *
-   * 中文问句通常**没有空格**。只按空白切的话，整句是一个 segment，
-   * 而后续只保留**前缀片段** → 句尾的语义全部丢失。
-   *
-   * 实测（丢后半段）：
-   *   "密钥过期后如何重新生成" → 只有「密钥过期后如」「密钥过期」「密钥过」
-   *                              「重新生成」完全没出现
-   *   "超出配额会返回什么状态码以及如何提升" → 「提升」丢失
-   *
-   * ── 怎么切 ──
-   *
-   * 在**疑问词与并列连接词**处断开：
-   *   - 疑问词（如何/怎么/什么/多少/哪些…）：它们把句子分成「主题」与「疑问部分」
-   *   - 并列连接词（以及/或者/还有/并且…）
-   *
-   * **不按单个虚词切**（「的」「是」「了」）—— 那会把词切碎，实测踩过。
-   *
-   * 这样 "密钥过期后如何重新生成" 得到：
-   *   "密钥过期后" → "密钥过期"
-   *   "重新生成"    → 完整保留 ✅
-   */
-  const SEGMENT_SEPARATORS =
-    /(?:以及如何|以及|并且|同时|还有|或者|还是|另外|然后|接着|再加上|而且|如何|怎么|怎样|什么|为什么|哪些|哪个|多少|多久)/gu;
 
   const segments = normalized
     .split(SEGMENT_SEPARATORS)
@@ -242,56 +293,11 @@ export function extractKeywords(query: string, maxKeywords = 8): string[] {
 
   const words: string[] = [];
   for (const seg of segments) {
-    let cleaned = seg.trim();
-
-    // 1) 末尾语气词
-    for (const p of TRAILING_PARTICLES) {
-      if (cleaned.length > p.length && cleaned.endsWith(p)) {
-        cleaned = cleaned.slice(0, -p.length).trim();
-      }
-    }
-
-    // 2) 首尾的多字疑问短语（循环，处理 "请问…多久" 这类首尾都有）
-    let changed = true;
-    while (changed && cleaned.length >= 2) {
-      changed = false;
-      for (const stop of STOP_PHRASES) {
-        // 只有剥掉后仍剩 ≥2 字才剥，避免把整词剥空
-        if (cleaned.length > stop.length + 1 && cleaned.startsWith(stop)) {
-          cleaned = cleaned.slice(stop.length).trim();
-          changed = true;
-        }
-        if (cleaned.length > stop.length + 1 && cleaned.endsWith(stop)) {
-          cleaned = cleaned.slice(0, -stop.length).trim();
-          changed = true;
-        }
-      }
-    }
-
-    if (cleaned.length < 2) continue;
+    const cleaned = cleanKeywordSegment(seg);
+    if (!cleaned) continue;
 
     words.push(cleaned);
-
-    /**
-     * 长片段额外拆出**前缀片段**（不做滑动窗口）。
-     *
-     * 例：「密钥最多创建几个」整体在文档里不存在，但前缀
-     *     「密钥最多创建」「密钥最多」也不存在，而「密钥」存在 ——
-     *     所以逐步缩短前缀，保留能在文档里命中的片段。
-     *
-     * 为什么只取前缀不取中间/后缀：
-     *   「密钥最多创建几个」的语义重心在开头（密钥），中文问句通常「主题在前、疑问在后」。
-     *   取中间会切出「最多创建」这类无意义的组合（实测毫无召回）。
-     *
-     * ⚠️ **最短前缀仍要求 ≥3 字**。
-     *   2 字前缀太短，会切出「是否」「两步」「情况」这类泛词 ——
-     *   它们在几乎每个块里都出现，命中等于没命中，反而稀释排序权重。
-     */
-    if (cleaned.length > 4) {
-      for (const len of [6, 4, 3]) {
-        if (len < cleaned.length) words.push(cleaned.slice(0, len));
-      }
-    }
+    words.push(...prefixFragments(cleaned));
   }
 
   // 去重 + 截断，按长度降序（长词更有区分度，也优先被加权）

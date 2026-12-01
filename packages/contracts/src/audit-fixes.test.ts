@@ -133,7 +133,8 @@ describe('P2-5: SDK 非幂等请求不重试', () => {
   });
 
   it('网络错误与超时的重试也受幂等约束', () => {
-    const matches = http.match(/if \(retryable && attempt <= maxRetries\)/g) ?? [];
+    // 传输层错误（网络/超时）统一走 handleTransportError，重试判据收敛在 ctx 上
+    const matches = http.match(/if \(ctx\.retryable && ctx\.attempt <= ctx\.maxRetries\)/g) ?? [];
     expect(matches.length, '网络错误与超时两处都应检查 retryable').toBeGreaterThanOrEqual(2);
   });
 });
@@ -284,7 +285,8 @@ describe('embedding 凭据解析必须过滤空字符串', () => {
      * 后果：用户留了一行空占位，即使 OPENAI_API_KEY 完全可用，
      * embedding 也报「没有可用候选」，排查方向被误导。
      */
-    const idx = providers.indexOf("case 'openai-embed'");
+    // 凭据解析已提取为 embedCredential；trimEnv 是统一的去空白入口
+    const idx = providers.indexOf('const trimEnv');
     expect(idx).toBeGreaterThan(0);
     const block = providers.slice(idx, idx + 1200);
 

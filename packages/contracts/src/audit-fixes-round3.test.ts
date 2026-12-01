@@ -59,7 +59,8 @@ describe('P1-2: 生产 compose 必须传向量服务配置', () => {
 describe('P1-3: 向量端点的密钥不能跨供应商串用', () => {
   const providers = read('packages/llm/src/providers/index.ts');
   const block = (() => {
-    const i = providers.indexOf("case 'openai-embed'");
+    // 凭据解析已提取为 embedCredential（envCredentialResolver 的实现细节）
+    const i = providers.indexOf('function embedCredential');
     return providers.slice(i, i + 2600);
   })();
 

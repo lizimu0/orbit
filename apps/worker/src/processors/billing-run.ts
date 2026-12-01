@@ -38,6 +38,79 @@ export interface BillingRunJob {
   onlyTrialExpiry?: boolean;
 }
 
+/** 结构化日志的最小接口（pino child logger 的子集） */
+interface RunLogger {
+  info: (obj: object, msg?: string) => void;
+  warn: (obj: object, msg?: string) => void;
+  error: (obj: object, msg?: string) => void;
+  debug: (obj: object, msg?: string) => void;
+}
+
+/** 试用到期降级；失败不阻断出账（两者是独立的账务动作） */
+async function downgradeExpiredTrialsStep(
+  dryRun: boolean | undefined,
+  log: RunLogger,
+): Promise<void> {
+  try {
+    const expiry = await downgradeExpiredTrials(new Date(), dryRun === true);
+    if (expiry.downgraded > 0) {
+      log.warn(
+        { downgraded: expiry.downgraded, dryRun },
+        '试用到期降级到 FREE（不清空数据，仅限制增量）',
+      );
+    }
+  } catch (error) {
+    /**
+     * 降级失败**不阻断出账** —— 两者是独立的账务动作。
+     * 阻断会让所有客户的账单都出不来，代价远大于"试用户晚一天降级"。
+     */
+    log.error(
+      { err: error instanceof Error ? error.message : String(error) },
+      '试用到期降级失败，继续出账',
+    );
+  }
+}
+
+/** 按套餐 retentionDays 清理过期文档和会话（每日试用任务顺手做） */
+async function purgeExpiredContentStep(dryRun: boolean | undefined, log: RunLogger): Promise<void> {
+  try {
+    const purged = await purgeByRetention(new Date(), dryRun === true);
+    if (!dryRun) {
+      for (const key of purged.storageKeys) {
+        await getStorage()
+          .delete(key)
+          .catch((error: unknown) => {
+            log.warn(
+              { key, err: error instanceof Error ? error.message : String(error) },
+              '保留期清理时删除对象失败（数据库记录已删）',
+            );
+          });
+      }
+    }
+    if (purged.skippedInGrace > 0) {
+      log.info(
+        { skippedInGrace: purged.skippedInGrace },
+        '这些租户刚降级到 FREE，处于降级保护窗口，本次跳过保留期清理',
+      );
+    }
+    if (purged.documents > 0 || purged.conversations > 0) {
+      log.info(
+        {
+          documents: purged.documents,
+          conversations: purged.conversations,
+          dryRun: dryRun === true,
+        },
+        '已按套餐保留期清理过期内容',
+      );
+    }
+  } catch (error) {
+    log.error(
+      { err: error instanceof Error ? error.message : String(error) },
+      '保留期清理失败（不影响试用降级）',
+    );
+  }
+}
+
 export async function billingRunProcessor(job: Job<BillingRunJob>): Promise<void> {
   const log = logger.child({ jobId: job.id });
   const periodStart = job.data.periodStartIso
@@ -56,64 +129,12 @@ export async function billingRunProcessor(job: Job<BillingRunJob>): Promise<void
    *   幂等：只处理 `TRIALING` 且 `currentPeriodEnd <= now` 的行，
    *   重复执行时它们已是 ACTIVE，条件不再命中。
    */
-  try {
-    const expiry = await downgradeExpiredTrials(new Date(), job.data.dryRun === true);
-    if (expiry.downgraded > 0) {
-      log.warn(
-        { downgraded: expiry.downgraded, dryRun: job.data.dryRun },
-        '试用到期降级到 FREE（不清空数据，仅限制增量）',
-      );
-    }
-  } catch (error) {
-    /**
-     * 降级失败**不阻断出账** —— 两者是独立的账务动作。
-     * 阻断会让所有客户的账单都出不来，代价远大于"试用户晚一天降级"。
-     */
-    log.error(
-      { err: error instanceof Error ? error.message : String(error) },
-      '试用到期降级失败，继续出账',
-    );
-  }
+  await downgradeExpiredTrialsStep(job.data.dryRun, log);
 
   // 每日试用到期的任务到此为止：它不该跑出账（那是每月 1 号的事）。
   // 同一天顺手按套餐 retentionDays 清理过期文档和会话。
   if (job.data.onlyTrialExpiry === true) {
-    try {
-      const purged = await purgeByRetention(new Date(), job.data.dryRun === true);
-      if (!job.data.dryRun) {
-        for (const key of purged.storageKeys) {
-          await getStorage()
-            .delete(key)
-            .catch((error: unknown) => {
-              log.warn(
-                { key, err: error instanceof Error ? error.message : String(error) },
-                '保留期清理时删除对象失败（数据库记录已删）',
-              );
-            });
-        }
-      }
-      if (purged.skippedInGrace > 0) {
-        log.info(
-          { skippedInGrace: purged.skippedInGrace },
-          '这些租户刚降级到 FREE，处于降级保护窗口，本次跳过保留期清理',
-        );
-      }
-      if (purged.documents > 0 || purged.conversations > 0) {
-        log.info(
-          {
-            documents: purged.documents,
-            conversations: purged.conversations,
-            dryRun: job.data.dryRun === true,
-          },
-          '已按套餐保留期清理过期内容',
-        );
-      }
-    } catch (error) {
-      log.error(
-        { err: error instanceof Error ? error.message : String(error) },
-        '保留期清理失败（不影响试用降级）',
-      );
-    }
+    await purgeExpiredContentStep(job.data.dryRun, log);
     log.info('本次仅处理试用到期降级与保留期清理，跳过出账');
     return;
   }

@@ -40,6 +40,92 @@ export interface SseRequest {
  *   - 立刻更新 UI（onEvent）
  *   - 等待最终完成（await）
  */
+/** 发起请求并处理 401 续期；网络层错误统一包装后抛出。返回 null 表示用户主动中止 */
+async function openStream(request: SseRequest, url: string): Promise<Response | null> {
+  const buildRequest = () =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        ...tenantHeaders(),
+        ...(getAccessToken() ? { authorization: `Bearer ${getAccessToken()}` } : {}),
+      },
+      body: JSON.stringify(request.body),
+      credentials: 'include',
+      ...(request.signal ? { signal: request.signal } : {}),
+    });
+
+  try {
+    let response = await buildRequest();
+
+    // 401 = access 过期（或从未带 token）：刷新后重试一次
+    if (response.status === 401) {
+      const refreshed = await refreshSession();
+      if (refreshed) {
+        response = await buildRequest();
+      }
+    }
+    return response;
+  } catch (error) {
+    // 用户主动中止不算错误
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      return null;
+    }
+    throw new Error(error instanceof Error ? error.message : '网络请求失败，请检查后端是否已启动');
+  }
+}
+
+/** 读完错误响应体并包装成带 code 的 Error */
+async function readHttpError(response: Response): Promise<Error> {
+  // 错误响应是 JSON 而不是 SSE，读出来给用户看
+  const text = await response.text().catch(() => '');
+  let message = `请求失败（HTTP ${response.status}）`;
+  let code = 'HTTP_ERROR';
+  try {
+    const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+    if (parsed.error?.message) message = parsed.error.message;
+    if (parsed.error?.code) code = parsed.error.code;
+  } catch {
+    if (text) message = text.slice(0, 200);
+  }
+  const error = new Error(message) as Error & { code?: string };
+  error.code = code;
+  return error;
+}
+
+/** 抽干 reader 上的 SSE 帧；返回是否见过 done 事件 */
+async function pumpFrames(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  handlers: SseHandlers,
+): Promise<boolean> {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let sawDone = false;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+
+    // SSE 事件以空行分隔。注意 \n\n 与 \r\n\r\n 都要处理。
+    let boundary = findBoundary(buffer);
+    while (boundary !== -1) {
+      const rawEvent = buffer.slice(0, boundary.index);
+      buffer = buffer.slice(boundary.index + boundary.length);
+      boundary = findBoundary(buffer);
+
+      const event = parseFrame(rawEvent);
+      if (!event) continue;
+
+      if (event.type === 'done') sawDone = true;
+      handlers.onEvent(event);
+    }
+  }
+  return sawDone;
+}
+
 export async function streamSse(request: SseRequest, handlers: SseHandlers): Promise<void> {
   const url = `${API_BASE_URL}/v1${request.path}`;
 
@@ -56,55 +142,19 @@ export async function streamSse(request: SseRequest, handlers: SseHandlers): Pro
    *   这里先尝试一次；401 时调 refreshSession() 换新 token 再重试一次。
    *   SSE 是长连接，不能用 api-client 的统一重试（那会读不到流）。
    */
-  const buildRequest = () =>
-    fetch(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        ...tenantHeaders(),
-        ...(getAccessToken() ? { authorization: `Bearer ${getAccessToken()}` } : {}),
-      },
-      body: JSON.stringify(request.body),
-      credentials: 'include',
-      ...(request.signal ? { signal: request.signal } : {}),
-    });
-
-  let response: Response;
+  let response: Response | null;
   try {
-    response = await buildRequest();
-
-    // 401 = access 过期（或从未带 token）：刷新后重试一次
-    if (response.status === 401) {
-      const refreshed = await refreshSession();
-      if (refreshed) {
-        response = await buildRequest();
-      }
-    }
+    response = await openStream(request, url);
   } catch (error) {
-    // 用户主动中止不算错误
-    if (error instanceof DOMException && error.name === 'AbortError') return;
-    const wrapped = new Error(
-      error instanceof Error ? error.message : '网络请求失败，请检查后端是否已启动',
-    );
-    handlers.onError?.(wrapped);
-    throw wrapped;
+    handlers.onError?.(error as Error);
+    throw error;
   }
 
+  // 用户主动中止：静默返回
+  if (response === null) return;
+
   if (!response.ok) {
-    // 错误响应是 JSON 而不是 SSE，读出来给用户看
-    const text = await response.text().catch(() => '');
-    let message = `请求失败（HTTP ${response.status}）`;
-    let code = 'HTTP_ERROR';
-    try {
-      const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
-      if (parsed.error?.message) message = parsed.error.message;
-      if (parsed.error?.code) code = parsed.error.code;
-    } catch {
-      if (text) message = text.slice(0, 200);
-    }
-    const error = new Error(message) as Error & { code?: string };
-    error.code = code;
+    const error = await readHttpError(response);
     handlers.onError?.(error);
     throw error;
   }
@@ -116,31 +166,10 @@ export async function streamSse(request: SseRequest, handlers: SseHandlers): Pro
   }
 
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let sawDone = false;
 
+  let sawDone: boolean;
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-
-      // SSE 事件以空行分隔。注意 \n\n 与 \r\n\r\n 都要处理。
-      let boundary = findBoundary(buffer);
-      while (boundary !== -1) {
-        const rawEvent = buffer.slice(0, boundary.index);
-        buffer = buffer.slice(boundary.index + boundary.length);
-        boundary = findBoundary(buffer);
-
-        const event = parseFrame(rawEvent);
-        if (!event) continue;
-
-        if (event.type === 'done') sawDone = true;
-        handlers.onEvent(event);
-      }
-    }
+    sawDone = await pumpFrames(reader, handlers);
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       // 用户中止：已收到的内容保留，不当作错误

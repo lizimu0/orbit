@@ -352,7 +352,7 @@ pnpm --filter @orbit/worker dev   # 只跑 worker
 
 | 债                                      | 影响                 | 计划                 |
 | --------------------------------------- | -------------------- | -------------------- |
-| `document_chunks.embedding` 逐条 INSERT | 万级 chunk 慢        | M1-2 改批量 INSERT   |
+| ~~`document_chunks.embedding` 逐条 INSERT~~ 已改批量 | — | 已完成（`INSERT ... SELECT ... FROM (VALUES ...)`） |
 | 限流用内存存储                          | 多实例部署时各算各的 | M4 换 Redis store    |
 | `usage_events` 未分区                   | 百万行后查询变慢     | M4 按月分区          |
 | 中文全文检索用 `simple` 配置            | 按字切，效果一般     | M3 接 zhparser 或 ES |

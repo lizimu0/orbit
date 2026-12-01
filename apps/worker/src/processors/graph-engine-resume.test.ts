@@ -53,7 +53,7 @@ function makeExecutor(script: Record<string, NodeExecution> = {}): {
       // 默认行为：llm 返回带 text 的输出，condition 用表达式求值
       if (node.type === 'condition') {
         const expr = String(node.config?.expr ?? 'false');
-        const value = expr.includes('!=') ? true : false;
+        const value = expr.includes('!=');
         return {
           ok: true,
           output: { branch: value ? 'true' : 'false' },

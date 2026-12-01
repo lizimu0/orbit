@@ -1,3 +1,4 @@
+export { createStorage, type StorageDriverOptions } from './factory.js';
 export {
   assertSafeKey,
   buildObjectKey,
@@ -8,3 +9,4 @@ export {
 } from './index.js';
 export { LocalFileStorage } from './local.js';
 export { InMemoryStorage } from './memory.js';
+export { S3Storage, type S3StorageConfig } from './s3.js';

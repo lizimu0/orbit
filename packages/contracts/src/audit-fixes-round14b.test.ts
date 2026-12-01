@@ -61,7 +61,7 @@ describe('SSRF：HTTP 工具必须把连接钉在已校验的 IP 上', () => {
 
   it('每一跳只钉自己的 IP（不与历史累加混淆）', () => {
     // resolvedIps 是审计用的累加数组，拿它 lookup 会把上一跳的 IP 也塞进来
-    expect(code).toMatch(/hopResolvedIps = vetted\.resolvedIps/);
+    expect(code).toMatch(/hopResolvedIps\s*[:=]\s*vetted\.resolvedIps/);
     expect(code).toMatch(/hopResolvedIps = nextVetted\.resolvedIps/);
   });
 });
