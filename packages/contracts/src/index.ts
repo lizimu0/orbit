@@ -317,7 +317,7 @@ export type RunDto = z.infer<typeof runSchema>;
 
 export const startRunInputSchema = z.object({
   agentId: z.string(),
-  input: z.record(z.unknown()).default({}),
+  input: z.record(z.string(), z.unknown()).default({}),
   /** 客户端幂等键：重试不会重复执行、重复计费 */
   idempotencyKey: z.string().max(128).optional(),
 });

@@ -46,7 +46,7 @@ const NODE_TYPES = [
 const graphNodeSchema = z.object({
   id: z.string().min(1).max(64),
   type: z.enum(NODE_TYPES),
-  config: z.record(z.unknown()).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
 });
 
 const graphEdgeSchema = z.object({
@@ -127,7 +127,7 @@ const agentIdSchema = z.object({ agentId: z.string().min(1) });
 
 const startRunSchema = z.object({
   agentId: z.string().min(1),
-  input: z.record(z.unknown()).default({}),
+  input: z.record(z.string(), z.unknown()).default({}),
   /** 客户端幂等键：重试不会重复执行、重复计费 */
   idempotencyKey: z.string().min(1).max(128).optional(),
   /** 指定版本（默认用当前激活版本） */
