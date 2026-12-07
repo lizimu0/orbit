@@ -11,7 +11,12 @@
     "SMOKE_EMAIL",
     "SMOKE_PASSWORD",
     "DATABASE_URL",
-    "RUNTIME_DATABASE_URL"
+    "RUNTIME_DATABASE_URL",
+    "BENCH_EMAIL",
+    "BENCH_PASSWORD",
+    "BENCH_GLOBAL_RATE_LIMIT",
+    "BENCH_MAINT_MEM",
+    "REDIS_URL"
   ],
   "tasks": {
     "build": {
