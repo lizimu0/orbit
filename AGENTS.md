@@ -152,7 +152,7 @@ pnpm --filter @orbit/db run sql:apply   # ← 不能省
 ## 四、验证命令
 
 ```bash
-pnpm test              # 1146 个单元测试
+pnpm test              # 1148 个单元测试
 pnpm typecheck         # 12 个包
 pnpm lint              # 只读，exit 0
 pnpm check:invariants  # 跨文件不变量（14 条规则）

@@ -155,6 +155,7 @@ describe('安全边界：必须拒绝危险输入', () => {
   });
 
   it('不支持模板字符串', () => {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: 测试输入本身就是模板字符串源码，必须保持字面量。
     expect(() => evaluateExpression('`${x}`')).toThrow(ExpressionError);
   });
 

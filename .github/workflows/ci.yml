@@ -11,6 +11,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 最小权限：CI 只需要读代码。默认 GITHUB_TOKEN 在部分仓库/组织设置下带写权限，
+# 一旦某个第三方 action 被投毒，写权限就能改代码或发版。显式收紧。
+permissions:
+  contents: read
+
 env:
   # CI 里 DATABASE_URL 只是让 Prisma 生成/校验通过，不会真的连库
   DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
@@ -21,6 +26,8 @@ jobs:
   verify:
     name: 类型检查 / Lint / 测试 / 构建
     runs-on: ubuntu-latest
+    # 防止卡死的任务（如等待服务就绪）默认跑满 6 小时占用 runner
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -64,6 +71,7 @@ jobs:
   db-verify:
     name: 数据库层验证（真实 PG 语义）
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -84,6 +92,7 @@ jobs:
   e2e-verify:
     name: 端到端验证（SSE / 计费 / 工具 / 审批）
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -112,6 +121,7 @@ jobs:
   browser-e2e:
     name: 浏览器 E2E（真实 Chrome）
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -146,6 +156,7 @@ jobs:
   docker-build:
     name: 生产镜像与空库部署
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       POSTGRES_PASSWORD: orbit_ci_admin
       MIGRATION_DATABASE_URL: postgresql://orbit_admin:orbit_ci_admin@postgres:5432/orbit

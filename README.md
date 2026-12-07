@@ -48,14 +48,14 @@ pnpm dev
 ## 验证
 
 ```bash
-pnpm test              # 1129 个单元测试
+pnpm test              # 1148 个单元测试
 pnpm typecheck         # 12 个包的类型检查
 pnpm lint              # biome（只读，有问题会失败）
 pnpm build             # 4 个产物
 
 # 集成验证（起真实服务，跑真实代码路径）
-pnpm --filter @orbit/db run verify:db          # 29 项：RLS / 索引 / 约束
-pnpm --filter @orbit/api run verify:chat       # 11 项：SSE 问答链路
+pnpm --filter @orbit/db run verify:db          # 33 项：RLS / 索引 / 约束
+pnpm --filter @orbit/api run verify:chat       # 13 项：SSE 问答链路
 pnpm --filter @orbit/sdk run verify:sdk        # 17 项：SDK 契约
 pnpm --filter @orbit/worker run verify:agent   # 16 项：Agent 图执行
 pnpm --filter @orbit/worker run verify:approval # 20 项：审批挂起与恢复
@@ -82,7 +82,7 @@ packages/
   llm/       模型网关：多供应商、重试、降级、成本
   rag/       切分、解析、混合检索（向量 + 关键词 + trigram）
   sdk/       对外 TypeScript SDK
-  storage/   对象存储（本地 / 内存 / S3 接口）
+  storage/   对象存储（本地 / 内存 / S3）
   ui/        设计系统组件
 
 docs/        10 份文档（架构 / ADR / 计费 / 安全 / 部署 / 交付状态）
@@ -104,17 +104,17 @@ e2e/         浏览器 E2E 脚本
 
 ## 重要：验证状态
 
-**逻辑层面覆盖充分（573 单测 + 119 集成 + 32 浏览器 E2E），
-但运行时环境未验证。**
+**逻辑层面覆盖较充分（1148 单测 + 125 项集成验证 + 32 项浏览器 E2E），
+运行时环境已于 2026-11-27 ~ 28 实测**：Docker 镜像构建与容器内冒烟、
+真实 PostgreSQL 16 + pgvector、真实 Redis、真实模型 API、空库干净部署、Webhook 端到端。
 
 首次部署前必读 → [`docs/09-delivery-status.md`](docs/09-delivery-status.md)
 
-未验证项：
+仍未验证项（详见 docs/09 §2、§4、§5）：
 
-- Docker 镜像从未实际构建（本机无 Docker）
-- 真实 PostgreSQL（测试用 PGlite WASM）
-- 真实 Redis（限流/队列用假对象）
-- 真实模型 API（全部 mock）
+- 压力测试 / 并发竞争与连接池耗尽（无容量数据）
+- 多副本部署（本地存储驱动下 API 与 Worker 需共享磁盘，或改用 S3）
+- 向量索引在 1 万条以上数据时的性能
 
 ## 文档索引
 

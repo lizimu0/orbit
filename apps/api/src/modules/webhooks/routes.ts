@@ -147,6 +147,7 @@ export const webhookRoutes: FastifyPluginAsync = async (app) => {
         summary: '创建 Webhook',
         description:
           '返回值里的 `secret` 是**唯一的明文副本**，用于接收方验签（HMAC-SHA256）。\n\n' +
+          // biome-ignore lint/suspicious/noTemplateCurlyInString: 这是写给接收方看的文档文本，`${t}.${rawBody}` 是字面量，不应插值。
           '签名格式：`X-Orbit-Signature: t=<unix秒>,v1=<hex>`，待签串为 `${t}.${rawBody}`。\n' +
           '接收方应校验时间戳与当前时间相差不超过 5 分钟，防重放。',
         security: [{ bearerAuth: [] }, { cookieAuth: [] }],
