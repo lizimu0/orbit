@@ -25,12 +25,12 @@
 
 ## 1. 前置条件
 
-| 依赖       | 版本 | 说明                       |
-| ---------- | ---- | -------------------------- |
-| Docker     | ≥ 24 | 构建与运行                 |
-| PostgreSQL | 16   | **必须装 pgvector 扩展**   |
-| Redis      | ≥ 7  | 队列与限流                 |
-| 文件存储   | —    | API 和 Worker 共用持久化卷 |
+| 依赖       | 版本 | 说明                                                       |
+| ---------- | ---- | ---------------------------------------------------------- |
+| Docker     | ≥ 24 | 构建与运行                                                 |
+| PostgreSQL | 16   | **必须装 pgvector 扩展**                                   |
+| Redis      | ≥ 7  | 队列与限流                                                 |
+| 对象存储   | —    | **S3 兼容存储（生产默认）**；仅单机时可用共享卷，见 §2.1.1 |
 
 ### 关于数据库
 
@@ -93,6 +93,38 @@ cp .env.production.example .env.production
 托管数据库可提前手工创建运行账号，由迁移账号授予表访问权限。运行账号密码应由数据库管理员轮换。
 
 已有数据库卷的初始化账号保持原值。通过 `db push` 或旧版脚本建表的数据库需要先备份，并核对当前结构与基线迁移一致，然后在同一数据库用迁移账号执行 `prisma migrate resolve --applied 20261127000000_init`。空库由 `migrate deploy` 自动应用基线。
+
+### 2.1.1 对象存储（决定能否多副本部署）
+
+API 收到上传后把文件写进对象存储，**由 worker 读出来解析**。两者必须看到同一份对象：
+
+| `STORAGE_DRIVER`     | 适用拓扑                                   | 生产环境要求                                                                                                                |
+| -------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `s3`（**生产默认**） | 任意：多机、多副本、滚动更新               | 必须注入 `S3_ENDPOINT` / `S3_BUCKET` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY`；缺失或仍是 `CHANGE_ME` → **启动即失败** |
+| `local`              | **单机**，所有 api / worker 挂同一个持久卷 | 必须同时设置 `STORAGE_LOCAL_SHARED=true`（显式声明共享卷），否则**启动即失败**                                              |
+| `memory`             | 仅测试                                     | **生产禁止**                                                                                                                |
+
+支持 AWS S3、Cloudflare R2、MinIO 等 S3 兼容服务（SigV4 直连，无需 AWS SDK）。
+自建 MinIO 一般需要 `S3_FORCE_PATH_STYLE=true`。桶应设为**私有**（不公开读）。
+
+`docker-compose.prod.yml` 是单机拓扑：`app-storage` 命名卷同时挂给 api 与 worker，
+所以可以选 `local`：
+
+```bash
+# .env.production（仅单机部署）
+STORAGE_DRIVER=local
+STORAGE_LOCAL_SHARED=true
+```
+
+> ⚠️ **为什么生产默认不再是 `local`**
+>
+> `local` 驱动写的是**当前容器所在机器**的磁盘。单机 compose 下碰巧能用（命名卷共享），
+> 但一旦把 api / worker 拆到多台机器（Swarm / K8s / 多台 compose），
+> worker 只会得到「对象存储中找不到文件」，文档永远 `FAILED` —— 而健康检查全绿。
+>
+> 早期 compose 甚至**不把 `STORAGE_DRIVER` 与 `S3_*` 传进容器**：
+> 在 `.env.production` 里认真填好的 S3 配置不生效，进程按缺省 `local` 写本地卷。
+> 现在缺省是 `s3`，`local` 必须显式声明，配置不完整时 api 与 worker 都在启动阶段退出。
 
 **必须在服务器上生成密钥**，不要在本地生成后传输：
 
@@ -291,31 +323,50 @@ api.orbit.example.com {
 
 ## 5. 扩容路径
 
-| 瓶颈       | 信号                   | 做法                    | 前置条件                  |
-| ---------- | ---------------------- | ----------------------- | ------------------------- |
-| API QPS    | P95 延迟上升           | 加 `api` 实例           | **必须先把限流切 Redis**  |
-| 队列积压   | 队列长度持续增长       | 加 `worker` 实例        | 无需改动（worker 无状态） |
-| PG 连接数  | `too many connections` | 加 PgBouncer            | 调整 `connection_limit`   |
-| 向量检索慢 | P95 > 300ms            | 提高 `ef_search` / 分片 | 见 docs/02 §9             |
+| 瓶颈       | 信号                   | 做法                    | 前置条件                                   |
+| ---------- | ---------------------- | ----------------------- | ------------------------------------------ |
+| API QPS    | P95 延迟上升           | 加 `api` 实例           | 限流已在 Redis；跨机需 `STORAGE_DRIVER=s3` |
+| 队列积压   | 队列长度持续增长       | 加 `worker` 实例        | 跨机需 `STORAGE_DRIVER=s3`（见 §5.1）      |
+| PG 连接数  | `too many connections` | 加 PgBouncer            | 调整 `connection_limit`                    |
+| 向量检索慢 | P95 > 300ms            | 提高 `ef_search` / 分片 | 见 docs/02 §9                              |
 
 ### 多实例前必须做的事
 
-**限流已在 Redis 上**（见 docs/07）。多实例可直接扩。
+- **限流**：已在 Redis 上（见 docs/07），无需改动。
+- **对象存储**：见下节。
+
+### 5.1 多副本与对象存储
+
+| 部署方式                               | 存储配置                                       | 结果                                            |
+| -------------------------------------- | ---------------------------------------------- | ----------------------------------------------- |
+| 单机 compose，`--scale api=N worker=M` | `local` + `STORAGE_LOCAL_SHARED=true`，或 `s3` | ✅ 同一主机上的命名卷对所有容器共享             |
+| 多机（Swarm / K8s / 多台主机）         | **必须 `s3`**                                  | ✅                                              |
+| 多机 + `local`                         | —                                              | ❌ worker 读不到 API 写入的文件；**不要**这样配 |
+
+`STORAGE_LOCAL_SHARED=true` 是**部署者的声明**，代码无法验证两台机器是否真的挂了同一个卷
+（例如 NFS / EFS 这类网络文件系统理论上可以，但需要自行保证写入后立即可见、权限一致）。
+没有把握时用 `s3`。
+
+从 `local` 迁到 `s3`：把 `STORAGE_DIR`（容器内 `/app/.data/storage`）下的全部文件
+按**相同的相对路径**作为对象 key 上传到桶里（如 `aws s3 sync /app/.data/storage s3://<bucket>/`），
+再切换 `STORAGE_DRIVER=s3` 并重启 api 与 worker。数据库中的 `storageKey` 不需要改。
 
 ---
 
 ## 6. 常见故障排查
 
-| 现象                 | 原因                       | 排查                                                                   |
-| -------------------- | -------------------------- | ---------------------------------------------------------------------- |
-| 容器反复重启         | `/healthz` 失败            | 看 `docker logs`；多半是端口占用或启动异常                             |
-| `/readyz` 一直 503   | DB 或 Redis 不可达         | 检查网络策略与连接串                                                   |
-| 迁移失败             | schema 与已有数据冲突      | `prisma migrate status` 看状态；**不要**用 `migrate reset`（会删数据） |
-| SSE 不流式           | 反代缓冲未关               | 确认 `proxy_buffering off` / `flush_interval -1`                       |
-| 登录后立刻 401       | `COOKIE_DOMAIN` 不匹配     | 检查域名与 cookie 配置                                                 |
-| 上传文档一直 PENDING | worker 未启动或队列不通    | `docker logs` worker；检查 `REDIS_URL`                                 |
-| 账单金额为 0         | `model_prices` 未配置      | 检查价格表种子是否写入                                                 |
-| BYO 客户仍被收模型费 | `credential_source` 未记录 | 检查调用是否走新版网关（返回 `credentialLabel`）                       |
+| 现象                                | 原因                       | 排查                                                                     |
+| ----------------------------------- | -------------------------- | ------------------------------------------------------------------------ |
+| 容器反复重启                        | `/healthz` 失败            | 看 `docker logs`；多半是端口占用或启动异常                               |
+| `/readyz` 一直 503                  | DB 或 Redis 不可达         | 检查网络策略与连接串                                                     |
+| 迁移失败                            | schema 与已有数据冲突      | `prisma migrate status` 看状态；**不要**用 `migrate reset`（会删数据）   |
+| SSE 不流式                          | 反代缓冲未关               | 确认 `proxy_buffering off` / `flush_interval -1`                         |
+| 登录后立刻 401                      | `COOKIE_DOMAIN` 不匹配     | 检查域名与 cookie 配置                                                   |
+| 上传文档一直 PENDING                | worker 未启动或队列不通    | `docker logs` worker；检查 `REDIS_URL`                                   |
+| 文档 FAILED「对象存储中找不到文件」 | api 与 worker 不共享存储   | 多机部署必须 `STORAGE_DRIVER=s3`（§5.1）                                 |
+| 启动报「缺少：S3_ENDPOINT…」        | 生产默认 s3 但未配置       | 配置 S3，或单机时设 `STORAGE_DRIVER=local` + `STORAGE_LOCAL_SHARED=true` |
+| 账单金额为 0                        | `model_prices` 未配置      | 检查价格表种子是否写入                                                   |
+| BYO 客户仍被收模型费                | `credential_source` 未记录 | 检查调用是否走新版网关（返回 `credentialLabel`）                         |
 
 ---
 

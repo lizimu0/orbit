@@ -4,7 +4,11 @@ import { type Job, Worker } from 'bullmq';
 import { logger } from './logger.js';
 import { type AgentRunJob, agentRunProcessor, reapOrphanedRun } from './processors/agent-run.js';
 import { type BillingRunJob, billingRunProcessor } from './processors/billing-run.js';
-import { type DocumentIngestJob, documentIngestProcessor } from './processors/document-ingest.js';
+import {
+  type DocumentIngestJob,
+  documentIngestProcessor,
+  getStorage,
+} from './processors/document-ingest.js';
 import { type UsageRollupJob, usageRollupProcessor } from './processors/usage-rollup.js';
 import { type WebhookDeliverJob, webhookDeliverProcessor } from './processors/webhook-deliver.js';
 import { closeQueues, connection, getQueue } from './queues.js';
@@ -99,6 +103,13 @@ async function main(): Promise<void> {
   // 启动自检：连不上库就别开始消费任务，否则会把所有任务烧成失败
   await prisma.$queryRaw`SELECT 1`;
   logger.info('数据库连接正常');
+
+  /**
+   * 存储驱动同样在启动时构造（而不是第一条文档任务到来时）：
+   * 驱动名拼错 / 生产缺 S3 配置 / 生产 local 未声明共享卷 → 进程直接起不来，
+   * 而不是把之后每一条文档任务都烧成 FAILED。
+   */
+  logger.info({ storage: getStorage().constructor.name }, '对象存储就绪');
 
   const documentWorker = new Worker<DocumentIngestJob>(
     QUEUE_NAMES.DOCUMENT_INGEST,

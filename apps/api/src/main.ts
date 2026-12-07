@@ -3,6 +3,7 @@ import { API_HOST, env } from './lib/env.js';
 import { logger } from './lib/logger.js';
 import { closeQueues } from './lib/queue.js';
 import { closeRedis } from './lib/redis.js';
+import { ensureStorageReady } from './lib/storage.js';
 import { buildServer } from './server.js';
 
 /**
@@ -14,6 +15,10 @@ import { buildServer } from './server.js';
 
 async function main(): Promise<void> {
   const app = await buildServer();
+
+  // 存储驱动在 listen 之前构造：配置错误（驱动名拼错 / 生产缺 S3 配置）让进程起不来
+  const storage = await ensureStorageReady();
+  logger.info({ storage: storage.constructor.name }, '对象存储就绪');
 
   await app.listen({ port: env.API_PORT, host: API_HOST });
   logger.info({ port: env.API_PORT, host: API_HOST, env: env.NODE_ENV }, 'orbit api listening');
