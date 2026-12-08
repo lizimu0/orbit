@@ -15,7 +15,7 @@
   "dependencies": {
     "@orbit/llm": "workspace:*",
     "unpdf": "^2.2.2",
-    "zod": "^3.25.76"
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@types/node": "^22.18.0",

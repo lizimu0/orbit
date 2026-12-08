@@ -1199,7 +1199,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         params: z.object({ tier: planTierSchema }),
         body: z.object({
           name: z.string().min(1).max(80).optional(),
-          limits: z.record(z.unknown()).optional(),
+          limits: z.record(z.string(), z.unknown()).optional(),
           monthlyUsd: z.number().min(0).nullable().optional(),
           isPublic: z.boolean().optional(),
         }),
