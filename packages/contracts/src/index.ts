@@ -105,7 +105,7 @@ export const queryBoolean = z.union([z.boolean(), z.string()]).transform((value,
   if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
   if (['false', '0', 'no', 'off'].includes(normalized)) return false;
   ctx.addIssue({
-    code: z.ZodIssueCode.custom,
+    code: 'custom',
     message: `布尔参数值非法：${value}（接受 true/false、1/0、yes/no、on/off）`,
   });
   return z.NEVER;
@@ -123,7 +123,7 @@ export const queryBooleanWithDefault = (fallback: boolean) =>
       if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
       if (['false', '0', 'no', 'off'].includes(normalized)) return false;
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: `布尔参数值非法：${value}（接受 true/false、1/0、yes/no、on/off）`,
       });
       return z.NEVER;

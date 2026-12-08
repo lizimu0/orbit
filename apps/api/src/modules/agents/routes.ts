@@ -66,23 +66,23 @@ const graphSchema = z
     const ids = new Set<string>();
     for (const node of graph.nodes) {
       if (ids.has(node.id)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `节点 id 重复：${node.id}` });
+        ctx.addIssue({ code: 'custom', message: `节点 id 重复：${node.id}` });
       }
       ids.add(node.id);
     }
     if (!ids.has(graph.entry)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `入口节点 ${graph.entry} 不存在` });
+      ctx.addIssue({ code: 'custom', message: `入口节点 ${graph.entry} 不存在` });
     }
     for (const edge of graph.edges) {
       if (!ids.has(edge.from)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           message: `边 ${edge.from}→${edge.to} 的起点不存在`,
         });
       }
       if (!ids.has(edge.to)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           message: `边 ${edge.from}→${edge.to} 的终点不存在`,
         });
       }
