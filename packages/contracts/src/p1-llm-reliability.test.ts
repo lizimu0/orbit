@@ -12,15 +12,16 @@ const read = (p: string): string => readFileSync(join(repoRoot, p), 'utf8');
 
 describe('P1-9: 两个 provider 的 SSE 都兼容 CRLF', () => {
   for (const file of ['anthropic.ts', 'openai-compat.ts']) {
-    it(`${file} 用 findSseBoundary 并处理 EOF 残留`, () => {
+    it(`${file} 通过共享读流函数处理 CRLF 与 EOF 残留`, () => {
       /**
        * 只找 `\n\n`：Azure / ALB / Cloudflare / FastAPI 返回的 `\r\n\r\n`
        * 会让流一直缓冲到 EOF，然后**静默丢弃全部内容** ——
        * 客户端看到空回答、状态码 200、日志无错。
        */
       const src = read(`packages/llm/src/providers/${file}`);
-      expect(src, `${file} 必须用共享的边界检测`).toMatch(/findSseBoundary/);
-      expect(src, `${file} 必须处理 EOF 残留`).toMatch(/flushSseRemainder/);
+      expect(src, `${file} 必须使用共享的 SSE 读流函数`).toMatch(
+        /for await \(const \w+ of readSseFrames\(/,
+      );
       // 不能再用裸 indexOf('\n\n')
       expect(src).not.toMatch(/buffer\.indexOf\('\\\\n\\\\n'\)/);
     });
@@ -49,7 +50,7 @@ describe('P1-9: 凭据缺失不能阻断降级', () => {
     const count = (
       gateway.match(/try \{\s*\n\s*provider = await this\.options\.resolveProvider/g) ?? []
     ).length;
-    expect(count, 'complete/stream/embed 三处都要包在 try 内').toBeGreaterThanOrEqual(2);
+    expect(count, 'complete/stream/embed 三处都要包在 try 内').toBe(3);
   });
 });
 
@@ -92,6 +93,9 @@ describe('P1-9: embed() 必须有重试循环', () => {
     expect(block).toMatch(/const maxRetries = candidate\.maxRetries \?\? 2/);
     expect(block).toMatch(/for \(let attempt = 0; attempt <= maxRetries; attempt\+\+\)/);
     // 重试时要退避
-    expect(block).toMatch(/backoffDelay\(attempt \+ 1\)/);
+    expect(block).toMatch(
+      /await waitForRetry\(failure, attempt, maxRetries, deadline, requestSignal\)/,
+    );
+    expect(gateway).toMatch(/error\.retryAfterMs \?\? backoffDelay\(attempt \+ 1\)/);
   });
 });

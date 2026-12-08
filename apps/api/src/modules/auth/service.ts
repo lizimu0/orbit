@@ -26,7 +26,7 @@ import type { LoginInput, RegisterInput, SessionResponse } from './schemas.js';
  * 三个要点：
  * 1. **注册/登录发生在「还没有租户上下文」的时刻**，所以创建租户必须走 withBypass
  *    （tenants 表有 RLS `id = app.current_tenant_id()`，没有上下文时插入会被拒）。
- *    这是全仓库仅有的两处合法 bypass 之一，见 docs/06-security-and-compliance.md。
+ *    合法调用点以 `BYPASS_ALLOWLIST` 为准，见 docs/06-security-and-compliance.md。
  * 2. refresh token **一次性**：每次刷新都作废旧行、签发新行，同一 familyId 串联。
  *    检测到旧 token 被复用 → 整族撤销（典型的令牌窃取特征）。
  * 3. 密码校验失败与用户不存在返回**同一个**错误，避免账号枚举。

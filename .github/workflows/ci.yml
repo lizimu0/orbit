@@ -60,10 +60,10 @@ jobs:
         run: pnpm check:invariants
 
       - name: 单元测试
-        run: pnpm test
+        run: pnpm test --reporter=default --reporter=json --outputFile.json=test-results/vitest.json
 
       - name: 文档数字与实际一致
-        run: pnpm check:doc-numbers
+        run: pnpm check:doc-numbers test-results/vitest.json
 
       - name: 构建
         run: pnpm build
@@ -146,7 +146,7 @@ jobs:
         with:
           chrome-version: stable
 
-      # 这一步会启动 Next 生产服务、用真实 Chrome 打开全部 13 个页面，
+      # 这一步会启动 Next 生产服务、用真实 Chrome 打开脚本里的 13 条路由，
       # 并断言：无白屏、无 JS 运行时错误、表单可交互、移动端无横向溢出
       - name: 浏览器 E2E
         run: pnpm verify:browser
@@ -169,6 +169,23 @@ jobs:
       STORAGE_LOCAL_SHARED: "true"
     steps:
       - uses: actions/checkout@v4
+
+      - name: 验证存储配置已传给 API 与 Worker
+        env:
+          STORAGE_DRIVER: s3
+          S3_ENDPOINT: https://objects.example.test
+          S3_REGION: eu-west-1
+          S3_BUCKET: ci-bucket
+          S3_ACCESS_KEY_ID: ci-access-id
+          S3_SECRET_ACCESS_KEY: ci-config-test
+          S3_FORCE_PATH_STYLE: "true"
+          TRUST_PROXY_HOPS: "1"
+        run: |
+          docker compose -f docker-compose.prod.yml config --format json | jq -e '
+            [.services.api.environment, .services.worker.environment] | all(.[];
+              . as $settings | ["STORAGE_DRIVER", "S3_ENDPOINT", "S3_REGION", "S3_BUCKET",
+              "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_FORCE_PATH_STYLE", "TRUST_PROXY_HOPS"] |
+              all(.[]; $settings[.] == env[.]))'
 
       - name: 构建镜像并部署至空库
         run: docker compose -f docker-compose.prod.yml up --build -d

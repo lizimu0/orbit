@@ -85,10 +85,13 @@ async function createWithUniqueSlug(
 export async function listProjects(
   tenantId: string,
   query: ListProjectsQuery,
+  scopedProjectId?: string,
 ): Promise<{ items: Project[]; nextCursor: string | null; total: number }> {
   return withTenant(tenantId, async (tx) => {
+    // 在数据库里收窄项目范围，确保总数和分页都基于调用方能访问的项目。
     const where = {
       tenantId,
+      ...(scopedProjectId !== undefined ? { id: scopedProjectId } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.q
         ? {
@@ -102,28 +105,31 @@ export async function listProjects(
 
     const [total, rows] = await Promise.all([
       tx.project.count({ where }),
-      tx.project.findMany({
-        where,
-        // 游标分页：按 (createdAt, id) 倒序，避免深翻页 OFFSET 退化
-        ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-        take: query.limit,
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          description: true,
-          status: true,
-          createdAt: true,
-          updatedAt: true,
-        },
-      }),
+      // 项目级列表只有一页。请求继续翻页时，无需拿传入的游标查询其他项目。
+      scopedProjectId !== undefined && query.cursor
+        ? []
+        : tx.project.findMany({
+            where,
+            // 按 (createdAt, id) 倒序并多查一条，只有确实存在下一页时才发游标。
+            ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+            take: query.limit + 1,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+              description: true,
+              status: true,
+              createdAt: true,
+              updatedAt: true,
+            },
+          }),
     ]);
 
-    const last = rows[rows.length - 1];
+    const page = rows.slice(0, query.limit);
     return {
-      items: rows.map(toDto),
-      nextCursor: rows.length === query.limit && last ? last.id : null,
+      items: page.map(toDto),
+      nextCursor: rows.length > query.limit ? (page.at(-1)?.id ?? null) : null,
       total,
     };
   });

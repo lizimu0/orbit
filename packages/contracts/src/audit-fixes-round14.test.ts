@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -106,6 +108,32 @@ describe('安全：Markdown 链接不能放行协议相对地址', () => {
 
 describe('文档：校验脚本必须核对每一处声明', () => {
   const script = read('scripts/check-doc-numbers.mjs');
+
+  it('失败的测试报告即使有通过项也必须退出失败', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orbit-report-test-'));
+    try {
+      const path = join(dir, 'report.json');
+      writeFileSync(
+        path,
+        JSON.stringify({
+          success: false,
+          numPassedTests: 12,
+          numFailedTests: 1,
+          numFailedTestSuites: 1,
+          testResults: [{ status: 'failed' }],
+        }),
+      );
+      const run = spawnSync(
+        process.execPath,
+        [join(repoRoot, 'scripts/check-doc-numbers.mjs'), path],
+        { encoding: 'utf8' },
+      );
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain('需要完整且成功的 Vitest 测试报告');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('用 findAll 收集全部匹配，而不是只取第一处', () => {
     /**

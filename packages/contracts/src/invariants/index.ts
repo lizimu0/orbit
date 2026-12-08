@@ -1,3 +1,4 @@
+import { bypassInvariants } from './bypass-allowlist.js';
 import { dataWriteInvariants } from './data-writes.js';
 import type { Invariant } from './framework.js';
 import { reliabilityInvariants } from './reliability.js';
@@ -19,6 +20,7 @@ export const ALL_INVARIANTS: Invariant[] = [
   ...dataWriteInvariants,
   ...reliabilityInvariants,
   ...runtimeConfigInvariants,
+  ...bypassInvariants,
 ];
 
 export type { Invariant, Violation } from './framework.js';

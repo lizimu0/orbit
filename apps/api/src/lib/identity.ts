@@ -12,7 +12,7 @@ import type { MembershipRoleName } from './roles.js';
  * 不绕过就永远查不到自己的 membership，形成死锁。
  *
  * 控制措施：
- * 1. 全仓库只有这一个文件允许在请求路径里用 withBypass；
+ * 1. 调用点登记在 `BYPASS_ALLOWLIST`（见 docs/06）。请求路径上不只有这个文件；
  * 2. 查询条件**强制**带 `userId = 当前认证用户`，不提供任何「按 id 查任意租户」的入口；
  * 3. 只读（findMany / findUnique），不做写操作。
  *

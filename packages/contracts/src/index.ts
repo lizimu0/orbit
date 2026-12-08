@@ -273,7 +273,13 @@ export type ChatRequest = z.infer<typeof chatRequestSchema>;
 
 /** SSE 事件：前端按 `event:` 分发 */
 export const sseEventSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('start'), runId: z.string(), messageId: z.string() }),
+  z.object({
+    type: z.literal('start'),
+    runId: z.string(),
+    messageId: z.string(),
+    /** 用于续聊。兼容旧版服务端发出的 start 事件。 */
+    conversationId: z.string().optional(),
+  }),
   z.object({ type: z.literal('token'), delta: z.string() }),
   z.object({
     type: z.literal('citations'),

@@ -174,9 +174,9 @@ describe('parsePdf：中文（需要系统字体）', () => {
         const created = fontkit.create(data, postscriptName) as unknown as {
           fonts?: unknown[];
         };
-        return (Array.isArray(created.fonts) ? created.fonts[0] : created) as ReturnType<
-          typeof fontkit.create
-        >;
+        return (
+          Array.isArray(created.fonts) && created.fonts.length > 0 ? created.fonts[0] : created
+        ) as ReturnType<typeof fontkit.create>;
       },
     });
     const font = await doc.embedFont(fontBytes, { subset: true });

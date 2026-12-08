@@ -67,8 +67,13 @@ export async function withTenant<T>(
 /**
  * 绕过 RLS 的受信上下文。
  *
- * **仅限**：数据库迁移、种子脚本、跨租户运维任务（账单汇总、清理、数据导出）。
- * 绝不能在处理用户请求的代码路径里调用——那等于把多租户隔离关掉了。
+ * 调用点必须列在 `BYPASS_ALLOWLIST`
+ * （`packages/contracts/src/invariants/bypass-allowlist.ts`）。
+ * 未登记的文件里出现调用时，`pnpm check:invariants` 会失败。
+ *
+ * 请求路径上有登记过的调用：注册、登录前查成员、API Key、邀请、建租户、
+ * 平台管理端。理由和收窄方式写在各文件，也写在 docs/06。
+ * 不要在新的请求处理里随手调用。
  */
 export async function withBypass<T>(
   fn: (tx: TenantTx) => Promise<T>,

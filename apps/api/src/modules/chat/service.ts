@@ -8,7 +8,7 @@ import {
   type TenantTx,
   withTenant,
 } from '@orbit/db';
-import { createGateway, estimateTokens, type LlmGateway } from '@orbit/llm';
+import { createGateway, estimateTokens, type LlmGateway, ProviderError } from '@orbit/llm';
 import {
   buildContextBlock,
   createRetriever,
@@ -657,6 +657,13 @@ async function recordChatTurnUsage(
   return totalCostUsd;
 }
 
+type ChatFailure = { code: 'ABORTED' | 'PROVIDER_ERROR'; message: string };
+
+// start 在助手消息落库前发出，因此两处从同一 run 得到稳定的消息主键。
+function assistantMessageId(runId: string): string {
+  return `${runId}-assistant`;
+}
+
 /** 流结束后落库：助手消息 + run + 计费事实 */
 async function persistAssistantTurn(params: {
   tenantId: string;
@@ -672,10 +679,10 @@ async function persistAssistantTurn(params: {
   model: string;
   /** 实际命中的供应商，用于价格查询（不同供应商同名模型价格可能不同） */
   provider: string;
-  /** 凭据来源标识：	enant:* 表示 BYO，不应收模型费 */
+  /** tenant:* 表示使用租户自带凭据 */
   credentialLabel: string;
   latencyMs: number;
-  aborted: boolean;
+  failure: ChatFailure | null;
   /** RAG 查询 embedding 的用量（P2-d）：与对话用量同事务记账，避免漏计 */
   embeddingUsage?: EmbeddingUsage;
 }): Promise<void> {
@@ -684,6 +691,7 @@ async function persistAssistantTurn(params: {
     async (tx: TenantTx) => {
       const message = await tx.message.create({
         data: {
+          id: assistantMessageId(params.runId),
           tenantId: params.tenantId,
           conversationId: params.conversationId,
           role: 'ASSISTANT',
@@ -701,7 +709,14 @@ async function persistAssistantTurn(params: {
       await tx.run.update({
         where: { id: params.runId },
         data: {
-          status: params.aborted ? 'CANCELLED' : 'SUCCEEDED',
+          status: params.failure
+            ? params.failure.code === 'ABORTED'
+              ? 'CANCELLED'
+              : 'FAILED'
+            : 'SUCCEEDED',
+          ...(params.failure
+            ? { errorCode: params.failure.code, errorMessage: params.failure.message }
+            : {}),
           output: { messageId: message.id } as never,
           inputTokens: params.inputTokens,
           outputTokens: params.outputTokens,
@@ -941,7 +956,7 @@ async function persistChatOutcome(params: {
   providerKind: string;
   credentialLabel: string;
   startedAt: number;
-  aborted: boolean;
+  failure: ChatFailure | null;
 }): Promise<void> {
   const { ctx, prepared, runId } = params;
   try {
@@ -959,7 +974,7 @@ async function persistChatOutcome(params: {
       provider: params.providerKind,
       credentialLabel: params.credentialLabel,
       latencyMs: Date.now() - params.startedAt,
-      aborted: params.aborted,
+      failure: params.failure,
       ...(prepared.embeddingUsage ? { embeddingUsage: prepared.embeddingUsage } : {}),
     });
   } catch (error) {
@@ -1015,14 +1030,14 @@ export async function* runChat(
   const gateway = getGateway();
   const retriever = getRetriever(gateway);
 
-  const lastUserMessage = [...input.messages].reverse().find((m) => m.role === 'user');
+  const lastUserMessage = input.messages.findLast((message) => message.role === 'user');
   if (!lastUserMessage) {
     throw new AppError('VALIDATION_FAILED', '至少需要一条用户消息', 422);
   }
 
   const conversationId = await resolveConversation({
     ...ctx,
-    ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+    conversationId: input.conversationId,
     firstUserMessage: lastUserMessage.content,
   });
 
@@ -1048,6 +1063,7 @@ export async function* runChat(
       const gw = gateway;
       const result = await gw.embed('embed', [text], {
         dimensions: PLATFORM_EMBEDDING_DIMENSIONS,
+        signal,
       });
       const vector = result.embeddings[0];
       if (!vector) throw new Error('嵌入服务未返回向量');
@@ -1080,7 +1096,7 @@ export async function* runChat(
     return run.id;
   });
 
-  // 组装最终发给模型的 messages：system(prompt) + 历史消息
+  // 会话 ID 用于持久化。调用方传入的历史已经包含前几轮，直接用于本次 prompt。
   const chatMessages = [
     { role: 'system' as const, content: prepared.systemPrompt },
     ...input.messages.map((m: ChatMessageInput) => ({
@@ -1092,7 +1108,8 @@ export async function* runChat(
   yield {
     type: 'start',
     runId,
-    messageId: `${runId}-assistant`,
+    conversationId,
+    messageId: assistantMessageId(runId),
   };
 
   // 引用先发：前端可预渲染，边读答案边看出处
@@ -1114,10 +1131,10 @@ export async function* runChat(
   let providerKind = 'openai';
   // 凭据来源：计费据此判断是否收模型费（BYO 由客户自付）
   let credentialLabel = 'platform:unknown';
-  let aborted = false;
-  let failed: { code: string; message: string } | null = null;
+  let failure: ChatFailure | null = null;
 
   try {
+    signal?.throwIfAborted();
     const stream = gateway.stream(
       input.route,
       {
@@ -1129,6 +1146,7 @@ export async function* runChat(
     );
 
     for await (const chunk of stream) {
+      signal?.throwIfAborted();
       model = chunk.model;
       providerKind = chunk.provider;
       credentialLabel = chunk.credentialLabel;
@@ -1142,17 +1160,28 @@ export async function* runChat(
         if (chunk.usage.cachedInputTokens !== undefined) {
           cachedInputTokens = Math.max(cachedInputTokens, chunk.usage.cachedInputTokens);
         }
+      } else if (chunk.type === 'finish' && chunk.reason === 'error') {
+        throw new Error('供应商返回生成失败');
       }
     }
+    // 上游也可能在取消后直接结束迭代，续写终态时需要认出主动取消。
+    signal?.throwIfAborted();
   } catch (error) {
-    aborted = signal?.aborted === true;
-    const message = error instanceof Error ? error.message : String(error);
-    failed = {
-      code: aborted ? 'ABORTED' : 'PROVIDER_ERROR',
-      message: aborted ? '回答已取消' : message,
-    };
-    // 流中断不再重试：已吐出的内容会重复。错误直接告知前端。
-    yield { type: 'error', code: failed.code, message: failed.message };
+    if (signal?.aborted) {
+      failure = { code: 'ABORTED', message: '回答已取消' };
+    } else {
+      // 供应商的原始错误可能回显请求数据，日志只记录定位失败所需的类别和状态码。
+      logger.warn(
+        {
+          runId,
+          provider: error instanceof ProviderError ? error.provider : providerKind,
+          ...(error instanceof ProviderError ? { kind: error.kind, status: error.statusCode } : {}),
+        },
+        '问答供应商调用失败',
+      );
+      failure = { code: 'PROVIDER_ERROR', message: '模型服务未能完成回答，请稍后重试' };
+    }
+    yield { type: 'error', ...failure };
   }
 
   const usageEstimate = estimateMissingUsage({
@@ -1161,7 +1190,7 @@ export async function* runChat(
     inputTokens,
     outputTokens,
     runId,
-    aborted: aborted || failed !== null,
+    aborted: failure?.code === 'ABORTED',
   });
   inputTokens = usageEstimate.inputTokens;
   outputTokens = usageEstimate.outputTokens;
@@ -1179,14 +1208,14 @@ export async function* runChat(
     providerKind,
     credentialLabel,
     startedAt,
-    aborted: aborted || failed !== null,
+    failure,
   });
 
   if (inputTokens > 0 || outputTokens > 0) {
     yield { type: 'usage', inputTokens, outputTokens };
   }
 
-  if (!failed) {
+  if (!failure) {
     yield { type: 'done' };
   }
 }

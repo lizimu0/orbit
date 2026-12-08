@@ -3,7 +3,7 @@ import type {
   Project as ContractProject,
   SseEvent as ContractSseEvent,
 } from '@orbit/contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expectTypeOf, it } from 'vitest';
 import type { KnowledgeBase, Project, SseEvent } from './types.js';
 
 /**
@@ -15,38 +15,20 @@ import type { KnowledgeBase, Project, SseEvent } from './types.js';
  *   `SseEvent` 在 SDK 内**本地定义**（不从 contracts re-export）。
  *
  *   代价是：contracts 新增字段时，SDK 的类型不会自动跟上。
- *   这个测试用**双向可赋值**断言把两者钉在一起 —— 任何一边改了结构，
- *   tsc 都会在这里报错。
- *
- *   为什么不用 `expect(x).toEqual(y)` 那种运行时断言：
- *   类型在编译后完全擦除，运行时无从比较。这里靠类型系统本身。
+ *   类型相等断言也会检查可选字段。双向可赋值无法检测遗漏的可选字段，
+ *   强制类型转换会让检查失效。
  */
 
 describe('SDK 类型与 contracts 结构一致', () => {
-  it('Project 双向兼容', () => {
-    // 双向可赋值 = 结构完全相同（多一个字段或少一个字段都会失败）
-    expectTypeEqual<Project, ContractProject>();
+  it('Project 与契约同形', () => {
+    expectTypeOf<Project>().toEqualTypeOf<ContractProject>();
   });
 
-  it('KnowledgeBase 双向兼容', () => {
-    expectTypeEqual<KnowledgeBase, ContractKnowledgeBase>();
+  it('KnowledgeBase 与契约同形', () => {
+    expectTypeOf<KnowledgeBase>().toEqualTypeOf<ContractKnowledgeBase>();
   });
 
-  it('SseEvent 双向兼容', () => {
-    expectTypeEqual<SseEvent, ContractSseEvent>();
+  it('SseEvent 与契约同形', () => {
+    expectTypeOf<SseEvent>().toEqualTypeOf<ContractSseEvent>();
   });
 });
-
-/**
- * 编译期断言：两个类型互相可赋值。
- *
- * 若 A 比 B 多字段，`b = a` 会失败；若 B 比 A 多字段，`a = b` 会失败。
- * 两侧都通过才说明结构一致（含可选字段与 null 性）。
- */
-function expectTypeEqual<A, B>(): void {
-  // 这两个赋值在编译期校验，运行时是空操作
-  const checkOneWay = (_value: A): B => _value as unknown as B;
-  const checkOtherWay = (_value: B): A => _value as unknown as A;
-  expect(typeof checkOneWay).toBe('function');
-  expect(typeof checkOtherWay).toBe('function');
-}

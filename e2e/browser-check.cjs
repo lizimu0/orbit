@@ -63,17 +63,22 @@ function record(name, pass, detail = '') {
 /** 启动 Next 生产服务 */
 async function startServer() {
   const cwd = path.join(__dirname, '..', 'apps', 'web');
-  const proc = spawn('npx', ['next', 'start', '--port', String(PORT)], {
-    cwd,
-    shell: true,
-    // 不能 pipe：Windows 沙箱下会 EPERM。用 ignore 让输出走父进程
-    stdio: ['ignore', 'ignore', 'ignore'],
-    env: { ...process.env, NODE_ENV: 'production', PORT: String(PORT) },
-  });
+  const nextBin = require.resolve('next/dist/bin/next', { paths: [cwd] });
+  const proc = spawn(
+    process.execPath,
+    [nextBin, 'start', '--hostname', '127.0.0.1', '--port', String(PORT)],
+    {
+      cwd,
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'inherit'],
+      env: { ...process.env, NODE_ENV: 'production', PORT: String(PORT) },
+    },
+  );
 
   // 轮询等待就绪
   for (let i = 0; i < 40; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 500));
+    if (proc.exitCode !== null) throw new Error(`Next 在就绪前退出（${proc.exitCode}）`);
     try {
       const response = await fetch(BASE, { signal: AbortSignal.timeout(2000) });
       if (response.status < 500) return proc;
@@ -110,6 +115,10 @@ async function checkPage(browser, target) {
   });
 
   try {
+    if (target.heading) {
+      // 离线验证控制台的页面与错误态。只提供工作区提示，测试不持有任何访问凭证。
+      await context.addCookies([{ name: 'orbit_tid', value: 'e2e-offline', url: BASE }]);
+    }
     const response = await page.goto(`${BASE}${target.path}`, {
       waitUntil: 'networkidle',
       timeout: 20_000,
@@ -117,7 +126,12 @@ async function checkPage(browser, target) {
 
     const status = response?.status() ?? 0;
     const body = await page.textContent('body');
-    const hasExpected = target.expect.test(body ?? '');
+    // 跟随 307 后登录页也会返回 200，须同时确认最终路径和目标页自身的内容。
+    const pathname = new URL(page.url()).pathname;
+    const atTarget = pathname === new URL(target.path, BASE).pathname;
+    const hasExpected = target.heading
+      ? await page.getByRole('heading', { level: 1, name: target.heading, exact: true }).isVisible()
+      : target.expect.test(body ?? '');
 
     // 关键：不能是白屏。Next 的默认错误页会有 "Application error"
     const isWhiteScreen = !body || body.trim().length < 20;
@@ -125,8 +139,8 @@ async function checkPage(browser, target) {
 
     record(
       `${target.name} 渲染`,
-      status === 200 && hasExpected && !isWhiteScreen && !hasAppError,
-      `status=${status}${isWhiteScreen ? ' 白屏' : ''}${hasAppError ? ' 运行时错误页' : ''}`,
+      status === 200 && atTarget && hasExpected && !isWhiteScreen && !hasAppError,
+      `status=${status} path=${pathname}${hasExpected ? '' : ' 缺少目标页内容'}${isWhiteScreen ? ' 白屏' : ''}${hasAppError ? ' 运行时错误页' : ''}`,
     );
 
     /**
@@ -252,33 +266,30 @@ async function main() {
   const server = await startServer();
   console.log(`服务已就绪: ${BASE}\n`);
 
-  const browser = await chromium.launch({
-    // CHROME_PATH：CI 里由 setup-chrome 提供。
-    // 本地开发用 channel:'chrome'（系统安装的 Chrome）。
-    // 两者都没有时 Playwright 会报错，提示清晰可查。
-    ...(process.env.CHROME_PATH
-      ? { executablePath: process.env.CHROME_PATH }
-      : { channel: 'chrome' }),
-    headless: true,
-  });
-
+  let browser;
   try {
+    browser = await chromium.launch({
+      ...(process.env.CHROME_PATH
+        ? { executablePath: process.env.CHROME_PATH }
+        : { channel: 'chrome' }),
+      headless: true,
+    });
     // -----------------------------------------------------------------------
     // 页面清单：路径 + 期望出现的文案/元素
     // -----------------------------------------------------------------------
     const pages = [
       { path: '/login', expect: /登录|邮箱/, name: '登录页' },
       { path: '/register', expect: /注册|创建/, name: '注册页' },
-      { path: '/dashboard', expect: /./, name: '概览页' },
-      { path: '/playground', expect: /./, name: '对话页' },
-      { path: '/projects', expect: /./, name: '项目页' },
-      { path: '/knowledge', expect: /./, name: '知识库页' },
-      { path: '/agents', expect: /./, name: 'Agent 页' },
-      { path: '/runs', expect: /./, name: '运行记录页' },
-      { path: '/usage', expect: /./, name: '用量页' },
-      { path: '/billing', expect: /./, name: '账单页' },
-      { path: '/audit', expect: /./, name: '审计页' },
-      { path: '/settings', expect: /./, name: '设置页' },
+      { path: '/dashboard', heading: '工作空间概览', name: '概览页' },
+      { path: '/playground', heading: '对话调试台', name: '对话页' },
+      { path: '/projects', heading: '项目管理', name: '项目页' },
+      { path: '/knowledge', heading: '知识库', name: '知识库页' },
+      { path: '/agents', heading: 'Agent 编排', name: 'Agent 页' },
+      { path: '/runs', heading: '运行记录', name: '运行记录页' },
+      { path: '/usage', heading: '用量分析', name: '用量页' },
+      { path: '/billing', heading: '账单管理', name: '账单页' },
+      { path: '/audit', heading: '审计日志', name: '审计页' },
+      { path: '/settings', heading: '工作区设置', name: '设置页' },
       /**
        * `?token=invalid` 是**故意**的无效凭据：
        * 页面会调 `previewInvitation`，后端 schema 校验格式 → 422，
@@ -291,7 +302,7 @@ async function main() {
        */
       {
         path: '/accept-invite?token=invalid',
-        expect: /./,
+        expect: /邀请/,
         name: '接受邀请页',
         allowConsole: [/status of 422/, /invitations\/preview/],
       },
@@ -316,16 +327,10 @@ async function main() {
     // -----------------------------------------------------------------------
     await checkMobileLayout(browser);
   } finally {
-    await browser.close();
-    server.kill();
-    // ⚠️ taskkill 只在 Windows 存在；且 spawn 的 ENOENT 是异步 'error' 事件，
-    // try/catch 根本挡不住 —— Linux CI 上 32/32 全过后仍因此崩溃 exit 1。
-    // 必须限定平台，并显式吞掉 error 事件。
-    if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(server.pid), '/f', '/t'], { stdio: 'ignore' }).on(
-        'error',
-        () => {},
-      );
+    try {
+      await browser?.close();
+    } finally {
+      server.kill();
     }
   }
 

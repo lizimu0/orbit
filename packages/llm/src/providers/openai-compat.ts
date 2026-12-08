@@ -21,7 +21,7 @@ import {
   type StreamChunk,
   type ToolCall,
 } from '../types.js';
-import { findSseBoundary, flushSseRemainder } from './sse.js';
+import { readSseFrames } from './sse.js';
 
 export interface OpenAiCompatConfig {
   kind: ProviderKind;
@@ -83,6 +83,8 @@ function normalizeFinishReason(
       return 'tool_calls';
     case 'content_filter':
       return 'content_filter';
+    case 'error':
+      return 'error';
     default:
       return 'stop';
   }
@@ -404,21 +406,15 @@ export class OpenAiCompatProvider implements Provider {
       throw mapHttpError(response.status, text, this.kind);
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
     const pendingToolCalls = new Map<number, { id: string; name: string; args: string }>();
+    let receivedFinish = false;
 
-    /**
-     * 解析一帧 SSE 文本，返回要发出的增量（可能为空）。
-     *
-     * 抽成函数是为了让**主循环**与**EOF 残留帧**共用同一套逻辑。
-     */
-    const parseFrame = function* (rawEvent: string): Generator<StreamChunk> {
+    for await (const rawEvent of readSseFrames(response.body, composed)) {
       for (const line of rawEvent.split(/\r?\n/)) {
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
-        if (!data || data === '[DONE]') continue;
+        if (data === '[DONE]') return;
+        if (!data) continue;
 
         let chunk: OpenAiChunk;
         try {
@@ -427,50 +423,20 @@ export class OpenAiCompatProvider implements Provider {
           continue;
         }
 
-        yield* processOpenAiChunk(chunk, pendingToolCalls);
-      }
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        /**
-         * ⚠️ 分隔符可能是 `\n\n` 也可能是 `\r\n\r\n`（P1-9）。
-         *
-         * Azure API Management / AWS ALB / Cloudflare / FastAPI 的
-         * StreamingResponse 常把行尾改成 CRLF。
-         * 只找 `\n\n` 会一直缓冲到 EOF，然后**静默丢弃全部内容** ——
-         * 客户端看到空回答，状态码却是 200，日志里没有任何错误。
-         *
-         * 这是最难排查的一类故障，所以统一用 findSseBoundary 处理。
-         */
-        let boundary = findSseBoundary(buffer);
-        while (boundary) {
-          const rawEvent = buffer.slice(0, boundary.index);
-          buffer = buffer.slice(boundary.index + boundary.length);
-          boundary = findSseBoundary(buffer);
-
-          yield* parseFrame(rawEvent);
+        // finish_reason 后可能还有独立的 usage 帧，继续读取至 [DONE] 或自然 EOF。
+        for (const emitted of processOpenAiChunk(chunk, pendingToolCalls)) {
+          if (emitted.type === 'finish') receivedFinish = true;
+          yield emitted;
         }
       }
-
-      /**
-       * ⚠️ EOF 时必须处理残留缓冲区。
-       *
-       * 有些代理不补最后一帧的空行，分隔符永远等不到 ——
-       * 剩余内容（往往含 finish_reason / usage）会被静默丢弃。
-       */
-      const remainder = flushSseRemainder(buffer);
-      if (remainder) {
-        yield* parseFrame(remainder);
-      }
-      buffer = '';
-    } finally {
-      // 提前退出（调用方 break）时释放流，否则服务端会继续生成并计费
-      await reader.cancel().catch(() => undefined);
+    }
+    if (!receivedFinish) {
+      throw new ProviderError({
+        message: '上游响应提前结束，缺少 finish_reason 或 [DONE]',
+        kind: 'network',
+        provider: this.kind,
+        retryable: true,
+      });
     }
   }
 

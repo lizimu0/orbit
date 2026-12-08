@@ -8,12 +8,12 @@ import {
   recordUsage,
   withTenant,
 } from '@orbit/db';
-import { createGateway, type LlmGateway } from '@orbit/llm';
+import { createGateway, type LlmGateway, type ProviderKind } from '@orbit/llm';
 import { createStorage, type ObjectStorage } from '@orbit/storage';
 import type { Job } from 'bullmq';
 import { logger } from '../logger.js';
 import { getQueue } from '../queues.js';
-import { prepareChunks } from './ingest-pipeline.js';
+import { assertEmbeddingDimensions, prepareChunks } from './ingest-pipeline.js';
 
 /**
  * 文档入库流水线。
@@ -35,7 +35,7 @@ import { prepareChunks } from './ingest-pipeline.js';
  *   有意让它在缺少上游配置时**明确失败**（document.status=FAILED + 可读原因），
  *   而不是静默产出空索引——后者会让用户以为入库成功，实际检索永远为空。
  *
- * 幂等性：重复执行先删旧 chunk 再写，保证「重新处理」不会产生重复数据。
+ * 幂等性：已提交 READY 的任务可安全重投。重试时在同一事务内替换 chunks。
  */
 
 export interface DocumentIngestJob {
@@ -98,6 +98,14 @@ function getGateway(): LlmGateway {
   return gateway;
 }
 
+function enqueueDelivery(tenantId: string, deliveryId: string): Promise<Job> {
+  return getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
+    'deliver',
+    { deliveryId, tenantId },
+    { jobId: `wh_${deliveryId}` },
+  );
+}
+
 export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Promise<void> {
   const { documentId, tenantId } = job.data;
   const log = logger.child({ jobId: job.id, documentId, tenantId });
@@ -118,12 +126,14 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
   let chunkCountForLog = 0;
   let totalTokensForLog = 0;
 
-  // 1) 标记处理中（放在 withTenant 里，RLS 才会放行）
+  // BullMQ 可能在提交 READY 后、确认任务前重投。只认领仍需处理的文档，避免再次付费嵌入。
   const document = await withTenant(tenantId, async (tx) => {
-    await tx.document.update({
-      where: { id: documentId },
+    const claimed = await tx.document.updateMany({
+      where: { id: documentId, tenantId, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } },
       data: { status: 'PROCESSING', errorMessage: null },
     });
+    if (claimed.count === 0) return null;
+
     return tx.document.findFirst({
       where: { id: documentId, tenantId },
       select: {
@@ -149,7 +159,21 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
   });
 
   if (!document) {
-    log.warn('文档不存在或不属于该租户，跳过');
+    // 上一次执行可能在 READY 提交之后、Redis 入队之前中断。用原投递 ID 补投，保留接收方幂等键。
+    const outstanding = await withTenant(tenantId, (tx) =>
+      tx.webhookDelivery.findMany({
+        where: {
+          tenantId,
+          event: 'document.indexed',
+          status: 'PENDING',
+          attempts: 0,
+          payload: { path: ['idempotencyKey'], equals: `document:${documentId}:indexed` },
+        },
+        select: { id: true },
+      }),
+    );
+    await Promise.all(outstanding.map(({ id }) => enqueueDelivery(tenantId, id)));
+    log.info({ deliveries: outstanding.length }, '没有需要入库的文档，已检查待投递事件');
     return;
   }
 
@@ -184,7 +208,6 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
     );
 
     // 4) 批量嵌入
-    // TODO(M1-2): 下面是「有凭据时可直接跑通」的写法，缺凭据会抛错并被外层捕获成 FAILED。
     const embeddings: number[][] = [];
     let embeddingTokens = 0;
     /**
@@ -201,54 +224,42 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
      *   实际调 SiliconFlow 的模型，账单按 openai 的价格算。
      */
     let actualEmbeddingModel: string | null = null;
+    let actualEmbeddingProvider: ProviderKind | null = null;
     for (let i = 0; i < chunks.length; i += EMBED_BATCH_SIZE) {
       const batch = chunks.slice(i, i + EMBED_BATCH_SIZE);
       const result = await getGateway().embed(
         'embed',
         batch.map((chunk) => chunk.content),
         // 显式要求 1536 维：平台向量列固定 vector(1536)（ADR-013）。
-        // 支持降维的模型会按此返回；不支持的模型会忽略该参数，
-        // 由下方的两层校验拦住并给出清晰错误。
         { dimensions: PLATFORM_EMBEDDING_DIMENSIONS },
       );
+      if (result.embeddings.length !== batch.length) {
+        throw new Error(
+          `嵌入数量不匹配：第 ${i / EMBED_BATCH_SIZE + 1} 批期望 ${batch.length} 个，收到 ${result.embeddings.length} 个`,
+        );
+      }
+      // 在请求下一批之前校验每条向量，避免拖到写库才发现某条向量无效。
+      assertEmbeddingDimensions({
+        vectors: result.embeddings,
+        knowledgeBaseDimensions: document.knowledgeBase.dimensions,
+        platformDimensions: PLATFORM_EMBEDDING_DIMENSIONS,
+        fileName: `${document.name}（第 ${i / EMBED_BATCH_SIZE + 1} 批）`,
+      });
+      // 不同模型即使都返回 1536 维也可能使用不同的向量空间，混在一份索引里会破坏相似度排序。
+      if (
+        actualEmbeddingModel !== null &&
+        (actualEmbeddingModel !== result.model || actualEmbeddingProvider !== result.provider)
+      ) {
+        throw new Error(
+          `嵌入模型在批次间发生变化（${actualEmbeddingProvider}:${actualEmbeddingModel} → ${result.provider}:${result.model}），请使用固定的嵌入路由重新入库。`,
+        );
+      }
+      actualEmbeddingModel = result.model;
+      actualEmbeddingProvider = result.provider;
       embeddings.push(...result.embeddings);
       // 累积嵌入用量：必须按批次累加，只记最后一批会漏掉绝大部分成本
       embeddingTokens += result.usage.inputTokens;
-      // 记录实际模型（各批次相同，取最后一次即可）
-      if (result.model) actualEmbeddingModel = result.model;
       log.debug({ batch: i / EMBED_BATCH_SIZE, size: batch.length }, '嵌入批次完成');
-    }
-
-    if (embeddings.length !== chunks.length) {
-      throw new Error(`嵌入数量不匹配：chunks=${chunks.length}, embeddings=${embeddings.length}`);
-    }
-
-    // 维度校验分两层，缺一不可：
-    //
-    //   1) KB 配置 vs 模型返回 —— 说明配置写错了；
-    //   2) **模型返回 vs 数据库列** —— 这一层原先漏了，是会直接崩掉的那层。
-    //
-    // 为什么第 2 层必须在应用层做：PostgreSQL 在列的 typmod 强制转换阶段就会
-    // 报 "expected 1536 dimensions, not 3"，这早于任何 BEFORE INSERT 触发器，
-    // 所以数据库侧没法给出可读提示（见 sql/06_embedding_dimension_guard.sql）。
-    const expectedDims = document.knowledgeBase.dimensions;
-    const actualDims = embeddings[0]?.length ?? 0;
-
-    if (expectedDims !== actualDims) {
-      throw new Error(
-        `向量维度不匹配：知识库配置 ${expectedDims} 维，模型返回 ${actualDims} 维。` +
-          '请在知识库设置里对齐 embedding 模型，或使用 dimensions 参数降维。',
-      );
-    }
-
-    // 平台统一的列维度。与 packages/db/prisma/schema.prisma 的 vector(1536)
-    // 以及 sql/06_embedding_dimension_guard.sql 的 app.embedding_dimensions() 必须一致。
-    if (actualDims !== PLATFORM_EMBEDDING_DIMENSIONS) {
-      throw new Error(
-        `向量维度与平台不兼容：模型返回 ${actualDims} 维，但数据库仅支持 ${PLATFORM_EMBEDDING_DIMENSIONS} 维。` +
-          `请改用支持 dimensions 参数降维到 ${PLATFORM_EMBEDDING_DIMENSIONS} 的模型，` +
-          '或换用原生 1536 维的嵌入模型（如 text-embedding-3-small）。',
-      );
     }
 
     // 5) 事务内替换 chunks（先删后写 = 幂等）
@@ -259,6 +270,20 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
     const innerPending = await withTenant<PendingDeliveryIds>(
       tenantId,
       async (tx) => {
+        // 先更新文档以持有行锁。已提交的索引不会被重叠的旧任务覆盖，写 chunk 失败也会回滚状态。
+        const committed = await tx.document.updateMany({
+          where: { id: documentId, tenantId, status: { in: ['PROCESSING', 'FAILED'] } },
+          data: {
+            status: 'READY',
+            indexedAt: new Date(),
+            tokenCount: totalTokens,
+            pageCount: prepared.pageCount,
+            metadata: prepared.documentMetadata as never,
+            errorMessage: null,
+          },
+        });
+        if (committed.count === 0) return EMPTY_PENDING_DELIVERIES;
+
         await tx.documentChunk.deleteMany({ where: { documentId, tenantId } });
 
         // 注意：embedding 是 Unsupported("vector") 列，Prisma Client 无法直接写，
@@ -274,13 +299,11 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
           for (let i = start; i < end; i++) {
             const chunk = chunks[i];
             const vector = embeddings[i];
-            // 与原来一致：缺嵌入的 chunk 跳过（上游已保证数量一致，这里是防御）
-            if (!chunk || !vector) continue;
+            if (!chunk || !vector) throw new Error(`文档第 ${i + 1} 个片段缺少向量`);
             rows.push(
               Prisma.sql`(${chunk.ordinal}::int, ${chunk.content}, ${chunk.tokenCount}::int, ${JSON.stringify(chunk.metadata)}::jsonb, ${`[${vector.join(',')}]`}::vector)`,
             );
           }
-          if (rows.length === 0) continue;
           await tx.$executeRaw`
             INSERT INTO document_chunks
               (id, tenant_id, project_id, knowledge_base_id, document_id, ordinal,
@@ -293,26 +316,13 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             FROM documents d
             CROSS JOIN (VALUES ${Prisma.join(rows)})
               AS v(ordinal, content, token_count, metadata, embedding)
-            WHERE d.id = ${documentId}
+            WHERE d.id = ${documentId} AND d.tenant_id = ${tenantId}
           `;
         }
 
-        await tx.document.update({
-          where: { id: documentId },
-          data: {
-            status: 'READY',
-            indexedAt: new Date(),
-            tokenCount: totalTokens,
-            // PDF 才有页数；其他格式为 null。之前这里写死 null，白丢了信息
-            pageCount: prepared.pageCount,
-            metadata: prepared.documentMetadata as never,
-            errorMessage: null,
-          },
-        });
-
         // 嵌入成本：此前完全没有记录（白丢成本）。
         // 与 chunks 写入同事务：chunks 成功但计费没写 = 成本永久丢失。
-        if (embeddingTokens > 0) {
+        if (embeddingTokens > 0 && actualEmbeddingProvider !== null) {
           await recordUsage(tx, {
             tenantId,
             projectId: document.knowledgeBase.projectId,
@@ -321,7 +331,11 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
             // 用**实际调用的模型**计费，不是知识库声明的模型（见上方说明）。
             // 网关没回模型名时回落到声明值，至少比完全不记好。
             model: actualEmbeddingModel ?? document.knowledgeBase.embeddingModel,
-            provider: 'openai',
+            // openai-embed 是专用连接名，数据库中它沿用 OPENAI 价目。其余路由按各自的价格枚举查找。
+            provider:
+              actualEmbeddingProvider === 'openai-embed'
+                ? 'openai'
+                : actualEmbeddingProvider.replaceAll('-', '_'),
             idempotencyKey: `document:${documentId}:embedding`,
           });
         }
@@ -373,11 +387,7 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
 
   // 到这里的文档已经是 READY：后续通知失败不影响它
   const indexedEnqueue = await pending.enqueueAll((deliveryId) =>
-    getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
-      'deliver',
-      { deliveryId, tenantId },
-      { jobId: `wh_${deliveryId}` },
-    ),
+    enqueueDelivery(tenantId, deliveryId),
   );
   for (const item of indexedEnqueue.failed) {
     log.warn(
@@ -400,11 +410,12 @@ export async function documentIngestProcessor(job: Job<DocumentIngestJob>): Prom
 
 async function markFailed(tenantId: string, documentId: string, message: string): Promise<void> {
   const pending = await withTenant<PendingDeliveryIds>(tenantId, async (tx) => {
-    const updated = await tx.document.update({
-      where: { id: documentId },
+    const [updated] = await tx.document.updateManyAndReturn({
+      where: { id: documentId, tenantId, status: 'PROCESSING' },
       data: { status: 'FAILED', errorMessage: message.slice(0, 1000) },
       select: { name: true, knowledgeBaseId: true },
     });
+    if (!updated) return EMPTY_PENDING_DELIVERIES;
 
     return (
       await broadcastEvent(tx, tenantId, {
@@ -427,11 +438,7 @@ async function markFailed(tenantId: string, documentId: string, message: string)
 
   // 失败事件同样要在提交后入队；这里即便文件已失败，通知也要发出去
   const failedEnqueue = await pending.enqueueAll((deliveryId) =>
-    getQueue(QUEUE_NAMES.WEBHOOK_DELIVER).add(
-      'deliver',
-      { deliveryId, tenantId },
-      { jobId: `wh_${deliveryId}` },
-    ),
+    enqueueDelivery(tenantId, deliveryId),
   );
   for (const item of failedEnqueue.failed) {
     logger.warn(

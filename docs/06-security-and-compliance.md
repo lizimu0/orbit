@@ -6,18 +6,18 @@
 
 ## 1. 威胁模型
 
-| 威胁                  | 攻击者              | 后果                          | 主要控制                                 |
-| --------------------- | ------------------- | ----------------------------- | ---------------------------------------- |
-| T1 跨租户越权读数据   | 恶意租户 / 越权员工 | 数据泄露（最严重）            | RLS + Repository 强制过滤 + 越权返回 404 |
-| T2 窃取 API Key       | 外部攻击者          | 冒用身份刷额度                | 只存哈希 + 前缀可见 + 可吊销 + 限流      |
-| T3 窃取 refresh token | XSS / 中间人        | 长期冒用                      | httpOnly + 轮换 + 重放检测 + 全族撤销    |
-| T4 数据库泄露         | 拖库                | 明文 BYO 密钥泄露             | 信封加密 + AAD 绑定                      |
-| T5 SSRF（工具调用）   | 恶意 Agent 配置     | 访问内网 / 云元数据           | 域名白名单 + 禁止私网 IP + 禁重定向      |
-| T6 提示词注入         | 文档内容 / 用户输入 | 越权调用工具 / 泄露系统提示词 | 工具白名单 + 输出过滤 + 权限最小化       |
-| T7 成本滥用           | 恶意用户            | 直接经济损失                  | 配额 + 限流 + 预算上限 + 异常告警        |
-| T8 暴力破解           | 撞库脚本            | 账号被盗                      | argon2id + 限流 + 统一错误文案           |
-| T9 审计缺失           | 内部人员            | 无法追责                      | append-only 审计 + 触发器禁改            |
-| T10 依赖供应链        | 恶意 npm 包         | 代码执行                      | lockfile + 构建脚本白名单 + 定期审计     |
+| 威胁                  | 攻击者              | 后果                          | 主要控制                                         |
+| --------------------- | ------------------- | ----------------------------- | ------------------------------------------------ |
+| T1 跨租户越权读数据   | 恶意租户 / 越权员工 | 数据泄露（最严重）            | RLS + Repository 强制过滤 + 越权返回 404         |
+| T2 窃取 API Key       | 外部攻击者          | 冒用身份刷额度                | 只存哈希 + 前缀可见 + 可吊销 + 限流              |
+| T3 窃取 refresh token | XSS / 中间人        | 长期冒用                      | httpOnly + 轮换 + 重放检测 + 全族撤销            |
+| T4 数据库泄露         | 拖库                | 明文 BYO 密钥泄露             | 信封加密 + AAD 绑定                              |
+| T5 SSRF（工具调用）   | 恶意 Agent 配置     | 访问内网 / 云元数据           | 解析后校验 IP + 连接钉死在该 IP + 重定向逐跳复验 |
+| T6 提示词注入         | 文档内容 / 用户输入 | 越权调用工具 / 泄露系统提示词 | 工具白名单 + 输出过滤 + 权限最小化               |
+| T7 成本滥用           | 恶意用户            | 直接经济损失                  | 配额 + 限流 + 预算上限 + 异常告警                |
+| T8 暴力破解           | 撞库脚本            | 账号被盗                      | argon2id + 限流 + 统一错误文案                   |
+| T9 审计缺失           | 内部人员            | 无法追责                      | append-only 审计 + 触发器禁改                    |
+| T10 依赖供应链        | 恶意 npm 包         | 代码执行                      | lockfile + 构建脚本白名单 + 定期审计             |
 
 ---
 
@@ -52,19 +52,32 @@ if (!project) throw new NotFoundError(); // 不区分「不存在」与「不属
 
 返回 403 等于告诉攻击者「这个 id 存在，只是不属于你」，可用来枚举有效 id。
 
-### 唯一的合法 bypass
+### 合法的 bypass 以代码白名单为准
 
-全仓库只有 **2 处** 允许 `withBypass()`：
+`withBypass()` 会关掉 RLS。登记表是
+`packages/contracts/src/invariants/bypass-allowlist.ts` 里的 `BYPASS_ALLOWLIST`。
+未登记的文件里出现调用，`pnpm check:invariants` 失败。
+只在本文补一行、不改数组，挡不住新调用。
 
-1. **登录时列举用户所属租户**（`apps/api/src/lib/identity.ts`）—— 此刻还没有租户上下文，
-   不绕过就永远查不到自己的 membership，形成死锁。控制：查询强制带 `userId = 当前认证用户`，只读。
-2. **跨租户用量汇总**（`apps/worker/src/processors/usage-rollup.ts`）—— 「为所有租户汇总」天然没有单一上下文。
-
-**代码审查规则**：任何 PR 新增 `withBypass` 调用都必须在这里登记理由，否则拒绝。
+| 文件                                                | 为什么可以关 RLS                                                                       |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `apps/api/src/lib/identity.ts`                      | 登录前按当前 userId 列自己的 membership，只读                                          |
+| `apps/api/src/middleware/auth.ts`                   | 按密钥哈希反查 API Key，此时还没有租户                                                 |
+| `apps/api/src/modules/auth/routes.ts`               | 登录失败写入 `platform_audit_logs`（该表只允许 bypass 插入）                           |
+| `apps/api/src/modules/auth/service.ts`              | 注册时创建用户、租户、成员和订阅                                                       |
+| `apps/api/src/modules/members/invitation-routes.ts` | 按邀请 token 哈希读取                                                                  |
+| `apps/api/src/modules/tenants/routes.ts`            | 检查全局 slug，并为当前用户创建新租户                                                  |
+| `apps/api/src/modules/admin/routes.ts`              | 跨租户读写。每个路由都挂 `platformAdminGuards`：每次查库、拒绝 API Key、拒绝租户上下文 |
+| `apps/worker/src/processors/usage-rollup.ts`        | 为所有租户汇总用量                                                                     |
+| `packages/db/src/billing-invoice.ts`                | 跨租户出账                                                                             |
+| `packages/db/src/subscription-lifecycle.ts`         | 试用到期降级                                                                           |
+| `packages/db/src/retention.ts`                      | 按保留期删除过期文档和会话                                                             |
+| `packages/db/src/usage-pricing.ts`                  | `model_prices` 是全局表；调用方没带事务时在这里读价                                    |
+| `packages/db/src/seed.ts`                           | 种子数据，不在请求路径上                                                               |
 
 **更好但未实现的方案**（TODO M2）：给 `memberships` 加一条辅助策略
 `USING (user_id = current_setting('app.current_user_id', true))`，
-这样连 bypass 都不需要。已在代码里标注。
+这样登录列举成员可以不再 bypass。落地后从白名单删掉对应文件。
 
 ---
 
@@ -132,17 +145,18 @@ Agent 可以配置 HTTP 工具。如果允许任意 URL，攻击者可以让模�
 - `http://10.0.0.5/admin`（内网服务）
 - `http://localhost:6379`（本机 Redis）
 
-**控制清单**（M3 实现时必须全部落地）：
+**当前实现**（`apps/worker/src/processors/ssrf-guard.ts` 负责判定，拨号在调用方）：
 
-1. **协议白名单**：只允许 `https`（开发可 `http`）
-2. **域名白名单**：租户配置允许访问的域名列表
-3. **DNS 解析后校验 IP**：解析结果落在私网段（`10/8`、`172.16/12`、`192.168/16`、`127/8`、`169.254/16`、`::1`、`fc00::/7`）一律拒绝
-4. **禁止重定向**：`redirect: 'manual'`，否则白名单可被 302 绕过
-5. **限制响应大小**：防止大文件耗尽内存（比如 1GB 的日志）
-6. **超时**：连接 5s，总时长 30s
+1. **协议白名单**：只允许 `https`（开发可 `http`，仍要过 IP 检查）
+2. **域名白名单是可选的**：工具配置了 `allowedHosts` 才限制主机。不填时，公网地址默认放行
+3. **DNS 解析后校验 IP**：解析结果落在私网段（`10/8`、`172.16/12`、`192.168/16`、`127/8`、`169.254/16`、`::1`、`fc00::/7`，以及 CGNAT、组播、保留段、IPv4-mapped IPv6）一律拒绝
+4. **重定向逐跳复验**：`redirect: 'manual'`，每一跳再跑同一套检查。重定向**不**沿用 `allowPrivateNetwork`
+5. **连接钉在已校验的 IP**：`http-tool.ts` 的 `pinnedLookup`、`webhook-deliver.ts` 的自定义 `lookup`。判定和拨号必须是同一组地址
+6. **限制响应大小**：HTTP 工具响应体上限 1MB
+7. **超时**：工具自身的 `timeoutMs`
 
-> ⚠️ 第 3 条必须用**解析后的 IP** 判断，而不是主机名。DNS rebinding 攻击就是先解析到公网 IP 通过校验，
-> 再解析到内网 IP 发起请求。
+> 若新调用方只调用 `vetUrl` 再 `fetch(原 URL)`，DNS 会再解析一次，rebinding 仍然成立。
+> 这个缺口在调用方，不在「两次解析间隔很短」。
 
 ---
 
@@ -198,25 +212,25 @@ CREATE TRIGGER audit_logs_append_only
 
 ## 9. 合规要点
 
-| 要求                      | 实现                                              |
-| ------------------------- | ------------------------------------------------- |
-| 数据导出（GDPR 第 20 条） | `GET /v1/tenants/export` 生成 JSON 打包下载（M5） |
-| 数据删除（被遗忘权）      | 租户软删 → 30 天后物理清理；提供立即删除选项      |
-| 数据驻留                  | 多区域部署，租户级路由（M5）                      |
-| 审计可导出                | 审计日志 CSV / JSON 导出（M5）                    |
-| 加密传输                  | 全站 TLS 1.2+，HSTS                               |
-| 加密存储                  | BYO 密钥信封加密；磁盘加密由云厂商负责            |
-| 访问控制                  | 角色制（OWNER/ADMIN/MEMBER/VIEWER）+ 审计         |
+| 要求                      | 现状                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------ |
+| 数据导出（GDPR 第 20 条） | **未实现**。没有 `GET /v1/tenants/export`                                            |
+| 数据删除（被遗忘权）      | **未实现**整租户删除。现有的是按 `retentionDays` 删除过期文档和会话，且没有提前通知  |
+| 数据驻留                  | **未实现**。没有多区域路由                                                           |
+| 审计可导出                | 租户审计日志可以导出 CSV（`apps/api/src/modules/audit/routes.ts`）。这不是全量数据包 |
+| 加密传输                  | 应用不终止 TLS。生产要求反向代理做 TLS，见 `docs/08-deployment.md`                   |
+| 加密存储                  | BYO 密钥是 AES-256-GCM，AAD 绑定租户和用途。主密钥目前只有环境变量实现               |
+| 访问控制                  | 四个固定角色（OWNER/ADMIN/MEMBER/VIEWER）+ 审计。没有自定义权限集                    |
 
-**数据保留策略**按套餐配置（`Plan.limits.retentionDays`）：FREE 7 天、PRO 90 天、TEAM 365 天、ENTERPRISE 730 天。
-到期自动清理，清理前 7 天邮件通知。
+**数据保留**按套餐的 `retentionDays` 清理过期文档和会话。用量、账单和审计不删。
+清理前没有邮件或站内通知。
 
 ---
 
 ## 10. 安全清单（上线前逐项确认）
 
 - [ ] 所有租户表都启用了 `FORCE ROW LEVEL SECURITY`
-- [ ] 全仓库 `withBypass` 调用只有 2 处，且都有登记
+- [ ] `withBypass` 只出现在 `BYPASS_ALLOWLIST` 里，且 `pnpm check:invariants` 通过
 - [ ] 密码哈希用 argon2id，参数不低于 m=19456/t=2/p=1
 - [ ] refresh token 轮换 + 重放检测已测试（含整族撤销）
 - [ ] Cookie 全部 httpOnly（除 `orbit_tid`），`orbit_rt` path 限定 `/v1/auth`
@@ -226,7 +240,7 @@ CREATE TRIGGER audit_logs_append_only
 - [ ] 越权访问返回 404 而非 403
 - [ ] 错误响应不含堆栈、SQL、内部路径
 - [ ] 日志脱敏（authorization / cookie / password / token）
-- [ ] 工具调用有 SSRF 防护（含解析后 IP 校验 + 禁重定向）
+- [ ] 工具调用有 SSRF 防护（解析后校验 IP、连接钉在该 IP、重定向逐跳复验）
 - [ ] 审计日志与 usage_events 有 append-only 触发器
 - [ ] 依赖构建脚本白名单已确认
 - [ ] 生产环境 `NODE_ENV=production`，错误不暴露细节

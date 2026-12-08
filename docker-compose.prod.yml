@@ -79,6 +79,7 @@ x-app-env: &app-env
   BILLING_MODE: ${BILLING_MODE:-mock}
   RATE_LIMIT_GLOBAL_PER_MIN: ${RATE_LIMIT_GLOBAL_PER_MIN:-600}
   RATE_LIMIT_AUTH_PER_MIN: ${RATE_LIMIT_AUTH_PER_MIN:-20}
+  TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-0}
   # ── 对象存储（多副本部署的关键配置，见 docs/08 §5.1） ──
   #
   #   api 写入上传文件、worker 读出来解析 —— 两者必须看到**同一份对象**。

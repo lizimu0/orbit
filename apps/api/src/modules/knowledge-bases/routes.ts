@@ -96,7 +96,7 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
           tx.knowledgeBase.findMany({
             where,
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-            take: limit,
+            take: limit + 1,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             select: {
               id: true,
@@ -112,9 +112,9 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
           }),
         ]);
 
-        const last = rows[rows.length - 1];
+        const page = rows.slice(0, limit);
         return {
-          items: rows.map((row) => ({
+          items: page.map((row) => ({
             id: row.id,
             name: row.name,
             description: row.description,
@@ -126,7 +126,7 @@ export const knowledgeBaseRoutes: FastifyPluginAsync = async (app) => {
             chunkCount: row._count.chunks,
             createdAt: row.createdAt.toISOString(),
           })),
-          nextCursor: rows.length === limit && last ? last.id : null,
+          nextCursor: rows.length > limit ? (page.at(-1)?.id ?? null) : null,
           total,
         };
       });

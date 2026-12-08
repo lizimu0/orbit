@@ -84,47 +84,54 @@ async function handleNonStreamChat(params: {
   requestId: string;
 }): Promise<FastifyReply> {
   const { body, context, reply, requestId } = params;
-  const events: SseEvent[] = [];
-  for await (const event of runChat(body, context)) {
-    events.push(event);
-  }
-  const content = events
-    .filter((e): e is { type: 'token'; delta: string } => e.type === 'token')
-    .map((e) => e.delta)
-    .join('');
-  const citationsEvent = events.find(
-    (e): e is Extract<SseEvent, { type: 'citations' }> => e.type === 'citations',
-  );
-  const usageEvent = events.find(
-    (e): e is Extract<SseEvent, { type: 'usage' }> => e.type === 'usage',
-  );
-  const startEvent = events.find(
-    (e): e is Extract<SseEvent, { type: 'start' }> => e.type === 'start',
-  );
-  const errorEvent = events.find(
-    (e): e is Extract<SseEvent, { type: 'error' }> => e.type === 'error',
-  );
+  const deltas: string[] = [];
+  let start: Extract<SseEvent, { type: 'start' }> | undefined;
+  let citations: Extract<SseEvent, { type: 'citations' }>['citations'] = [];
+  let usage = { inputTokens: 0, outputTokens: 0 };
+  let failure: Extract<SseEvent, { type: 'error' }> | undefined;
+  let finished = false;
 
-  if (errorEvent && content.length === 0) {
+  for await (const event of runChat(body, context)) {
+    switch (event.type) {
+      case 'start':
+        start = event;
+        break;
+      case 'token':
+        deltas.push(event.delta);
+        break;
+      case 'citations':
+        citations = event.citations;
+        break;
+      case 'usage':
+        usage = { inputTokens: event.inputTokens, outputTokens: event.outputTokens };
+        break;
+      case 'error':
+        if (event.code !== 'RETRIEVAL_DEGRADED') failure = event;
+        break;
+      case 'done':
+        finished = true;
+        break;
+    }
+  }
+
+  // 非流式接口承诺完整回答，收到部分 token 后中断也要让调用方知道失败。
+  if (failure || !finished || !start?.conversationId) {
     return reply.status(502).send({
       error: {
-        code: errorEvent.code,
-        message: errorEvent.message,
+        code: failure?.code ?? 'INCOMPLETE_RESPONSE',
+        message: failure?.message ?? '模型服务未返回完整回答',
         requestId,
       },
     });
   }
 
   return reply.status(200).send({
-    runId: startEvent?.runId ?? '',
-    conversationId: '',
-    messageId: startEvent?.messageId ?? '',
-    content,
-    citations: citationsEvent?.citations ?? [],
-    usage: {
-      inputTokens: usageEvent?.inputTokens ?? 0,
-      outputTokens: usageEvent?.outputTokens ?? 0,
-    },
+    runId: start.runId,
+    conversationId: start.conversationId,
+    messageId: start.messageId,
+    content: deltas.join(''),
+    citations,
+    usage,
   });
 }
 
@@ -206,6 +213,7 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
         summary: '问答（默认流式 SSE）',
         description:
           '给定 knowledgeBaseIds 时走 RAG：先检索，citations 事件在正文之前下发。\n\n' +
+          'SSE start 和非流式响应提供 conversationId，后续请求可使用该 ID 继续会话。\n' +
           'SSE 事件顺序：start → (citations | error:RETRIEVAL_DEGRADED) → token* → usage? → done\n' +
           '流中断时发 error 事件且不发 done——不会自动重试，避免重复计费。',
         security: [{ bearerAuth: [] }, { cookieAuth: [] }],

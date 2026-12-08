@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { BYPASS_ALLOWLIST } from './invariants/bypass-allowlist.js';
 import {
   ALL_INVARIANTS,
   createRepoReader,
@@ -87,9 +89,7 @@ function violationsOf(
   expect(inv, `找不到不变量：${invariantName}`).toBeDefined();
   if (!inv) return [];
 
-  // 只跑这一条规则，喂给它的源文件是"剥离注释后"的版本
-  const stripped = stripComments(brokenSource, file.endsWith('.sql') ? 'sql' : 'ts');
-  return inv.check(file, stripped).map((v) => ({ ...v, invariant: inv.name, why: inv.why }));
+  return runInvariants([{ ...inv, files: [file] }], { read: () => brokenSource }).violations;
 }
 
 describe('B2. 每条不变量都能抓到植入的违规', () => {
@@ -600,5 +600,105 @@ describe('B2. 每条不变量都能抓到植入的违规', () => {
       ok,
     );
     expect(v.length).toBe(0);
+  });
+
+  it('未登记文件里的 withBypass( → 报', () => {
+    const broken = `
+      export async function leak() {
+        return withBypass(async (tx) => tx.project.findMany());
+      }
+    `;
+    const v = violationsOf(
+      'withBypass 只能出现在登记过的文件里',
+      'apps/api/src/modules/evil/routes.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+    expect(v[0]?.reason).toContain('BYPASS_ALLOWLIST');
+  });
+
+  it('登记文件里的 withBypass( → 不报', () => {
+    const ok = `
+      export async function list() {
+        return withBypass(async (tx) => tx.membership.findMany());
+      }
+    `;
+    const v = violationsOf(
+      'withBypass 只能出现在登记过的文件里',
+      'apps/api/src/lib/identity.ts',
+      ok,
+    );
+    expect(v.length).toBe(0);
+  });
+
+  it('登记文件若不再调用 → 报，避免白名单腐烂', () => {
+    const stale = 'export const unused = 1;\n';
+    const v = violationsOf(
+      'withBypass 只能出现在登记过的文件里',
+      'apps/api/src/lib/identity.ts',
+      stale,
+    );
+    expect(v.length).toBe(1);
+    expect(v[0]?.reason).toContain('没有 withBypass');
+  });
+
+  it('字符串和模板正文里的 withBypass( 不算调用', () => {
+    const broken = `
+      const quoted = "return withBypass(async (tx) => tx)";
+      const sample = \`await withBypass(async (tx) => tx)\`;
+    `;
+    const v = violationsOf(
+      'withBypass 只能出现在登记过的文件里',
+      'apps/api/src/modules/evil/routes.ts',
+      broken,
+    );
+    expect(v.length).toBe(0);
+  });
+
+  it('模板插值里的 withBypass( 仍然算调用', () => {
+    const broken = ['const run = `', '$', '{withBypass(() => 1)}`;', '\n'].join('');
+    const v = violationsOf(
+      'withBypass 只能出现在登记过的文件里',
+      'apps/api/src/modules/evil/routes.ts',
+      broken,
+    );
+    expect(v.length).toBe(1);
+  });
+
+  it('函数定义 withBypass<T>( 不是调用', () => {
+    const broken = 'export async function withBypass<T>(fn: T): T { return fn; }\n';
+    const v = violationsOf(
+      'withBypass 只能出现在登记过的文件里',
+      'packages/db/src/tenant-context.ts',
+      broken,
+    );
+    expect(v.length).toBe(0);
+  });
+
+  it('能定位带类型参数的调用及命名导入的别名', () => {
+    const source = [
+      "import { withBypass as run } from '@orbit/db';",
+      'const a = run<number>(() => 1);',
+      'const b = db.withBypass<string>(() => "ok");',
+    ].join('\n');
+    const result = violationsOf('withBypass 只能出现在登记过的文件里', 'test.ts', source);
+    expect(result.map((v) => v.line)).toEqual([2, 3]);
+  });
+
+  it('带转义引号的 TS 字符串内保留斜杠，同行后续代码参与扫描', () => {
+    const source = String.raw`const path = 'it\'s // local'; run(); // example`;
+    expect(stripComments(source, 'ts').trimEnd()).toBe(
+      String.raw`const path = 'it\'s // local'; run();`,
+    );
+  });
+
+  it('docs/06 写明白名单里的每一个文件', () => {
+    const doc = readFileSync(join(repoRoot, 'docs/06-security-and-compliance.md'), 'utf8');
+    expect(doc).toContain('BYPASS_ALLOWLIST');
+    expect(doc).not.toContain('只有 **2 处**');
+    expect(doc).not.toContain('只有 2 处');
+    for (const file of BYPASS_ALLOWLIST) {
+      expect(doc, file).toContain(file);
+    }
   });
 });

@@ -48,7 +48,7 @@ pnpm dev
 ## 验证
 
 ```bash
-pnpm test              # 1189 个单元测试
+pnpm test              # 1264 个单元测试（由 pnpm check:doc-numbers 核对）
 pnpm typecheck         # 12 个包的类型检查
 pnpm lint              # biome（只读，有问题会失败）
 pnpm build             # 4 个产物
@@ -70,7 +70,7 @@ pnpm smoke --api https://api.example.com
 
 ```
 apps/
-  api/       Fastify 服务：REST + SSE，38 个路由
+  api/       Fastify 服务：REST + SSE，68 个路由
   worker/    BullMQ 消费者：文档处理 / Agent / Webhook / 汇总 / 出账
   web/       Next.js 前端：24 个页面
 
@@ -104,16 +104,21 @@ e2e/         浏览器 E2E 脚本
 
 ## 重要：验证状态
 
-**逻辑层面覆盖较充分（1189 单测 + 125 项集成验证 + 32 项浏览器 E2E），
-运行时环境已于 2026-11-27 ~ 28 实测**：Docker 镜像构建与容器内冒烟、
-真实 PostgreSQL 16 + pgvector、真实 Redis、真实模型 API、空库干净部署、Webhook 端到端。
+哪些检查每次推送都会跑、哪些是一次性本地记录，写在
+[`docs/09-delivery-status.md`](docs/09-delivery-status.md)。
+当前共 1264 单测 + 125 项集成验证 + 32 项浏览器 E2E。
 
-首次部署前必读 → [`docs/09-delivery-status.md`](docs/09-delivery-status.md)
+CI 会跑单元测试、类型检查、lint、不变量、构建、六个 verify 脚本、浏览器 E2E，
+以及生产 compose 启动到 `/readyz`。其中 `verify:db` 用的是 PGlite，
+不是每次都连一台真实 PostgreSQL。
 
-仍未验证项（详见 docs/09 §2、§4、§5 与 [`docs/10-load-testing.md`](docs/10-load-testing.md)）：
+仍然不能当成生产承诺的（详见 docs/09 与 [`docs/10-load-testing.md`](docs/10-load-testing.md)）：
 
 - 生产级压力测试（2 vCPU 单机基准与 2 万条向量检索已初测，见 `docs/10`；10 万条以上、PgBouncer、LLM/Worker 并发仍未实测）
-- 多副本多机部署尚未实测（对象存储已改为生产默认 S3，缺配置启动即失败；单机 `local` 需显式 `STORAGE_LOCAL_SHARED=true`）
+- Stripe 收款（`BILLING_MODE=stripe` 不会调用 Stripe）
+- SSO，以及 GDPR 的数据导出和整租户删除
+- 多副本多机部署尚未实测（生产对象存储已默认 `STORAGE_DRIVER=s3`，缺配置启动即失败；单机 `local` 需显式 `STORAGE_LOCAL_SHARED=true`）
+- Redis 中断期间的配额：限流和 token 预扣会降级放行，并发可能超出套餐（`runsPerMonth` 已改由数据库事务锁保护）
 
 ## 文档索引
 

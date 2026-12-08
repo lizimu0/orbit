@@ -301,6 +301,8 @@ export interface LlmGateway {
     options?: { signal?: AbortSignal; dimensions?: number },
   ): Promise<
     EmbeddingResult & {
+      /** 路由实际命中的供应商，供分批入库校验向量空间及选择价目。 */
+      provider: ProviderKind;
       costUsd: number;
       /**
        * 这次调用是否**真的**按价目表核算过。

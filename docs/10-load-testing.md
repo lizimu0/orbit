@@ -119,6 +119,12 @@
 | 4   | 中（容量）              | 业务接口单进程约 440 req/s 就到 CPU 上限；`/v1/usage` 每次请求都做 6 条以上聚合且不缓存，只有约 200 req/s                                                                                     | §2                                                                                | 用量快照加短 TTL 缓存（如 Redis 5–10 s）；生产按 CPU 横向扩副本；前端轮询 `/v1/usage` 的频率需要控制                                                                               |
 | 5   | 低（运维）              | `.env.example` 里有带空格和尖括号的值（如 `SMTP_FROM=Orbit <no-reply@orbit.local>`），不能直接 `source .env`                                                                                  | 复现步骤                                                                          | 加引号，或在文档里注明需要用 dotenv 加载                                                                                                                                           |
 
+> **后续修复进展**（2026-12-08，基准数字保留原样以便对比复测）：
+> - **#1 已修复**：`POST /v1/runs` 在 `withTenant` 事务内加租户级 `pg_advisory_xact_lock` 并复检 `runsPerMonth`（`assertRunQuotaInTx`），不另开连接、不依赖 Redis，附并发竞争与真实 PG 咨询锁回归测试。
+> - **#3 已修复**：`error-handler` 新增 `isDatabasePoolTimeout()`，将 `P2024` / `P2028` 映射为 `503 SERVICE_UNAVAILABLE` + `Retry-After: 5`，日志降为 `warn` 且不泄露内部连接池信息。
+> - **#5 已修复**：`.env.example` 的 `SMTP_FROM` 已加双引号。
+> - **#2、#4 仍待后续专项优化**（HNSW 需接近真实规模的数据用 `EXPLAIN ANALYZE` 实测调优）。
+
 ## 7. 未覆盖 / 后续
 
 - `/v1/chat`（SSE 和 LLM 调用）、文档上传与 embedding 入库、worker 吞吐都没有测。

@@ -23,11 +23,13 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
+      "env": ["NEXT_PUBLIC_API_URL"],
       "outputs": ["dist/**", ".next/**", "!.next/cache/**", "*.tsbuildinfo"]
     },
     "dev": {
       "cache": false,
       "persistent": true,
+      "env": ["NEXT_PUBLIC_API_URL"],
       "dependsOn": ["^build"]
     },
     "lint": {

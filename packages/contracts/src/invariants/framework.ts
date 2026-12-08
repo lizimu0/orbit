@@ -43,6 +43,8 @@ export interface Invariant {
   why: string;
   /** 要扫描的文件（相对仓库根的 posix 路径） */
   files: string[];
+  /** 解析 TypeScript 语法树的规则使用原文，由解析器识别注释和模板插值。 */
+  sourceKind?: 'raw';
   /** 检查一个文件，返回该文件内的违规 */
   check: (file: string, source: string) => Violation[];
 }
@@ -103,8 +105,9 @@ function stripStep(kind: 'ts' | 'sql', state: CommentState, ch: string, next: st
     case 'block':
       return ch === '*' && next === '/' ? plain('code', '  ', true) : plain('block', ' ');
     case 'single':
+      if (kind === 'ts' && ch === '\\' && next !== '') return plain(state, ch + next, true);
       // PostgreSQL 的 '' 是转义的单引号
-      if (ch === "'" && next === "'") return plain('single', "''", true);
+      if (kind === 'sql' && ch === "'" && next === "'") return plain('single', "''", true);
       return plain(ch === "'" ? 'code' : 'single', ch);
     case 'double':
     case 'backtick': {
@@ -273,29 +276,28 @@ export function runInvariants(
   kindOf: (file: string) => 'ts' | 'sql' = (file) => (file.endsWith('.sql') ? 'sql' : 'ts'),
 ): { violations: Array<Violation & { invariant: string; why: string }>; checkedFiles: number } {
   const violations: Array<Violation & { invariant: string; why: string }> = [];
-  const seen = new Set<string>();
-  let checkedFiles = 0;
+  const originals = new Map<string, string>();
+  const strippedSources = new Map<string, string>();
 
   for (const invariant of invariants) {
     for (const file of invariant.files) {
-      // 同一文件可能被多条规则扫描，只读一次
-      const key = file;
-      let stripped: string;
-      if (seen.has(key)) {
-        stripped = stripComments(repo.read(file), kindOf(file));
-      } else {
-        seen.add(key);
-        stripped = stripComments(repo.read(file), kindOf(file));
-        checkedFiles += 1;
+      let source = originals.get(file);
+      if (source === undefined) {
+        source = repo.read(file);
+        originals.set(file, source);
       }
-
-      for (const v of invariant.check(file, stripped)) {
+      if (invariant.sourceKind !== 'raw') {
+        const stripped = strippedSources.get(file) ?? stripComments(source, kindOf(file));
+        strippedSources.set(file, stripped);
+        source = stripped;
+      }
+      for (const v of invariant.check(file, source)) {
         violations.push({ ...v, invariant: invariant.name, why: invariant.why });
       }
     }
   }
 
-  return { violations, checkedFiles };
+  return { violations, checkedFiles: originals.size };
 }
 
 /** 把违规列表格式化成可读报告（测试失败时直接看这个） */

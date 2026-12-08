@@ -11,8 +11,8 @@
  * 用法：pnpm --filter @orbit/api verify:chat
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -57,12 +57,14 @@ async function main(): Promise<void> {
   const db = await new PGlite({ extensions: { vector } });
 
   // 建库：Prisma DDL + 全部原生 SQL
-  const work = mkdtempSync(join(tmpdir(), 'orbit-chat-'));
   try {
+    const dbRequire = createRequire(join(dbPkg, 'package.json'));
+    const prismaManifest = dbRequire.resolve('prisma/package.json');
+    const { bin } = dbRequire(prismaManifest) as { bin: { prisma: string } };
     const ddl = execFileSync(
-      'npx',
+      process.execPath,
       [
-        'prisma',
+        join(dirname(prismaManifest), bin.prisma),
         'migrate',
         'diff',
         '--from-empty',
@@ -70,7 +72,7 @@ async function main(): Promise<void> {
         join(dbPkg, 'prisma', 'schema.prisma'),
         '--script',
       ],
-      { encoding: 'utf8', shell: true, cwd: dbPkg, env: { ...process.env } },
+      { encoding: 'utf8', cwd: dbPkg },
     );
     await db.exec(sanitize(ddl));
 
@@ -357,7 +359,7 @@ async function main(): Promise<void> {
       cachedRow ? `${cachedRow.quantity} cached tokens，独立事件` : '本用例无缓存命中（符合预期）',
     );
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    await db.close();
   }
 
   const failed = results.filter((r) => !r.pass);
@@ -370,6 +372,7 @@ async function main(): Promise<void> {
 }
 
 interface PGliteLike {
+  close(): Promise<void>;
   exec(sql: string): Promise<unknown>;
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
 }

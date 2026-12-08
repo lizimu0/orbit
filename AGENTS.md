@@ -78,7 +78,7 @@ $c=[System.IO.File]::ReadAllText($f); if($c.Contains([char]0xFFFD)){"DAMAGED"}el
 
 ```
 apps/
-  api/       Fastify 服务（REST + SSE），47 个路由
+  api/       Fastify 服务（REST + SSE），68 个路由
   worker/    BullMQ 消费者（5 个队列）
   web/       Next.js（24 个页面：租户端 18 + 管理端 6）
 
@@ -100,15 +100,25 @@ packages/
 
 ### 数据库连接是两条
 
+直接运行 API、Worker 和数据库脚本时，使用下列变量名。
+
 | 变量                   | 角色                                  | 用途                          |
 | ---------------------- | ------------------------------------- | ----------------------------- |
 | `DATABASE_URL`         | 表 owner / 迁移账号                   | `migrate deploy`、`sql:apply` |
 | `RUNTIME_DATABASE_URL` | **非特权**（NOSUPERUSER NOBYPASSRLS） | api / worker 运行时           |
 
 ⚠️ **生产环境缺 `RUNTIME_DATABASE_URL` 会启动失败**（有意为之）。
-用 owner 连接时 PostgreSQL 的 RLS **不生效**，多租户隔离只剩应用层自觉过滤。
+超级用户和带 `BYPASSRLS` 的角色可绕过 RLS。表启用 `FORCE ROW LEVEL SECURITY` 后普通 owner 也受策略约束，但 owner 仍可修改表策略，应用应使用单独的非特权账号。
+
+使用生产 compose 时，在 `.env.production` 中填写 `MIGRATION_DATABASE_URL`（owner）和 `DATABASE_URL`（运行时账号）。compose 会将二者映射到各容器需要的变量。
 
 验证：`SELECT row_security_active('public.projects')` 必须返回 `t`。
+
+### `withBypass` 必须在白名单里
+
+关闭 RLS 的调用只能出现在 `packages/contracts/src/invariants/bypass-allowlist.ts` 的 `BYPASS_ALLOWLIST`。
+未登记的文件会让 `pnpm check:invariants` 失败。登记了却不再调用，也会失败。
+请求路径上的文件要在注释里写明查询怎么收窄。说明见 `docs/06-security-and-compliance.md`。
 
 ### 向量维度固定 1536（ADR-013）
 
@@ -152,10 +162,10 @@ pnpm --filter @orbit/db run sql:apply   # ← 不能省
 ## 四、验证命令
 
 ```bash
-pnpm test              # 1189 个单元测试
+pnpm test              # 1264 个单元测试
 pnpm typecheck         # 12 个包
 pnpm lint              # 只读，exit 0
-pnpm check:invariants  # 跨文件不变量（14 条规则）
+pnpm check:invariants  # 跨文件不变量（15 条规则，含 withBypass 白名单）
 pnpm build             # 4 个产物
 pnpm verify:browser    # 32 项真实 Chrome E2E
 pnpm smoke             # 部署后自助验证（20 项）
@@ -229,22 +239,20 @@ pnpm --filter @orbit/worker run verify:tool    # 26 项
 **干净部署演练**（改迁移后必跑）：
 
 ```bash
-# 1. 空库
-docker exec orbit-postgres psql -U orbit -d postgres -c "DROP DATABASE IF EXISTS orbit_fresh; CREATE DATABASE orbit_fresh;"
+# 1. 在本地开发容器创建专用空库。名称已被使用时，另选一个新的演练库名。
+docker exec orbit-postgres createdb -U orbit orbit_fresh
 
-# 2. 迁移（用项目内的 prisma 6，不要用全局 prisma 8）
-cd packages/db
-node ../../node_modules/.pnpm/prisma@6.19.3_typescript@5.9.3/node_modules/prisma/build/index.js \
-  migrate deploy --schema prisma/schema.prisma
+# 2. 先在当前 shell 设置 DATABASE_URL 和 RUNTIME_DATABASE_URL，确认两条地址均指向演练库
+pnpm --filter @orbit/db run migrate:deploy
 
 # 3. SQL + 运行时角色
-DATABASE_URL=...orbit_fresh RUNTIME_DATABASE_URL=... pnpm run sql:apply
+pnpm --filter @orbit/db run sql:apply
 
 # 4. seed（不会自动提权，需手工指定 PLATFORM_ADMIN_EMAIL）
-pnpm run seed
+pnpm --filter @orbit/db run seed
 
-# 5. 冒烟
-node ../../scripts/smoke-test.mjs --api http://127.0.0.1:4000
+# 5. 启动连接该演练库的 API，再从仓库根目录冒烟
+node scripts/smoke-test.mjs --api http://127.0.0.1:4000
 ```
 
 ---
@@ -261,15 +269,15 @@ node ../../scripts/smoke-test.mjs --api http://127.0.0.1:4000
 
 ## 六、当前已知限制
 
-| 项                | 状态                                                 |
-| ----------------- | ---------------------------------------------------- |
-| 真实 embedding    | ❌ 需付费额度；配置 `EMBEDDING_MODEL` 后可用         |
-| Docker 容器内运行 | ✅ 已验证（2026-11-28）：镜像构建 + 容器内冒烟 20/20 |
-| Webhook 真实投递  | ✅ 已验证：投递成功 + 接收方独立验签通过             |
-| 限流多实例        | ✅ 已切 Redis（含熔断降级）                          |
-| 干净部署演练      | ✅ 已验证：空库 → 33 表 → 冒烟 20/20                 |
-| Stripe 真实收款   | ❌ 未接入                                            |
-| SSO / GDPR        | ❌ 未实现                                            |
+| 项                | 状态                                                          |
+| ----------------- | ------------------------------------------------------------- |
+| 真实 embedding    | 2026-11-28 有实测记录（见 docs/09），复跑需配置模型和可用额度 |
+| Docker 容器内运行 | ✅ 已验证（2026-11-28）：镜像构建 + 容器内冒烟 20/20          |
+| Webhook 真实投递  | ✅ 已验证：投递成功 + 接收方独立验签通过                      |
+| 限流多实例        | ✅ 已切 Redis（含熔断降级）                                   |
+| 干净部署演练      | ✅ 已验证：空库 → 33 表 → 冒烟 20/20                          |
+| Stripe 真实收款   | ❌ 未接入                                                     |
+| SSO / GDPR        | ❌ 未实现                                                     |
 
 ### Webhook 验证方式
 

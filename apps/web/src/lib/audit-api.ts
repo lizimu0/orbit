@@ -1,5 +1,4 @@
-import { request, tenantHeaders } from './api-client';
-import { API_BASE_URL } from './env';
+import { fetchWithSession, request } from './api-client';
 
 /**
  * 审计日志 API。
@@ -59,18 +58,7 @@ export async function listAuditLogs(query?: AuditQuery): Promise<{
  * 不带的请求会 401。
  */
 export async function exportAuditLogs(query?: Omit<AuditQuery, 'limit' | 'cursor'>): Promise<void> {
-  const params = new URLSearchParams();
-  if (query?.action) params.set('action', query.action);
-  if (query?.resourceType) params.set('resourceType', query.resourceType);
-  if (query?.actorUserId) params.set('actorUserId', query.actorUserId);
-  if (query?.from) params.set('from', query.from);
-  if (query?.to) params.set('to', query.to);
-
-  // 注意：API_BASE_URL 不含 /v1，前缀要自己拼（与 api-client 内部一致）。
-  // 初版误写成 `.../v1` 常量 + 再拼 `/audit-logs`，会导致路径重复。
-  const url = `${API_BASE_URL}/v1/audit-logs/export${params.toString() ? `?${params.toString()}` : ''}`;
-
-  const response = await fetch(url, { credentials: 'include', headers: tenantHeaders() });
+  const response = await fetchWithSession('/audit-logs/export', { query: { ...query } });
   if (!response.ok) {
     // 尝试解析错误信息；解析失败也要给出可理解的提示
     let message = `导出失败（HTTP ${response.status}）`;

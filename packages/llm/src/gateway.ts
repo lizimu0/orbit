@@ -41,12 +41,56 @@ function backoffDelay(attempt: number): number {
   return Math.floor(Math.random() * exp);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
 }
 
-function isRetryable(error: unknown): boolean {
-  return error instanceof ProviderError && error.retryable;
+function withTimeout(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+function stoppedError(signal: AbortSignal, provider: ProviderKind): ProviderError {
+  const timeout = signal.reason instanceof Error && signal.reason.name === 'TimeoutError';
+  return new ProviderError({
+    message: timeout ? '模型请求超时' : '模型请求被取消',
+    kind: timeout ? 'timeout' : 'cancelled',
+    provider,
+    retryable: timeout,
+    cause: signal.reason,
+  });
+}
+
+function assertRequestActive(
+  signal: AbortSignal | undefined,
+  provider: ProviderKind,
+  error?: unknown,
+): void {
+  if (signal?.aborted) throw stoppedError(signal, provider);
+  if (error instanceof ProviderError && error.kind === 'cancelled') throw error;
+}
+
+async function waitForRetry(
+  error: unknown,
+  attempt: number,
+  maxRetries: number,
+  deadline: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!(error instanceof ProviderError) || !error.retryable || attempt >= maxRetries) return false;
+  const delay = error.retryAfterMs ?? backoffDelay(attempt + 1);
+  if (Date.now() + delay >= deadline) return false;
+  await sleep(delay, signal);
+  return true;
 }
 
 function describeError(error: unknown): { kind: ProviderError['kind']; message: string } {
@@ -100,7 +144,7 @@ export class DefaultLlmGateway implements LlmGateway {
         retryable: false,
       });
     }
-    return candidates;
+    return this.options.fallbackEnabled === false ? candidates.slice(0, 1) : candidates;
   }
 
   private async pricingFor(provider: ProviderKind, model: string): Promise<ModelPricing | null> {
@@ -128,8 +172,7 @@ export class DefaultLlmGateway implements LlmGateway {
     candidate: RouteCandidate;
     provider: Provider;
     request: Omit<CompletionRequest, 'model'>;
-    signal?: AbortSignal;
-    perCallTimeout: number;
+    signal: AbortSignal;
     deadline: number;
     startedAt: number;
     attemptStart: number;
@@ -137,14 +180,17 @@ export class DefaultLlmGateway implements LlmGateway {
     | { ok: true; completion: GatewayCompletion; attempts: number }
     | { ok: false; error: unknown; attempts: number }
   > {
-    const { alias, candidate, provider, request, signal, perCallTimeout, deadline } = params;
+    const { alias, candidate, provider, request, signal, deadline } = params;
     const maxRetries = candidate.maxRetries ?? 1;
     let attemptCounter = params.attemptStart;
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      assertRequestActive(signal, candidate.provider);
       attemptCounter += 1;
       const callStartedAt = Date.now();
+      const attemptSignal =
+        candidate.timeoutMs === undefined ? signal : withTimeout(candidate.timeoutMs, signal);
 
       try {
         const payload: CompletionRequest = {
@@ -153,11 +199,10 @@ export class DefaultLlmGateway implements LlmGateway {
           ...(candidate.overrides ?? {}),
         };
 
-        const timeoutSignal = AbortSignal.timeout(perCallTimeout);
-        const composed = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-
-        const result = await provider.complete(payload, composed);
+        const result = await provider.complete(payload, attemptSignal);
+        assertRequestActive(attemptSignal, candidate.provider);
         const pricing = await this.pricingFor(candidate.provider, result.model);
+        assertRequestActive(signal, candidate.provider);
         const costUsd = computeCompletionCost(result.usage, pricing);
         const latencyMs = Date.now() - callStartedAt;
 
@@ -186,9 +231,12 @@ export class DefaultLlmGateway implements LlmGateway {
           },
         };
       } catch (error) {
-        lastError = error;
+        const failure = attemptSignal.aborted
+          ? stoppedError(attemptSignal, candidate.provider)
+          : error;
+        lastError = failure;
         const latencyMs = Date.now() - callStartedAt;
-        const described = describeError(error);
+        const described = describeError(failure);
         this.emit({
           alias,
           provider: candidate.provider,
@@ -199,17 +247,9 @@ export class DefaultLlmGateway implements LlmGateway {
           streamed: false,
         });
 
-        // 不可重试 → 跳出内层循环，换下一个候选（降级）
-        if (!isRetryable(error)) break;
+        assertRequestActive(signal, candidate.provider, failure);
 
-        // 可重试且还有剩余次数 → 退避后重试
-        if (attempt < maxRetries) {
-          const retryAfter =
-            error instanceof ProviderError && error.retryAfterMs ? error.retryAfterMs : undefined;
-          const delay = retryAfter ?? backoffDelay(attempt + 1);
-          if (Date.now() + delay >= deadline) break;
-          await sleep(delay);
-        }
+        if (!(await waitForRetry(failure, attempt, maxRetries, deadline, signal))) break;
       }
     }
 
@@ -234,23 +274,29 @@ export class DefaultLlmGateway implements LlmGateway {
     const candidates = this.candidatesFor(alias);
     const overallTimeout = this.options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     const deadline = startedAt + overallTimeout;
+    // 从解析凭据到重试都使用同一个总预算。候选超时可以进一步缩短单次请求。
+    const requestSignal = withTimeout(overallTimeout, signal);
 
     let lastError: unknown;
     let attemptCounter = 0;
 
     for (const candidate of candidates) {
-      if (Date.now() >= deadline) break;
-
-      const provider = await this.options.resolveProvider(candidate.provider);
-      const perCallTimeout = candidate.timeoutMs ?? Math.max(deadline - Date.now(), 1_000);
+      assertRequestActive(requestSignal, candidate.provider);
+      let provider: Provider;
+      try {
+        provider = await this.options.resolveProvider(candidate.provider);
+      } catch (error) {
+        assertRequestActive(requestSignal, candidate.provider, error);
+        lastError = error;
+        continue;
+      }
 
       const outcome = await this.runCandidateAttempts({
         alias,
         candidate,
         provider,
         request,
-        signal,
-        perCallTimeout,
+        signal: requestSignal,
         deadline,
         startedAt,
         attemptStart: attemptCounter,
@@ -259,8 +305,6 @@ export class DefaultLlmGateway implements LlmGateway {
 
       if (outcome.ok) return outcome.completion;
       lastError = outcome.error;
-
-      if (this.options.fallbackEnabled === false) break;
     }
 
     // 全部失败：包装成统一错误，带上「试过哪些候选」便于排障
@@ -285,7 +329,7 @@ export class DefaultLlmGateway implements LlmGateway {
   }
 
   /**
-   * 流式：只在**建立连接**阶段重试/降级。
+   * 流式：在首个文本或工具增量输出前可以降级。
    * 一旦开始吐 token 就不能再切候选（否则用户会看到重复内容），
    * 中途失败直接把错误抛给上层，由前端决定是否重试整轮。
    */
@@ -300,6 +344,7 @@ export class DefaultLlmGateway implements LlmGateway {
     let lastError: unknown;
 
     for (const candidate of candidates) {
+      assertRequestActive(signal, candidate.provider);
       /**
        * ⚠️ resolveProvider 必须放在 try 内（P1-9）。
        *
@@ -313,9 +358,11 @@ export class DefaultLlmGateway implements LlmGateway {
       try {
         provider = await this.options.resolveProvider(candidate.provider);
       } catch (error) {
+        assertRequestActive(signal, candidate.provider, error);
         lastError = error;
         continue;
       }
+      assertRequestActive(signal, candidate.provider);
       const payload: CompletionRequest = {
         ...request,
         model: candidate.model,
@@ -328,6 +375,7 @@ export class DefaultLlmGateway implements LlmGateway {
       try {
         const iterator = provider.stream(payload, signal);
         for await (const chunk of iterator) {
+          assertRequestActive(signal, candidate.provider);
           if (chunk.type === 'usage') {
             // 有的供应商先给 0 后给真实值，取最大，避免被覆盖成 0
             usageAccumulator.inputTokens = Math.max(
@@ -352,6 +400,7 @@ export class DefaultLlmGateway implements LlmGateway {
           };
         }
 
+        assertRequestActive(signal, candidate.provider);
         const pricing = await this.pricingFor(candidate.provider, candidate.model);
         this.emit({
           alias,
@@ -376,10 +425,9 @@ export class DefaultLlmGateway implements LlmGateway {
           streamed: true,
         });
 
+        assertRequestActive(signal, candidate.provider, error);
         // 已经开始输出就不能换候选了
         if (emitted) throw error;
-        if (this.options.fallbackEnabled === false) throw error;
-        if (signal?.aborted) throw error;
         // 未输出任何内容 → 可以安全降级到下一个候选
       }
     }
@@ -412,19 +460,24 @@ export class DefaultLlmGateway implements LlmGateway {
        */
       dimensions?: number;
     },
-  ): Promise<EmbeddingResult & { costUsd: number; priced: boolean }> {
+  ): Promise<EmbeddingResult & { provider: ProviderKind; costUsd: number; priced: boolean }> {
     const candidates = this.candidatesFor(alias);
+    const overallTimeout = this.options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const deadline = Date.now() + overallTimeout;
+    const requestSignal = withTimeout(overallTimeout, options?.signal);
     let lastError: unknown;
 
     for (const candidate of candidates) {
+      assertRequestActive(requestSignal, candidate.provider);
       /**
        * resolveProvider 同样要放在 try 内（与 complete/stream 一致）：
        * 候选缺凭据时应降级而不是直接抛。
        */
-      let provider: Awaited<ReturnType<typeof this.options.resolveProvider>>;
+      let provider: Provider;
       try {
         provider = await this.options.resolveProvider(candidate.provider);
       } catch (error) {
+        assertRequestActive(requestSignal, candidate.provider, error);
         lastError = error;
         continue;
       }
@@ -443,6 +496,11 @@ export class DefaultLlmGateway implements LlmGateway {
       const maxRetries = candidate.maxRetries ?? 2;
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        assertRequestActive(requestSignal, candidate.provider);
+        const attemptSignal =
+          candidate.timeoutMs === undefined
+            ? requestSignal
+            : withTimeout(candidate.timeoutMs, requestSignal);
         try {
           const result = await provider.embed(
             {
@@ -450,9 +508,11 @@ export class DefaultLlmGateway implements LlmGateway {
               input,
               ...(options?.dimensions ? { dimensions: options.dimensions } : {}),
             },
-            options?.signal,
+            attemptSignal,
           );
+          assertRequestActive(attemptSignal, candidate.provider);
           const pricing = await this.pricingFor(candidate.provider, result.model);
+          assertRequestActive(requestSignal, candidate.provider);
           /**
            * ⚠️ **必须把"是否定价"与"成本"作为同一个结论返回（P2-2）。**
            *
@@ -476,20 +536,15 @@ export class DefaultLlmGateway implements LlmGateway {
             costUsd,
             streamed: false,
           });
-          return { ...result, costUsd, priced: verdict.priced };
+          return { ...result, provider: candidate.provider, costUsd, priced: verdict.priced };
         } catch (error) {
-          lastError = error;
+          const failure = attemptSignal.aborted
+            ? stoppedError(attemptSignal, candidate.provider)
+            : error;
+          assertRequestActive(requestSignal, candidate.provider, failure);
+          lastError = failure;
 
-          // 不可重试（如 anthropic 明确不支持嵌入）→ 换下一个候选
-          if (!isRetryable(error)) break;
-
-          // 还有次数 → 退避后重试同一个候选
-          if (attempt < maxRetries) {
-            const retryAfter =
-              error instanceof ProviderError && error.retryAfterMs ? error.retryAfterMs : undefined;
-            await sleep(retryAfter ?? backoffDelay(attempt + 1)).catch(() => undefined);
-          }
-          // 次数用尽 → 换下一个候选
+          if (!(await waitForRetry(failure, attempt, maxRetries, deadline, requestSignal))) break;
         }
       }
     }

@@ -272,95 +272,75 @@ export async function refreshSession(): Promise<boolean> {
   }
 }
 
-async function execute<T>(
+interface SessionRequestOptions {
+  method?: HttpMethod;
+  body?: string | FormData;
+  query?: Record<string, QueryValue>;
+  signal?: AbortSignal;
+  headers?: Record<string, string>;
+}
+
+/** 请求体可以重放。续期过程中保留发送时的工作区，只更新访问凭据。 */
+export async function fetchWithSession(
   path: string,
-  options: RequestOptions,
-  allowRefresh: boolean,
-): Promise<T> {
+  options: SessionRequestOptions = {},
+): Promise<Response> {
   const { method = 'GET', body, query, signal, headers } = options;
-  const hasBody = body !== undefined;
-
-  /**
-   * 默认超时。
-   *
-   * ⚠️ 这是浏览器 E2E 抓到的真实问题：
-   *   此前调用方不传 signal 时，fetch **没有任何超时**。
-   *   后端挂起（不是拒绝连接，而是 TCP 连上但不响应）时，
-   *   请求会挂到浏览器自身的超时（可达数分钟），页面表现为「永久加载」。
-   *
-   *   浏览器 E2E 里具体表现为：接受邀请页在无后端时 20 秒仍未完成 goto。
-   *
-   *   15 秒是权衡：足够覆盖慢查询（文档列表、用量聚合），
-   *   又不会让用户对着转圈等到放弃。
-   *   调用方传了 signal 时以调用方为准（可组合，取更早触发的那个）。
-   */
-  const DEFAULT_TIMEOUT_MS = 15_000;
-  const timeoutSignal = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
-  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-
-  // ── 主动续期 ──
-  //
-  // 在发请求**之前**检查 token 是否即将过期。
-  // 提前量 60 秒：足够覆盖一次往返 + 时钟偏差，又不会频繁刷新。
-  //
-  // 为什么不等 401：等 401 意味着这次请求已经失败了，
-  // 用户会看到一次闪断（或至少多一个 RTT），并发请求还会各自撞 401。
-  //
-  // 失败不影响本次请求 —— 后续若真的 401，下面的被动刷新仍会兜住。
-  if (allowRefresh && accessToken && !path.startsWith('/auth/refresh')) {
-    const remaining = msUntilExpiry();
-    if (remaining !== null && remaining < 60_000) {
-      await refreshSession();
+  const url = buildUrl(path, query);
+  const route = path.split('?')[0];
+  const accountRoute =
+    route === '/tenants' || path.startsWith('/auth/') || path.startsWith('/invitations/');
+  const scope = accountRoute ? {} : tenantHeaders();
+  // 登录等端点的 401 表示凭据校验失败，重放会覆盖服务端给出的原因。
+  const allowRefresh = !AUTH_ENDPOINTS.some((authPath) => route === authPath);
+  const remaining = msUntilExpiry();
+  if (allowRefresh && remaining !== null && remaining < 60_000 && !signal?.aborted) {
+    await refreshSession();
+  }
+  const send = async (): Promise<Response> => {
+    try {
+      return await fetch(url, {
+        method,
+        body,
+        signal,
+        credentials: 'include',
+        headers: {
+          ...scope,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+          ...headers,
+        },
+      });
+    } catch (error) {
+      throw new ApiError(
+        0,
+        NETWORK_ERROR_CODE,
+        `无法连接后端服务（${API_BASE_URL}），请确认 API 已启动`,
+        error,
+      );
     }
-  }
+  };
+  const response = await send();
+  if (response.status !== 401 || !allowRefresh || signal?.aborted) return response;
+  void response.body?.cancel().catch(() => undefined);
+  const refreshed = await refreshSession();
+  signal?.throwIfAborted();
+  if (refreshed) return send();
+  throw new ApiError(401, UNAUTHORIZED_CODE, '登录状态已失效，请重新登录');
+}
 
-  let response: Response;
-  try {
-    response = await fetch(buildUrl(path, query), {
-      method,
-      credentials: 'include',
-      signal: combinedSignal,
-      headers: {
-        accept: 'application/json',
-        ...(hasBody ? { 'content-type': 'application/json' } : {}),
-        ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
-        ...headers,
-      },
-      ...(hasBody ? { body: JSON.stringify(body) } : {}),
-    });
-  } catch (error) {
-    throw new ApiError(
-      0,
-      NETWORK_ERROR_CODE,
-      `无法连接后端服务（${API_BASE_URL}），请确认 API 已启动`,
-      error,
-    );
-  }
-
-  /**
-   * 401：先刷新一次再重放；刷新失败则抛 UNAUTHORIZED，由页面引导重新登录。
-   *
-   * ⚠️ **必须豁免所有认证端点，不只是 /auth/refresh（P1-11）。**
-   *
-   *   早期只豁免 `/auth/refresh`。后果：
-   *     1. 登录输错密码 → 后端返回 401（`INVALID_CREDENTIALS`）
-   *        → 这里误判为"access token 过期" → 调 `refreshSession()`
-   *        → 若浏览器还残留旧账号的 refresh cookie，**会静默续期上一个账号**
-   *          并重放登录请求，最终把"邮箱或密码不正确"覆盖成"登录状态已失效"
-   *     2. 注册时邮箱已存在返回 401/409 同样被误处理
-   *
-   *   这些端点的 401 语义是"凭据不对"，与"会话过期"是两回事，
-   *   不能走续期逻辑。
-   */
-  if (
-    response.status === 401 &&
-    allowRefresh &&
-    !AUTH_ENDPOINTS.some((authPath) => path.startsWith(authPath))
-  ) {
-    const refreshed = await refreshSession();
-    if (refreshed) return execute<T>(path, options, false);
-    throw new ApiError(401, UNAUTHORIZED_CODE, '登录状态已失效，请重新登录');
-  }
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  // JSON 请求有独立的响应时限。上传与 SSE 的时限由它们的调用方控制。
+  const timeout = AbortSignal.timeout(15_000);
+  const response = await fetchWithSession(path, {
+    ...options,
+    signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    headers: {
+      accept: 'application/json',
+      ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
+      ...options.headers,
+    },
+    body: JSON.stringify(options.body),
+  });
 
   if (!response.ok) throw await parseErrorResponse(response);
 
@@ -374,14 +354,6 @@ async function execute<T>(
   } catch {
     throw new ApiError(response.status, 'INVALID_JSON', '后端返回了无法解析的响应');
   }
-}
-
-export function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const route = path.split('?')[0];
-  const accountRoute =
-    route === '/tenants' || path.startsWith('/auth/') || path.startsWith('/invitations/');
-  const headers = { ...(accountRoute ? {} : tenantHeaders()), ...options.headers };
-  return execute<T>(path, { ...options, headers }, true);
 }
 
 type RequestInitWithoutBody = Omit<RequestOptions, 'method' | 'body'>;

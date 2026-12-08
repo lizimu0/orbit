@@ -1,5 +1,4 @@
-import { getAccessToken, refreshSession, tenantHeaders } from './api-client';
-import { API_BASE_URL } from './env';
+import { fetchWithSession } from './api-client';
 
 /**
  * SSE 客户端。
@@ -20,7 +19,7 @@ import { API_BASE_URL } from './env';
 export interface SseHandlers {
   onEvent: (event: { type: string } & Record<string, unknown>) => void;
   onError?: (error: Error) => void;
-  /** 流正常结束（收到 done 或流自然关闭） */
+  /** 仅在收到服务端发送的 done 时调用 */
   onDone?: () => void;
 }
 
@@ -30,50 +29,6 @@ export interface SseRequest {
   body: unknown;
   /** 中止控制器：用户点「停止」时触发 */
   signal?: AbortSignal;
-}
-
-/**
- * 发起 SSE 请求。
- *
- * 返回的 Promise 在**流结束时** resolve；解析过程中的事件通过 handlers 回调。
- * 这样调用方可以：
- *   - 立刻更新 UI（onEvent）
- *   - 等待最终完成（await）
- */
-/** 发起请求并处理 401 续期；网络层错误统一包装后抛出。返回 null 表示用户主动中止 */
-async function openStream(request: SseRequest, url: string): Promise<Response | null> {
-  const buildRequest = () =>
-    fetch(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        ...tenantHeaders(),
-        ...(getAccessToken() ? { authorization: `Bearer ${getAccessToken()}` } : {}),
-      },
-      body: JSON.stringify(request.body),
-      credentials: 'include',
-      ...(request.signal ? { signal: request.signal } : {}),
-    });
-
-  try {
-    let response = await buildRequest();
-
-    // 401 = access 过期（或从未带 token）：刷新后重试一次
-    if (response.status === 401) {
-      const refreshed = await refreshSession();
-      if (refreshed) {
-        response = await buildRequest();
-      }
-    }
-    return response;
-  } catch (error) {
-    // 用户主动中止不算错误
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      return null;
-    }
-    throw new Error(error instanceof Error ? error.message : '网络请求失败，请检查后端是否已启动');
-  }
 }
 
 /** 读完错误响应体并包装成带 code 的 Error */
@@ -94,24 +49,36 @@ async function readHttpError(response: Response): Promise<Error> {
   return error;
 }
 
-/** 抽干 reader 上的 SSE 帧；返回是否见过 done 事件 */
+/** 读到 done 即停止，失败事件后仍允许服务端发送已发生的用量。 */
 async function pumpFrames(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   handlers: SseHandlers,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const decoder = new TextDecoder();
   let buffer = '';
-  let sawDone = false;
+  let sawServerError = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  while (!signal?.aborted) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch (error) {
+      if (sawServerError) return false;
+      throw error;
+    }
+    if (signal?.aborted) return false;
+    if (chunk.done) {
+      // 服务端失败时会省略 done，保留已收到的具体错误。
+      if (sawServerError) return false;
+      throw new Error('连接被中断，回答可能不完整');
+    }
 
-    buffer += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(chunk.value, { stream: true });
 
     // SSE 事件以空行分隔。注意 \n\n 与 \r\n\r\n 都要处理。
     let boundary = findBoundary(buffer);
-    while (boundary !== -1) {
+    while (boundary !== -1 && !signal?.aborted) {
       const rawEvent = buffer.slice(0, boundary.index);
       buffer = buffer.slice(boundary.index + boundary.length);
       boundary = findBoundary(buffer);
@@ -119,74 +86,53 @@ async function pumpFrames(
       const event = parseFrame(rawEvent);
       if (!event) continue;
 
-      if (event.type === 'done') sawDone = true;
       handlers.onEvent(event);
+      if (event.type === 'error' && event.code !== 'RETRIEVAL_DEGRADED') {
+        sawServerError = true;
+      }
+      if (event.type === 'done') return !sawServerError && !signal?.aborted;
     }
   }
-  return sawDone;
+  return false;
 }
 
 export async function streamSse(request: SseRequest, handlers: SseHandlers): Promise<void> {
-  const url = `${API_BASE_URL}/v1${request.path}`;
-
-  /**
-   * ⚠️ **SSE 也必须带 Bearer token 并在 401 时续期（P1-11）。**
-   *
-   *   早期这里裸 `fetch`：
-   *     - 没有 `authorization` 头（只靠 cookie）→ 与 api-client 的行为不一致
-   *     - 没有 401 续期 → access token 15 分钟过期后，对话流直接失败，
-   *       而其他请求都正常（它们走 api-client 会自动刷新）
-   *
-   *   用户表现为"聊到一半突然不能用了，刷新页面又好了"。
-   *
-   *   这里先尝试一次；401 时调 refreshSession() 换新 token 再重试一次。
-   *   SSE 是长连接，不能用 api-client 的统一重试（那会读不到流）。
-   */
-  let response: Response | null;
+  const { signal } = request;
+  if (signal?.aborted) return;
   try {
-    response = await openStream(request, url);
-  } catch (error) {
-    handlers.onError?.(error as Error);
-    throw error;
-  }
-
-  // 用户主动中止：静默返回
-  if (response === null) return;
-
-  if (!response.ok) {
-    const error = await readHttpError(response);
-    handlers.onError?.(error);
-    throw error;
-  }
-
-  if (!response.body) {
-    const error = new Error('响应没有 body，无法读取流');
-    handlers.onError?.(error);
-    throw error;
-  }
-
-  const reader = response.body.getReader();
-
-  let sawDone: boolean;
-  try {
-    sawDone = await pumpFrames(reader, handlers);
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      // 用户中止：已收到的内容保留，不当作错误
+    const response = await fetchWithSession(request.path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      body: JSON.stringify(request.body),
+      signal,
+    });
+    if (signal?.aborted) {
+      void response.body?.cancel().catch(() => undefined);
       return;
     }
+    if (!response.ok) throw await readHttpError(response);
+    if (!response.body) throw new Error('响应没有 body，无法读取流');
+
+    const reader = response.body.getReader();
+    // releaseLock 不会关闭连接；取消读取才能解除挂起的 read 和释放上游资源。
+    const cancel = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    let sawDone: boolean;
+    try {
+      sawDone = await pumpFrames(reader, handlers, signal);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      cancel();
+      reader.releaseLock();
+    }
+    if (sawDone) handlers.onDone?.();
+  } catch (error) {
+    if (signal?.aborted) return;
     const wrapped = error instanceof Error ? error : new Error(String(error));
     handlers.onError?.(wrapped);
     throw wrapped;
-  } finally {
-    reader.releaseLock();
-  }
-
-  // 流关闭。sawDone 为 false 说明连接被意外切断（未收到 done 事件）——
-  // 调用方可通过 onDone 之外的信号判断，这里统一回调让上层决定如何提示。
-  handlers.onDone?.();
-  if (!sawDone) {
-    handlers.onError?.(new Error('连接被中断，回答可能不完整'));
   }
 }
 
