@@ -70,13 +70,21 @@ describe('createStorage 生产环境规则', () => {
     ).toBeInstanceOf(InMemoryStorage);
   });
 
-  it('生产拒绝开发默认密钥（等同于没注入 S3_*）', () => {
+  it('生产拒绝开发默认密钥（含前后空白，等同于没注入 S3_*）', () => {
     expect(() =>
       createStorage({
         driver: 's3',
         isProduction: true,
         localDir: '/tmp',
         s3: { ...s3, accessKeyId: 'orbit', secretAccessKey: 'orbit_dev_password' },
+      }),
+    ).toThrow(/开发默认值/);
+    expect(() =>
+      createStorage({
+        driver: 's3',
+        isProduction: true,
+        localDir: '/tmp',
+        s3: { ...s3, accessKeyId: 'orbit', secretAccessKey: ' orbit_dev_password ' },
       }),
     ).toThrow(/开发默认值/);
     // 开发环境照常可用（本地 MinIO）

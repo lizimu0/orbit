@@ -17,9 +17,12 @@ const optionalUrl = z.preprocess(
   z.string().url().optional(),
 );
 
-/** 空字符串视同未设置（compose 的 `${VAR:-}` 会传入空串），以便走默认值 / optional。 */
+/** 空字符串或纯空白视同未设置（compose 的 `${VAR:-}` 会传入空串），以便走默认值 / optional。 */
 function emptyAsUndefined<T extends z.ZodTypeAny>(schema: T) {
-  return z.preprocess((value) => (value === '' ? undefined : value), schema);
+  return z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    schema,
+  );
 }
 
 const booleanish = z

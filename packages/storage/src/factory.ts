@@ -106,7 +106,7 @@ function isPlaceholder(value: string): boolean {
 }
 
 function assertProductionS3Config(config: S3StorageConfig): void {
-  if (NON_PRODUCTION_SECRETS.has(config.secretAccessKey)) {
+  if (NON_PRODUCTION_SECRETS.has(config.secretAccessKey.trim())) {
     throw new Error(
       '生产环境的 S3_SECRET_ACCESS_KEY 仍是开发默认值（通常意味着没有注入 S3_* 环境变量）',
     );

@@ -55,20 +55,24 @@ describe('多副本存储：.env.production.example 与 compose 一致', () => {
 });
 
 describe('多副本存储：启动即失败的接线', () => {
-  it('api 在 listen 之前构造存储驱动', () => {
+  it('api 在 buildServer 与 listen 之前构造存储驱动', () => {
     const main = read('apps/api/src/main.ts');
     const ready = main.indexOf('await ensureStorageReady()');
+    const build = main.indexOf('await buildServer()');
     const listen = main.indexOf('await app.listen(');
     expect(ready).toBeGreaterThan(0);
-    expect(ready).toBeLessThan(listen);
+    expect(ready).toBeLessThan(build);
+    expect(build).toBeLessThan(listen);
   });
 
-  it('worker 在注册任何队列消费者之前构造存储驱动', () => {
+  it('worker 在连库自检与注册队列消费者之前构造存储驱动', () => {
     const main = read('apps/worker/src/main.ts');
     const ready = main.indexOf('getStorage().constructor.name');
+    const dbCheck = main.indexOf('prisma.$queryRaw');
     const firstWorker = main.indexOf('new Worker<');
     expect(ready).toBeGreaterThan(0);
-    expect(ready).toBeLessThan(firstWorker);
+    expect(ready).toBeLessThan(dbCheck);
+    expect(dbCheck).toBeLessThan(firstWorker);
   });
 
   it('api 与 worker 用同一份 storageOptionsFromEnv（不再各自拼参数）', () => {

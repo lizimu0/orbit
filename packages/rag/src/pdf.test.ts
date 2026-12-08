@@ -164,8 +164,22 @@ describe('parsePdf：中文（需要系统字体）', () => {
 
     const fontkit = (await import('@pdf-lib/fontkit')).default;
     const doc = await PDFDocument.create();
-    doc.registerFontkit(fontkit);
-    const font = await doc.embedFont(fontBytes, { subset: false });
+    // Linux 发行版自带的中文字体基本都是 TTC 字体集合（Noto CJK / 文泉驿 / 宋体）。
+    // fontkit.create 对 TTC 返回的是「集合」而非单个字体（没有 layout 方法），
+    // pdf-lib 直接拿去排版会抛 `this.font.layout is not a function`。
+    // 这里包一层：遇到集合取第一个字体，并配合 subset 让 pdf-lib 写出独立的 TTF 子集，
+    // 而不是把整个 TTC 原样嵌进 PDF。
+    doc.registerFontkit({
+      create: (data: Uint8Array, postscriptName?: string) => {
+        const created = fontkit.create(data, postscriptName) as unknown as {
+          fonts?: unknown[];
+        };
+        return (Array.isArray(created.fonts) ? created.fonts[0] : created) as ReturnType<
+          typeof fontkit.create
+        >;
+      },
+    });
+    const font = await doc.embedFont(fontBytes, { subset: true });
 
     const page = doc.addPage([420, 300]);
     page.drawText('退款政策', { x: 40, y: 250, size: 18, font, color: rgb(0, 0, 0) });

@@ -96,7 +96,11 @@ describe('安全：Markdown 链接不能放行协议相对地址', () => {
      *
      * 更糟的是它被当作"站内"，因而不加 rel="noopener"。
      */
-    expect(markdown).toMatch(/\^\\\/\{2,\}/);
+    // 后续加固：`/\evil`、`\\evil`、`/<TAB>/evil` 同样会被浏览器解析成外站，
+    // 判据从「两个及以上 `/`」扩展为「前两个字符都是 `/` 或 `\`」（剥掉 TAB/LF/CR 之后）。
+    // 行为层面的断言见 apps/web/src/lib/markdown.test.ts。
+    expect(markdown).toContain('if (/^[/\\\\]{2}/.test(href)) return null;');
+    expect(markdown).toContain(".replace(/[\\t\\n\\r]/g, '')");
   });
 });
 

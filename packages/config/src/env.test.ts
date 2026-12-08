@@ -41,10 +41,22 @@ describe('loadEnv 生产环境存储检查', () => {
     );
   });
 
-  it('空串（compose 用 :- 语法透传未设置的变量）视同未设置', () => {
+  it('空串或纯空白（compose 用 :- 语法透传未设置的变量）视同未设置', () => {
     expect(() => loadEnv({ ...base, NODE_ENV: 'production', ...s3Vars, S3_ENDPOINT: '' })).toThrow(
       /缺少：S3_ENDPOINT/,
     );
+    const whitespace = { ...base, NODE_ENV: 'production', ...s3Vars, S3_ENDPOINT: '   ' };
+    expect(() => loadEnv(whitespace)).toThrow(/缺少：S3_ENDPOINT/);
+    const dev = loadEnv({
+      ...base,
+      NODE_ENV: 'development',
+      STORAGE_DRIVER: '  ',
+      STORAGE_LOCAL_SHARED: '  ',
+      S3_ENDPOINT: '  ',
+    });
+    expect(dev.STORAGE_DRIVER).toBeUndefined();
+    expect(dev.STORAGE_LOCAL_SHARED).toBe(false);
+    expect(dev.S3_ENDPOINT).toBe('http://localhost:9000');
   });
 
   it('生产 + S3_* 齐全 → 通过', () => {
