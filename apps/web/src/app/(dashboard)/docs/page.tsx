@@ -48,6 +48,7 @@ const DOCS = [
   { slug: '07-engineering-standards', title: '工程规范', group: '工程' },
   { slug: '08-deployment', title: '生产部署指南', group: '工程' },
   { slug: '09-delivery-status', title: '交付说明', group: '工程' },
+  { slug: '10-load-testing', title: '压测报告', group: '工程' },
 ] as const;
 
 const DOCS_ROOT = join(process.cwd(), '..', '..', 'docs');

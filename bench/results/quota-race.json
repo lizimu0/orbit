@@ -1,0 +1,52 @@
+{
+  "name": "quota-race",
+  "at": "2026-12-07T13:28:50.110Z",
+  "env": {
+    "node": "v24.16.0",
+    "platform": "linux-x64"
+  },
+  "burst": 25,
+  "slots": 5,
+  "scenarios": [
+    {
+      "name": "A runsPerMonth",
+      "limit": 5,
+      "usedBefore": 0,
+      "usedAfter": 25,
+      "allowed": 5,
+      "overAdmitted": 20,
+      "accepted": 25,
+      "runsCreated": 25,
+      "codes": {
+        "202": 25
+      },
+      "rateLimited": 0,
+      "wallMs": 267,
+      "sample402": null
+    },
+    {
+      "name": "B llmTokensPerMonth",
+      "limit": 10000,
+      "tokensUsedBefore": 0,
+      "allowed": 5,
+      "overAdmitted": 0,
+      "redisHeldAfter": 10000,
+      "accepted": 5,
+      "runsCreated": 5,
+      "codes": {
+        "202": 5,
+        "402": 20
+      },
+      "rateLimited": 0,
+      "wallMs": 173,
+      "sample402": {
+        "dimension": "llmTokensPerMonth",
+        "used": 0,
+        "limit": 10000,
+        "requested": 2000,
+        "periodEnd": "2027-01-01T00:00:00.000Z",
+        "upgradeUrl": "/settings/billing"
+      }
+    }
+  ]
+}

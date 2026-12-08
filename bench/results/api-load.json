@@ -1,0 +1,191 @@
+{
+  "name": "api-load",
+  "at": "2026-12-07T13:15:46.304Z",
+  "env": {
+    "node": "v24.16.0",
+    "platform": "linux-x64"
+  },
+  "duration": 15,
+  "rows": [
+    {
+      "endpoint": "GET /healthz",
+      "connections": 10,
+      "durationS": 15.02,
+      "requests": 131805,
+      "rps": 8775.3,
+      "p50": 0.93,
+      "p95": 1.9,
+      "p99": 2.99,
+      "max": 24.6,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 131805
+      }
+    },
+    {
+      "endpoint": "GET /healthz",
+      "connections": 50,
+      "durationS": 15.01,
+      "requests": 137976,
+      "rps": 9192.3,
+      "p50": 5.11,
+      "p95": 6.96,
+      "p99": 11.13,
+      "max": 40.96,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 137976
+      }
+    },
+    {
+      "endpoint": "GET /readyz",
+      "connections": 10,
+      "durationS": 15.01,
+      "requests": 47501,
+      "rps": 3164.6,
+      "p50": 3.06,
+      "p95": 4.31,
+      "p99": 6.56,
+      "max": 87.79,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 47501
+      }
+    },
+    {
+      "endpoint": "GET /readyz",
+      "connections": 50,
+      "durationS": 15.01,
+      "requests": 59303,
+      "rps": 3950.9,
+      "p50": 12.02,
+      "p95": 17.71,
+      "p99": 28.64,
+      "max": 106.71,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 59303
+      }
+    },
+    {
+      "endpoint": "GET /v1/projects",
+      "connections": 10,
+      "durationS": 15.01,
+      "requests": 6665,
+      "rps": 444,
+      "p50": 21.4,
+      "p95": 28.71,
+      "p99": 47.75,
+      "max": 66.71,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 6665
+      }
+    },
+    {
+      "endpoint": "GET /v1/projects",
+      "connections": 50,
+      "durationS": 15.01,
+      "requests": 6759,
+      "rps": 450.3,
+      "p50": 107.83,
+      "p95": 133.35,
+      "p99": 141.41,
+      "max": 158.66,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 6759
+      }
+    },
+    {
+      "endpoint": "GET /v1/knowledge-bases",
+      "connections": 10,
+      "durationS": 15.01,
+      "requests": 6564,
+      "rps": 437.3,
+      "p50": 21.85,
+      "p95": 28.35,
+      "p99": 48.05,
+      "max": 143.21,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 6564
+      }
+    },
+    {
+      "endpoint": "GET /v1/knowledge-bases",
+      "connections": 50,
+      "durationS": 15.02,
+      "requests": 6488,
+      "rps": 432,
+      "p50": 111.94,
+      "p95": 140.96,
+      "p99": 154.57,
+      "max": 225.48,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 6488
+      }
+    },
+    {
+      "endpoint": "GET /v1/usage",
+      "connections": 10,
+      "durationS": 15.01,
+      "requests": 3169,
+      "rps": 211.1,
+      "p50": 45.22,
+      "p95": 63.52,
+      "p99": 82.48,
+      "max": 130.3,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 3169
+      }
+    },
+    {
+      "endpoint": "GET /v1/usage",
+      "connections": 50,
+      "durationS": 15.01,
+      "requests": 2718,
+      "rps": 181.1,
+      "p50": 269.04,
+      "p95": 308.11,
+      "p99": 330.32,
+      "max": 343.45,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 2718
+      }
+    }
+  ]
+}

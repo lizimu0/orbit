@@ -1,0 +1,151 @@
+{
+  "name": "vector-search-20000",
+  "at": "2026-12-07T13:27:27.251Z",
+  "env": {
+    "node": "v24.16.0",
+    "platform": "linux-x64"
+  },
+  "rows": 20000,
+  "queries": 100,
+  "concurrency": 8,
+  "limit": 10,
+  "dim": 1536,
+  "insertSeconds": 12.564,
+  "totalChunksWithEmbedding": 20000,
+  "modes": {
+    "no-index bench-kb-large": {
+      "serial": {
+        "n": 100,
+        "p50": 176.95,
+        "p95": 181.92,
+        "p99": 203.82,
+        "max": 215.62,
+        "qps": 5.6
+      },
+      "concurrent": {
+        "n": 100,
+        "p50": 588.93,
+        "p95": 643.97,
+        "p99": 668.13,
+        "max": 682.66,
+        "qps": 13.2
+      }
+    },
+    "no-index bench-kb-small": {
+      "serial": {
+        "n": 100,
+        "p50": 17.13,
+        "p95": 19.98,
+        "p99": 22.66,
+        "max": 24.77,
+        "qps": 55.4
+      },
+      "concurrent": {
+        "n": 100,
+        "p50": 67.38,
+        "p95": 95.51,
+        "p99": 99.36,
+        "max": 101.93,
+        "qps": 104.1
+      }
+    },
+    "with-index(产品SQL) bench-kb-large": {
+      "serial": {
+        "n": 100,
+        "p50": 175.59,
+        "p95": 182.99,
+        "p99": 201.03,
+        "max": 244.64,
+        "qps": 5.6
+      },
+      "concurrent": {
+        "n": 100,
+        "p50": 893.99,
+        "p95": 934.34,
+        "p99": 949.43,
+        "max": 966.44,
+        "qps": 8.8
+      },
+      "recallAt10": 1,
+      "avgReturned": 10,
+      "shortResultRatio": 0,
+      "planUsesHnsw": false
+    },
+    "with-index(产品SQL) bench-kb-small": {
+      "serial": {
+        "n": 100,
+        "p50": 17.5,
+        "p95": 19.15,
+        "p99": 20.21,
+        "max": 23.51,
+        "qps": 54.9
+      },
+      "concurrent": {
+        "n": 100,
+        "p50": 99.86,
+        "p95": 119.46,
+        "p99": 129.22,
+        "max": 130.93,
+        "qps": 77.2
+      },
+      "recallAt10": 1,
+      "avgReturned": 10,
+      "shortResultRatio": 0,
+      "planUsesHnsw": false
+    },
+    "forced-hnsw(后过滤对照) bench-kb-large": {
+      "serial": {
+        "n": 100,
+        "p50": 5.96,
+        "p95": 7.99,
+        "p99": 12.24,
+        "max": 13.7,
+        "qps": 144.4
+      },
+      "concurrent": {
+        "n": 100,
+        "p50": 21.52,
+        "p95": 45.35,
+        "p99": 53.11,
+        "max": 53.46,
+        "qps": 239.9
+      },
+      "recallAt10": 0.283,
+      "avgReturned": 10,
+      "shortResultRatio": 0,
+      "planUsesHnsw": true
+    },
+    "forced-hnsw(后过滤对照) bench-kb-small": {
+      "serial": {
+        "n": 100,
+        "p50": 7.35,
+        "p95": 8.56,
+        "p99": 8.88,
+        "max": 9.65,
+        "qps": 124.3
+      },
+      "concurrent": {
+        "n": 100,
+        "p50": 29.21,
+        "p95": 52.82,
+        "p99": 58.24,
+        "max": 62.07,
+        "qps": 203.3
+      },
+      "recallAt10": 0.236,
+      "avgReturned": 9,
+      "shortResultRatio": 0.39,
+      "planUsesHnsw": true
+    }
+  },
+  "plans": {
+    "noindex bench-kb-large": "Limit  (cost=1950.11..1950.13 rows=10 width=103)\n  ->  Sort  (cost=1950.11..1950.58 rows=189 width=103)\n        Sort Key: ((c.embedding <=> '<query>'::vector))\n        ->  Hash Join  (cost=14.30..1946.02 rows=189 width=103)\n              Hash Cond: (c.document_id = d.id)\n              ->  Seq Scan on document_chunks c  (cost=0.00..1882.00 rows=18000 width=73)\n                    Filter: ((embedding IS NOT NULL) AND (knowledge_base_id = ANY ('{bench-kb-large}'::text[])) AND (tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text) AND ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text))))\n              ->  Hash  (cost=14.27..14.27 rows=2 width=64)\n                    ->  Seq Scan on documents d  (cost=0.00..14.27 rows=2 width=64)\n                          Filter: ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text)))",
+    "noindex bench-kb-small": "Limit  (cost=1557.30..1557.32 rows=10 width=103)\n  ->  Sort  (cost=1557.30..1557.35 rows=21 width=103)\n        Sort Key: ((c.embedding <=> '<query>'::vector))\n        ->  Hash Join  (cost=75.09..1556.85 rows=21 width=103)\n              Hash Cond: (c.document_id = d.id)\n              ->  Bitmap Heap Scan on document_chunks c  (cost=60.79..1537.02 rows=2000 width=73)\n                    Recheck Cond: ((tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text) AND (knowledge_base_id = ANY ('{bench-kb-small}'::text[])))\n                    Filter: ((embedding IS NOT NULL) AND ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text))))\n                    ->  Bitmap Index Scan on document_chunks_scope_idx  (cost=0.00..60.29 rows=2000 width=0)\n                          Index Cond: ((tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text) AND (knowledge_base_id = ANY ('{bench-kb-small}'::text[])))\n              ->  Hash  (cost=14.27..14.27 rows=2 width=64)\n                    ->  Seq Scan on documents d  (cost=0.00..14.27 rows=2 width=64)\n                          Filter: ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text)))",
+    "hnsw bench-kb-large": "Limit  (cost=1272.11..1272.13 rows=10 width=103)\n  ->  Sort  (cost=1272.11..1272.58 rows=189 width=103)\n        Sort Key: ((c.embedding <=> '<query>'::vector))\n        ->  Hash Join  (cost=14.30..1268.02 rows=189 width=103)\n              Hash Cond: (c.document_id = d.id)\n              ->  Seq Scan on document_chunks c  (cost=0.00..1204.00 rows=18000 width=73)\n                    Filter: ((embedding IS NOT NULL) AND (knowledge_base_id = ANY ('{bench-kb-large}'::text[])) AND (tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text) AND ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text))))\n              ->  Hash  (cost=14.27..14.27 rows=2 width=64)\n                    ->  Seq Scan on documents d  (cost=0.00..14.27 rows=2 width=64)\n                          Filter: ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text)))",
+    "hnsw bench-kb-small": "Limit  (cost=812.57..812.60 rows=10 width=103)\n  ->  Sort  (cost=812.57..812.62 rows=21 width=103)\n        Sort Key: ((c.embedding <=> '<query>'::vector))\n        ->  Hash Join  (cost=75.09..812.12 rows=21 width=103)\n              Hash Cond: (c.document_id = d.id)\n              ->  Bitmap Heap Scan on document_chunks c  (cost=60.79..792.29 rows=2000 width=73)\n                    Recheck Cond: ((tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text) AND (knowledge_base_id = ANY ('{bench-kb-small}'::text[])))\n                    Filter: ((embedding IS NOT NULL) AND ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text))))\n                    ->  Bitmap Index Scan on document_chunks_scope_idx  (cost=0.00..60.29 rows=2000 width=0)\n                          Index Cond: ((tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text) AND (knowledge_base_id = ANY ('{bench-kb-small}'::text[])))\n              ->  Hash  (cost=14.27..14.27 rows=2 width=64)\n                    ->  Seq Scan on documents d  (cost=0.00..14.27 rows=2 width=64)\n                          Filter: ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text)))",
+    "direct bench-kb-large": "Limit  (cost=687.77..733.91 rows=10 width=33)\n  ->  Subquery Scan on t  (cost=687.77..1103.06 rows=90 width=33)\n        Filter: ((t.knowledge_base_id = ANY ('{bench-kb-large}'::text[])) AND (t.tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text))\n        ->  Limit  (cost=687.77..1101.68 rows=100 width=74)\n              ->  Index Scan using document_chunks_embedding_hnsw_idx on document_chunks c  (cost=687.77..83470.00 rows=20000 width=74)\n                    Order By: (embedding <=> '<query>'::vector)\n                    Filter: ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text)))",
+    "direct bench-kb-small": "Limit  (cost=687.77..1103.06 rows=10 width=33)\n  ->  Subquery Scan on t  (cost=687.77..1103.06 rows=10 width=33)\n        Filter: ((t.knowledge_base_id = ANY ('{bench-kb-small}'::text[])) AND (t.tenant_id = 'cmxdaaxpd0000nzwjxxg1fjyd'::text))\n        ->  Limit  (cost=687.77..1101.68 rows=100 width=74)\n              ->  Index Scan using document_chunks_embedding_hnsw_idx on document_chunks c  (cost=687.77..83470.00 rows=20000 width=74)\n                    Order By: (embedding <=> '<query>'::vector)\n                    Filter: ((COALESCE(current_setting('app.bypass_rls'::text, true), 'off'::text) = 'on'::text) OR (tenant_id = NULLIF(current_setting('app.current_tenant'::text, true), ''::text)))"
+  },
+  "indexBuildSeconds": 38.702,
+  "totalSeconds": 114.364
+}

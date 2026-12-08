@@ -1,0 +1,83 @@
+{
+  "name": "pool-exhaustion-pool1",
+  "at": "2026-12-07T13:17:20.378Z",
+  "env": {
+    "node": "v24.16.0",
+    "platform": "linux-x64"
+  },
+  "poolParams": {
+    "connection_limit": "1",
+    "pool_timeout": "1"
+  },
+  "path": "/v1/usage",
+  "rows": [
+    {
+      "phase": "load c=10",
+      "connections": 10,
+      "durationS": 10.01,
+      "requests": 1029,
+      "rps": 102.8,
+      "p50": 93.63,
+      "p95": 121.59,
+      "p99": 145.9,
+      "max": 163.04,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 1029
+      }
+    },
+    {
+      "phase": "load c=200",
+      "connections": 200,
+      "durationS": 10.04,
+      "requests": 1000,
+      "rps": 99.6,
+      "p50": 1831.31,
+      "p95": 1909.98,
+      "p99": 1930.75,
+      "max": 1954.95,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 1000
+      }
+    },
+    {
+      "phase": "recovery c=1",
+      "connections": 1,
+      "durationS": 5,
+      "requests": 475,
+      "rps": 95,
+      "p50": 9.99,
+      "p95": 12.67,
+      "p99": 18.65,
+      "max": 48.12,
+      "socketErrors": 0,
+      "timeouts": 0,
+      "non2xx": 0,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 475
+      }
+    }
+  ],
+  "burstCodes": {
+    "200": 106,
+    "500": 94
+  },
+  "errorSample": {
+    "status": 500,
+    "retryAfter": null,
+    "body": "{\"error\":{\"code\":\"INTERNAL_ERROR\",\"message\":\"服务器内部错误，请稍后重试\",\"requestId\":\"88176331-5328-4355-8f61-56ccb2481b6d\"}}"
+  },
+  "logLines": [
+    "{\"level\":50,\"time\":1796649433867,\"service\":\"orbit-api\",\"env\":\"production\",\"requestId\":\"ffb88b7a-189b-4e64-a05a-e441fa16d729\",\"err\":{\"type\":\"PrismaClientKnownRequestError\",\"message\":\"Timed out fetching a new connection from the connection pool. More info: http://pris.ly/d/connection-pool (Current connection pool timeout: 1, connection limit: 1)\",\"stack\":\"PrismaClientKnownRequestError: Timed out fetching a new connection from the connection pool. More info: http://pris.ly/d/connection-pool (Current connection pool timeout: 1, connection limit: 1)\\n    at Qr.transaction (/tmp/w-perf/node_modules/.pnpm/@prisma+client@6.19.3_prisma@6.19.3_typescript@5.9.3__typescript@5.9.3/node_modules/@prisma/client/runtime/library.js:111:11521)\\n    at async Proxy._transactionWithCallback (/tmp/w-perf/node_modules/.pnpm/@prisma+client@6.19.3_prisma@6.19.3_typescript@5.9.3__typescript@5.9.3/node_modules/@prisma/client/runtime/library.js:130:8044)\\n    at async Object.<anonymous> (file:///tmp/w-perf/apps/api/dist/main.js:11488:24)\",\"code\":\"P2024\",\"meta\":{\"connection_limit\":1,\"timeout\":1},\"clientVersion\":\"6.19.3\",\"name\":\"PrismaClientKnownRequestError\"},\"method\":\"GET\",\"url\":\"/v1/usage\",\"tenantId\":\"cmxdaaxpd0000nzwjxxg1fjyd\",\"msg\":\"unhandled error\"}",
+    "{\"level\":50,\"time\":1796649433875,\"service\":\"orbit-api\",\"env\":\"production\",\"requestId\":\"afd1cf12-8316-45e1-961e-198687280c94\",\"err\":{\"type\":\"PrismaClientKnownRequestError\",\"message\":\"Timed out fetching a new connection from the connection pool. More info: http://pris.ly/d/connection-pool (Current connection pool timeout: 1, connection limit: 1)\",\"stack\":\"PrismaClientKnownRequestError: Timed out fetching a new connection from the connection pool. More info: http://pris.ly/d/connection-pool (Current connection pool timeout: 1, connection limit: 1)\\n    at Qr.transaction (/tmp/w-perf/node_modules/.pnpm/@prisma+client@6.19.3_prisma@6.19.3_typescript@5.9.3__typescript@5.9.3/node_modules/@prisma/client/runtime/library.js:111:11521)\\n    at async Proxy._transactionWithCallback (/tmp/w-perf/node_modules/.pnpm/@prisma+client@6.19.3_prisma@6.19.3_typescript@5.9.3__typescript@5.9.3/node_modules/@prisma/client/runtime/library.js:130:8044)\\n    at async Object.<anonymous> (file:///tmp/w-perf/apps/api/dist/main.js:11488:24)\",\"code\":\"P2024\",\"meta\":{\"connection_limit\":1,\"timeout\":1},\"clientVersion\":\"6.19.3\",\"name\":\"PrismaClientKnownRequestError\"},\"method\":\"GET\",\"url\":\"/v1/usage\",\"tenantId\":\"cmxdaaxpd0000nzwjxxg1fjyd\",\"msg\":\"unhandled error\"}",
+    "{\"level\":50,\"time\":1796649433878,\"service\":\"orbit-api\",\"env\":\"production\",\"requestId\":\"a5c9a911-3186-4c03-a2a0-f7382a28f469\",\"err\":{\"type\":\"PrismaClientKnownRequestError\",\"message\":\"Timed out fetching a new connection from the connection pool. More info: http://pris.ly/d/connection-pool (Current connection pool timeout: 1, connection limit: 1)\",\"stack\":\"PrismaClientKnownRequestError: Timed out fetching a new connection from the connection pool. More info: http://pris.ly/d/connection-pool (Current connection pool timeout: 1, connection limit: 1)\\n    at Qr.transaction (/tmp/w-perf/node_modules/.pnpm/@prisma+client@6.19.3_prisma@6.19.3_typescript@5.9.3__typescript@5.9.3/node_modules/@prisma/client/runtime/library.js:111:11521)\\n    at async Proxy._transactionWithCallback (/tmp/w-perf/node_modules/.pnpm/@prisma+client@6.19.3_prisma@6.19.3_typescript@5.9.3__typescript@5.9.3/node_modules/@prisma/client/runtime/library.js:130:8044)\\n    at async Object.<anonymous> (file:///tmp/w-perf/apps/api/dist/main.js:11488:24)\",\"code\":\"P2024\",\"meta\":{\"connection_limit\":1,\"timeout\":1},\"clientVersion\":\"6.19.3\",\"name\":\"PrismaClientKnownRequestError\"},\"method\":\"GET\",\"url\":\"/v1/usage\",\"tenantId\":\"cmxdaaxpd0000nzwjxxg1fjyd\",\"msg\":\"unhandled error\"}"
+  ]
+}

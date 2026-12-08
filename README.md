@@ -85,7 +85,7 @@ packages/
   storage/   对象存储（本地 / 内存 / S3）
   ui/        设计系统组件
 
-docs/        10 份文档（架构 / ADR / 计费 / 安全 / 部署 / 交付状态）
+docs/        11 份文档（架构 / ADR / 计费 / 安全 / 部署 / 交付状态 / 压测报告）
 e2e/         浏览器 E2E 脚本
 ```
 
@@ -110,26 +110,26 @@ e2e/         浏览器 E2E 脚本
 
 首次部署前必读 → [`docs/09-delivery-status.md`](docs/09-delivery-status.md)
 
-仍未验证项（详见 docs/09 §2、§4、§5）：
+仍未验证项（详见 docs/09 §2、§4、§5 与 [`docs/10-load-testing.md`](docs/10-load-testing.md)）：
 
-- 压力测试 / 并发竞争与连接池耗尽（无容量数据）
+- 生产级压力测试（2 vCPU 单机基准与 2 万条向量检索已初测，见 `docs/10`；10 万条以上、PgBouncer、LLM/Worker 并发仍未实测）
 - 多副本多机部署尚未实测（对象存储已改为生产默认 S3，缺配置启动即失败；单机 `local` 需显式 `STORAGE_LOCAL_SHARED=true`）
-- 向量索引在 1 万条以上数据时的性能
 
 ## 文档索引
 
-| 文档                                                             | 内容                                 |
-| ---------------------------------------------------------------- | ------------------------------------ |
-| [01-vision](docs/01-vision.md)                                   | 产品定位与目标用户                   |
-| [02-architecture](docs/02-architecture.md)                       | 系统架构与关键流程                   |
-| [02b-adr](docs/02b-adr.md)                                       | 13 条技术选型决策记录                |
-| [03-roadmap](docs/03-roadmap.md)                                 | 里程碑规划                           |
-| [04-llm-gateway-and-rag](docs/04-llm-gateway-and-rag.md)         | 模型网关与检索实现细节               |
-| [05-billing-and-metering](docs/05-billing-and-metering.md)       | 计费模型与已知缺陷                   |
-| [06-security-and-compliance](docs/06-security-and-compliance.md) | 威胁模型与防护                       |
-| [07-engineering-standards](docs/07-engineering-standards.md)     | 代码规范与已知技术债                 |
-| [08-deployment](docs/08-deployment.md)                           | 生产部署指南                         |
-| [09-delivery-status](docs/09-delivery-status.md)                 | **交付状态：验证了什么、没验证什么** |
+| 文档                                                             | 内容                                    |
+| ---------------------------------------------------------------- | --------------------------------------- |
+| [01-vision](docs/01-vision.md)                                   | 产品定位与目标用户                      |
+| [02-architecture](docs/02-architecture.md)                       | 系统架构与关键流程                      |
+| [02b-adr](docs/02b-adr.md)                                       | 13 条技术选型决策记录                   |
+| [03-roadmap](docs/03-roadmap.md)                                 | 里程碑规划                              |
+| [04-llm-gateway-and-rag](docs/04-llm-gateway-and-rag.md)         | 模型网关与检索实现细节                  |
+| [05-billing-and-metering](docs/05-billing-and-metering.md)       | 计费模型与已知缺陷                      |
+| [06-security-and-compliance](docs/06-security-and-compliance.md) | 威胁模型与防护                          |
+| [07-engineering-standards](docs/07-engineering-standards.md)     | 代码规范与已知技术债                    |
+| [08-deployment](docs/08-deployment.md)                           | 生产部署指南                            |
+| [09-delivery-status](docs/09-delivery-status.md)                 | **交付状态：验证了什么、没验证什么**    |
+| [10-load-testing](docs/10-load-testing.md)                       | 压测报告（`bench/` 可复现）与发现的问题 |
 
 ## 项目取舍
 
