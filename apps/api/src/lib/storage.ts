@@ -1,15 +1,15 @@
 import { mkdir } from 'node:fs/promises';
-import { getEnv, resolveStorageDir } from '@orbit/config';
-import { createStorage, type ObjectStorage } from '@orbit/storage';
+import { resolveStorageDir, storageOptionsFromEnv } from '@orbit/config';
+import { createStorage, LocalFileStorage, type ObjectStorage } from '@orbit/storage';
 
 /**
  * 对象存储的进程级单例。
  *
  * 选择逻辑在 `@orbit/storage` 的 `createStorage`（api 与 worker 共用，
  * 防止两边驱动不一致导致「写进去读不到」）：
- *   - NODE_ENV=test 或 STORAGE_DRIVER=memory → 内存（测试用，重启即丢）
- *   - STORAGE_DRIVER=s3 → S3 兼容存储（AWS S3 / MinIO / R2，见 env.S3_*）
- *   - 其余 → 本地文件系统（开发默认，目录见下）
+ *   - NODE_ENV=test 或 STORAGE_DRIVER=memory → 内存（测试用，重启即丢；生产禁止）
+ *   - STORAGE_DRIVER=s3 → S3 兼容存储（AWS S3 / MinIO / R2，见 env.S3_*）；**生产缺省**
+ *   - STORAGE_DRIVER=local → 本地文件系统（开发缺省；生产需 STORAGE_LOCAL_SHARED=true）
  */
 let storage: ObjectStorage | null = null;
 
@@ -32,20 +32,7 @@ function storageBaseDir(): string {
 }
 
 function driverFor(): ObjectStorage {
-  const env = getEnv();
-  return createStorage({
-    driver: process.env.STORAGE_DRIVER,
-    isTest: process.env.NODE_ENV === 'test',
-    localDir: storageBaseDir(),
-    s3: {
-      endpoint: env.S3_ENDPOINT,
-      region: env.S3_REGION,
-      bucket: env.S3_BUCKET,
-      accessKeyId: env.S3_ACCESS_KEY_ID,
-      secretAccessKey: env.S3_SECRET_ACCESS_KEY,
-      forcePathStyle: env.S3_FORCE_PATH_STYLE,
-    },
-  });
+  return createStorage(storageOptionsFromEnv());
 }
 
 export function getStorage(): ObjectStorage {
@@ -58,10 +45,18 @@ export function __setStorageForTests(next: ObjectStorage | null): void {
   storage = next;
 }
 
-/** 启动时确保本地存储目录存在（否则首次上传会因父目录缺失而失败） */
-export async function ensureStorageReady(): Promise<void> {
-  // memory / s3 驱动不需要本地目录
-  const driver = process.env.STORAGE_DRIVER ?? 'local';
-  if (process.env.NODE_ENV === 'test' || driver !== 'local') return;
-  await mkdir(storageBaseDir(), { recursive: true });
+/**
+ * 启动时构造存储驱动并做准备工作 —— **配置错误在启动时失败，而不是首次上传时**。
+ *
+ * ⚠️ 早期这个函数只在 local 驱动下 mkdir，而且**没有任何地方调用它**；
+ *   `getStorage()` 是懒加载，于是 STORAGE_DRIVER 拼错、S3 配置非法这类
+ *   factory 里写明「构造时失败」的错误，实际要等到第一次上传才抛 ——
+ *   API 早已对外服务、健康检查全绿。现在由 main.ts 在 listen 之前调用。
+ */
+export async function ensureStorageReady(): Promise<ObjectStorage> {
+  const instance = getStorage();
+  if (instance instanceof LocalFileStorage) {
+    await mkdir(storageBaseDir(), { recursive: true });
+  }
+  return instance;
 }

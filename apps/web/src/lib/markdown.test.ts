@@ -112,6 +112,20 @@ describe('renderMarkdown：XSS 防护（关键）', () => {
     expect(html).not.toContain('evil.example');
   });
 
+  it('反斜杠变体的协议相对地址被丢弃（/\\ 与 \\\\ 会被浏览器当成 //）', () => {
+    for (const href of ['/\\evil.example/x', '\\\\evil.example/x', '\\/evil.example/x']) {
+      const html = renderMarkdown(`[x](${href})`);
+      expect(html, href).not.toContain('evil.example');
+      expect(html, href).not.toContain('<a ');
+    }
+  });
+
+  it('夹带制表符的协议相对地址被丢弃（浏览器会先删掉 TAB）', () => {
+    const html = renderMarkdown('[x](/\t/evil.example/x)');
+    expect(html).not.toContain('evil.example');
+    expect(html).not.toContain('<a ');
+  });
+
   it('http/https 链接保留并加 noopener', () => {
     const html = renderMarkdown('[官网](https://example.com)');
     expect(html).toContain('href="https://example.com"');

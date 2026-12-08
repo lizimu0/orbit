@@ -2,7 +2,8 @@
 # Orbit — 生产部署编排
 #
 # 与 docker-compose.yml（本地开发）的区别：
-#   - 不含 MinIO / Mailpit，API 与 Worker 共用持久化文件卷
+#   - 不含 MinIO / Mailpit；对象存储默认走外部 S3 兼容服务（STORAGE_DRIVER=s3）。
+#     单机部署也可显式改用共享命名卷（STORAGE_DRIVER=local + STORAGE_LOCAL_SHARED=true）
 #   - 应用服务有 restart 策略、资源限制、健康检查
 #   - **迁移作为独立的一次性服务**先跑，应用服务依赖它完成
 #   - 所有密钥从环境变量注入，不写死
@@ -78,6 +79,29 @@ x-app-env: &app-env
   BILLING_MODE: ${BILLING_MODE:-mock}
   RATE_LIMIT_GLOBAL_PER_MIN: ${RATE_LIMIT_GLOBAL_PER_MIN:-600}
   RATE_LIMIT_AUTH_PER_MIN: ${RATE_LIMIT_AUTH_PER_MIN:-20}
+  # ── 对象存储（多副本部署的关键配置，见 docs/08 §5.1） ──
+  #
+  #   api 写入上传文件、worker 读出来解析 —— 两者必须看到**同一份对象**。
+  #
+  #   s3（默认）  S3 / R2 / MinIO 等兼容存储。多机、多副本、滚动更新都安全。
+  #               缺 S3_ENDPOINT / S3_BUCKET / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY
+  #               时 api 与 worker **启动即失败**（不会带着本地盘悄悄跑起来）。
+  #   local       写到下面的 app-storage 命名卷。只有当**所有** api / worker 容器
+  #               都在同一台机器、挂同一个卷时才正确（本文件的单机拓扑满足），
+  #               所以必须同时设置 STORAGE_LOCAL_SHARED=true 作为显式声明。
+  #               扩到多机（Swarm / K8s / 多台 compose）前必须切回 s3。
+  #
+  # ⚠️ 早期版本这里只传 STORAGE_DIR、不传 STORAGE_DRIVER 与 S3_*：
+  #   .env.production.example 里填好的 S3 配置**根本进不了容器**，
+  #   进程按缺省 local 写本地卷 —— 单机碰巧能用，多机时 worker 读不到文件。
+  STORAGE_DRIVER: ${STORAGE_DRIVER:-s3}
+  STORAGE_LOCAL_SHARED: ${STORAGE_LOCAL_SHARED:-false}
+  S3_ENDPOINT: ${S3_ENDPOINT:-}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-false}
   STORAGE_DIR: /app/.data/storage
 
 x-runtime-build: &runtime-build
@@ -164,6 +188,7 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+    # 仅 STORAGE_DRIVER=local 时使用；api 与 worker 必须挂**同一个**卷
     volumes:
       - app-storage:/app/.data/storage
     deploy:
@@ -189,6 +214,7 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+    # 仅 STORAGE_DRIVER=local 时使用；必须与 api 是同一个卷
     volumes:
       - app-storage:/app/.data/storage
     deploy:
@@ -201,6 +227,8 @@ services:
 volumes:
   postgres-data:
   redis-data:
+  # 本地存储驱动的共享卷。命名卷只在**单个 Docker 主机**内共享 ——
+  # 这正是 STORAGE_LOCAL_SHARED=true 所声明的前提。
   app-storage:
 
   # -----------------------------------------------------------------------------

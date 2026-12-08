@@ -51,6 +51,9 @@ export async function startApi({ port = 4100, env = {} } = {}) {
       LOG_LEVEL: 'error',
       PORT: String(port),
       API_PORT: String(port),
+      // 生产环境对象存储默认 s3（缺凭据会启动即失败）；单机压测未显式指定驱动时默认走本地共享卷
+      STORAGE_DRIVER: process.env.STORAGE_DRIVER?.trim() || 'local',
+      STORAGE_LOCAL_SHARED: process.env.STORAGE_LOCAL_SHARED?.trim() || 'true',
       // 压测要测的是服务本身，全局限流放开（鉴权/路由级限流保留）
       RATE_LIMIT_GLOBAL_PER_MIN: process.env.BENCH_GLOBAL_RATE_LIMIT ?? '100000000',
       ...env,

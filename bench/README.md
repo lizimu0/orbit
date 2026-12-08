@@ -50,7 +50,7 @@ node bench/vector-search.mjs --rows 20000 --queries 100 --concurrency 8
 node bench/quota-race.mjs --burst 25 --slots 5
 ```
 
-- 每个脚本自己拉起一个 API 子进程（默认端口 4100~4102，`NODE_ENV=production`），跑完即关。
+- 每个脚本自己拉起一个 API 子进程（默认端口 4100~4102，`NODE_ENV=production`），跑完即关；未显式设置 `STORAGE_DRIVER` 时自动注入 `STORAGE_DRIVER=local` 与 `STORAGE_LOCAL_SHARED=true`（与生产默认 S3 的启动检查兼容）。
 - 全局 IP 限流通过 `BENCH_GLOBAL_RATE_LIMIT` 放开（默认 1e8）；鉴权 / 路由级限流保持原样。
 - 结果写到 `bench/results/<场景>.json`（仓库里提交的是报告引用的那一份原始数据）。
 - `vector-search` 结束时删除压测数据，并保证 `document_chunks_embedding_hnsw_idx` 存在（`--keep` 保留数据）。

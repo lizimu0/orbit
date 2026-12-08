@@ -23,7 +23,7 @@ const lineItemSchema = z.object({
   quantity: z.number().optional(),
   unitPrice: z.number().optional(),
   amountUsd: z.number(),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
 });
 
 const invoiceSchema = z.object({

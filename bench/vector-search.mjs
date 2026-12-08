@@ -219,7 +219,10 @@ try {
     const c = await runtime.connect();
     try {
       await c.query('BEGIN');
-      await c.query(`SELECT set_config('app.current_tenant', $1, true)`, [tenantId]);
+      await c.query(
+        `SELECT set_config('app.bypass_rls', 'off', true), set_config('app.current_tenant', $1, true)`,
+        [tenantId],
+      );
       await c.query('SET LOCAL hnsw.ef_search = 100');
       if (sql === DIRECT_SQL)
         await c.query('SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off');
@@ -229,6 +232,9 @@ try {
       return r.rows
         .map((x) => x['QUERY PLAN'].replace(/'\[[^\]]*\]'::vector/g, "'<query>'::vector"))
         .join('\n');
+    } catch (e) {
+      await c.query('ROLLBACK').catch(() => {});
+      throw e;
     } finally {
       c.release();
     }
@@ -247,10 +253,18 @@ try {
     console.log(`无索引 ${kb}: 串行`, serial.stats, ` 并发${CONC}`, conc.stats);
   }
 
-  // 3) 建索引（之后：产品 SQL 看规划器是否走 HNSW；再跑无 JOIN 对照）
+  // 3) 建索引（必须在同一条连接上设 maintenance_work_mem 并执行 CREATE INDEX，避免落到池内不同连接）
   const tIdx = Date.now();
-  await admin.query(`SET maintenance_work_mem = '${process.env.BENCH_MAINT_MEM ?? '256MB'}'`);
-  await admin.query(INDEX_DDL);
+  const idxClient = await admin.connect();
+  try {
+    await idxClient.query(`SELECT set_config('maintenance_work_mem', $1, false)`, [
+      process.env.BENCH_MAINT_MEM ?? '256MB',
+    ]);
+    await idxClient.query(INDEX_DDL);
+  } finally {
+    await idxClient.query('RESET maintenance_work_mem').catch(() => {});
+    idxClient.release();
+  }
   result.indexBuildSeconds = (Date.now() - tIdx) / 1000;
   console.log(`HNSW 建索引：${result.indexBuildSeconds}s`);
 

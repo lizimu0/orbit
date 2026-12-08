@@ -17,6 +17,7 @@
  * 需要 worker **不在运行**（否则 run 会被消费并写入 usage，改变基线）。
  */
 import { connect } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 import { parseArgs } from 'node:util';
 import { adminPool, login, saveResult, startApi } from './lib.mjs';
 
@@ -32,29 +33,86 @@ const SLOTS = Number(values.slots);
 const RUN_ESTIMATED_TOKENS = 2000; // packages/config/src/constants.ts（输入很短时取该下限）
 const HOLD_PREFIX = 'orbit:quota:hold:';
 
-/** 极简 RESP 客户端：只为压测前清理预占 key，不引入额外依赖 */
+/** 按 RESP2 帧界解析单条回复，避免 TCP 分包或 AUTH 流水线导致提前截断。 */
+function parseRespReply(buf, offset) {
+  if (offset >= buf.length) return null;
+  const crlf = buf.indexOf('\r\n', offset);
+  if (crlf === -1) return null;
+  const prefix = String.fromCharCode(buf[offset]);
+  const line = buf.subarray(offset + 1, crlf).toString('utf8');
+  if (prefix === '+' || prefix === '-' || prefix === ':') {
+    return { type: prefix, value: prefix === ':' ? Number(line) : line, next: crlf + 2 };
+  }
+  if (prefix === '$') {
+    const len = Number(line);
+    if (len === -1) return { type: '$', value: null, next: crlf + 2 };
+    const end = crlf + 2 + len;
+    if (buf.length < end + 2) return null;
+    return { type: '$', value: buf.subarray(crlf + 2, end).toString('utf8'), next: end + 2 };
+  }
+  throw new Error(`不支持的 RESP 前缀：${prefix}`);
+}
+
+/** 极简 RESP 客户端：只为压测前清理/读取预占 key，不引入额外依赖 */
 function redisCmd(...args) {
   const u = new URL(process.env.REDIS_URL ?? 'redis://localhost:6379');
+  const cmds = [];
+  if (u.password) {
+    cmds.push(
+      u.username
+        ? ['AUTH', decodeURIComponent(u.username), decodeURIComponent(u.password)]
+        : ['AUTH', decodeURIComponent(u.password)],
+    );
+  }
+  const db = u.pathname.replace(/^\//, '');
+  if (db) cmds.push(['SELECT', db]);
+  cmds.push(args);
+
   return new Promise((resolve, reject) => {
-    const s = connect(Number(u.port || 6379), u.hostname);
-    let buf = '';
-    s.on('data', (d) => {
-      buf += d.toString();
-      if (buf.endsWith('\r\n')) {
-        s.end();
-        resolve(buf.trim());
+    const port = Number(u.port || 6379);
+    const s =
+      u.protocol === 'rediss:'
+        ? tlsConnect({ port, host: u.hostname, servername: u.hostname })
+        : connect(port, u.hostname);
+    let buf = Buffer.alloc(0);
+    let done = false;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      s.destroy();
+      if (err) reject(err);
+      else resolve(val);
+    };
+    s.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      try {
+        let offset = 0;
+        const replies = [];
+        while (replies.length < cmds.length) {
+          const parsed = parseRespReply(buf, offset);
+          if (!parsed) return;
+          replies.push(parsed);
+          offset = parsed.next;
+        }
+        const errReply = replies.find((r) => r.type === '-');
+        if (errReply) {
+          finish(new Error(`Redis 错误：${errReply.value}`));
+          return;
+        }
+        finish(null, replies[replies.length - 1].value);
+      } catch (e) {
+        finish(e);
       }
     });
-    s.on('error', reject);
-    const parts = [...(u.password ? [['AUTH', decodeURIComponent(u.password)]] : []), args];
-    s.write(
-      parts
-        .map(
-          (a) =>
-            `*${a.length}\r\n${a.map((x) => `$${Buffer.byteLength(String(x))}\r\n${x}\r\n`).join('')}`,
-        )
-        .join(''),
-    );
+    s.on('error', (e) => finish(e));
+    s.on('close', () => finish(new Error('Redis 连接在收到完整响应前关闭')));
+    const payload = cmds
+      .map(
+        (a) =>
+          `*${a.length}\r\n${a.map((x) => `$${Buffer.byteLength(String(x))}\r\n${x}\r\n`).join('')}`,
+      )
+      .join('');
+    s.write(payload);
   });
 }
 
@@ -62,6 +120,7 @@ const admin = adminPool();
 const api = await startApi({ port: Number(values.port) });
 const out = { burst: BURST, slots: SLOTS, scenarios: [] };
 let originalOverrides = null;
+let hasOriginalOverrides = false;
 let tenantId = null;
 try {
   const auth = await login(api.base);
@@ -70,7 +129,9 @@ try {
     'SELECT overrides FROM subscriptions WHERE tenant_id = $1',
     [tenantId],
   );
+  if (!subs[0]) throw new Error(`租户 ${tenantId} 没有 subscription 行（先跑 pnpm db:seed）`);
   originalOverrides = subs[0].overrides;
+  hasOriginalOverrides = true;
   const { rows: agents } = await admin.query(
     'SELECT id FROM agents WHERE tenant_id = $1 AND active_version_id IS NOT NULL LIMIT 1',
     [tenantId],
@@ -160,9 +221,8 @@ try {
   const tokLimit = u2.tokensUsed + SLOTS * RUN_ESTIMATED_TOKENS;
   await setOverrides({ rateLimitPerMin: 1e9, runsPerMonth: -1, llmTokensPerMonth: tokLimit });
   const b = await burst('tokens');
-  // RESP bulk string：`$<len>\r\n<value>` 或 `$-1`（不存在）
   const heldRaw = await redisCmd('GET', monthKey);
-  const held = heldRaw.startsWith('$-1') ? 0 : Number(heldRaw.split('\r\n').pop());
+  const held = heldRaw === null ? 0 : Number(heldRaw);
   out.scenarios.push({
     name: 'B llmTokensPerMonth',
     limit: tokLimit,
@@ -178,10 +238,10 @@ try {
 
   saveResult('quota-race', out);
 } finally {
-  if (tenantId && originalOverrides) {
+  if (tenantId && hasOriginalOverrides) {
     await admin.query('UPDATE subscriptions SET overrides = $2::jsonb WHERE tenant_id = $1', [
       tenantId,
-      JSON.stringify(originalOverrides),
+      originalOverrides === null ? null : JSON.stringify(originalOverrides),
     ]);
   }
   // 清掉压测产生的 QUEUED run 及其预占，避免影响后续轮次

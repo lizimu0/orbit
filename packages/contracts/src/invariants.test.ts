@@ -490,6 +490,18 @@ describe('B2. 每条不变量都能抓到植入的违规', () => {
     expect(v.length).toBe(1);
   });
 
+  it('通过 storageOptionsFromEnv()（内部用 resolveStorageDir）→ 不报', () => {
+    const ok = `
+      storage ??= createStorage(storageOptionsFromEnv());
+    `;
+    const v = violationsOf(
+      'api 与 worker 必须共用 resolveStorageDir',
+      'apps/worker/src/processors/document-ingest.ts',
+      ok,
+    );
+    expect(v.length).toBe(0);
+  });
+
   it('零参数调用 resolveStorageDir → 不报', () => {
     const ok = `
       function storageBaseDir(): string {

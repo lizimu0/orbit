@@ -13,7 +13,7 @@
     "clean": "rimraf .turbo dist"
   },
   "dependencies": {
-    "zod": "^3.25.76"
+    "zod": "catalog:"
   },
   "devDependencies": {
     "rimraf": "^6.0.1",

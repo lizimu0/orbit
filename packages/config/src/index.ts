@@ -28,6 +28,8 @@ export {
   isProduction,
   isTest,
   loadEnv,
+  PRODUCTION_S3_REQUIRED_VARS,
   resetEnvCache,
+  storageOptionsFromEnv,
 } from './env.js';
 export { REDIS_READY_TIMEOUT_MS, waitForRedisReady } from './redis-ready.js';

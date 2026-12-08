@@ -105,7 +105,7 @@ export const queryBoolean = z.union([z.boolean(), z.string()]).transform((value,
   if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
   if (['false', '0', 'no', 'off'].includes(normalized)) return false;
   ctx.addIssue({
-    code: z.ZodIssueCode.custom,
+    code: 'custom',
     message: `布尔参数值非法：${value}（接受 true/false、1/0、yes/no、on/off）`,
   });
   return z.NEVER;
@@ -123,7 +123,7 @@ export const queryBooleanWithDefault = (fallback: boolean) =>
       if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
       if (['false', '0', 'no', 'off'].includes(normalized)) return false;
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: `布尔参数值非法：${value}（接受 true/false、1/0、yes/no、on/off）`,
       });
       return z.NEVER;
@@ -317,7 +317,7 @@ export type RunDto = z.infer<typeof runSchema>;
 
 export const startRunInputSchema = z.object({
   agentId: z.string(),
-  input: z.record(z.unknown()).default({}),
+  input: z.record(z.string(), z.unknown()).default({}),
   /** 客户端幂等键：重试不会重复执行、重复计费 */
   idempotencyKey: z.string().max(128).optional(),
 });

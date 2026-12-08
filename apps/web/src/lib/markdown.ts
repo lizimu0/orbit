@@ -46,9 +46,23 @@ function escapeHtml(input: string): string {
  *   现在先挡掉 `//` 开头，再判断站内。多余的 `///` 同理拦下。
  */
 function safeHref(raw: string): string | null {
-  const href = raw.trim();
-  // 协议相对（// 或更多斜杠开头）→ 会被浏览器解析成外站，必须拒绝
-  if (/^\/{2,}/.test(href)) return null;
+  /**
+   * ── 反斜杠与制表符同样能构成协议相对 URL ──
+   *
+   *   WHATWG URL 解析器会先**删除** URL 中的 TAB / LF / CR，
+   *   并把特殊协议（http/https）下的 `\` 当作 `/`：
+   *
+   *     '/\\evil.example'  → https://evil.example/   （外站）
+   *     '\\\\evil.example' → https://evil.example/   （外站）
+   *     '/\t/evil.example' → https://evil.example/   （外站）
+   *
+   *   只挡 `//` 会被这几种写法绕过。这里先按浏览器的规则剥掉 TAB/LF/CR，
+   *   再拒绝任何以两个「斜杠或反斜杠」开头的目标。
+   *   与 `safe-redirect.ts` 的防护保持同一口径。
+   */
+  const href = raw.trim().replace(/[\t\n\r]/g, '');
+  // 协议相对（`//`、`/\`、`\\` 等开头）→ 会被浏览器解析成外站，必须拒绝
+  if (/^[/\\]{2}/.test(href)) return null;
   if (href.startsWith('/') || href.startsWith('#')) return href;
   if (/^https?:\/\//i.test(href)) return href;
   return null;
