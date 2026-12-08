@@ -191,10 +191,27 @@ const README = join(repoRoot, 'README.md');
 try {
   const agents = readFileSync(AGENTS, 'utf8');
 
-  // 「pnpm test  # N 个单元测试」
-  const agentsTests = /pnpm test\s+#\s*(\d+)\s*个单元测试/.exec(agents);
-  if (agentsTests && Number(agentsTests[1]) !== actualTests) {
-    problems.push(`AGENTS.md 测试数不一致：写 ${agentsTests[1]}，实际 ${actualTests}`);
+  /**
+   * 「pnpm test  # N 个单元测试」与叙述里的「N 单测」。
+   *
+   * ⚠️ README 早期没纳入这项校验：AGENTS.md 已经写到 1146 时，
+   *   README 仍停在「1129 个单元测试」与「573 单测」—— 两个数字互相矛盾，
+   *   且都和实际不符，CI 一直是绿的。现在两份文件同一口径、逐处核对。
+   */
+  const readme = readFileSync(README, 'utf8');
+  for (const [name, source] of [
+    ['AGENTS.md', agents],
+    ['README.md', readme],
+  ]) {
+    const claims = [
+      ...findAll(source, /pnpm test\s+#\s*(\d+)\s*个单元测试/),
+      ...findAll(source, /(\d+)\s*单测/),
+    ];
+    for (const claim of claims) {
+      if (claim.value !== actualTests) {
+        problems.push(`${name}:${claim.line} 测试数不一致：写 ${claim.value}，实际 ${actualTests}`);
+      }
+    }
   }
 
   // 「web/  Next.js（N 个页面：...）」
@@ -213,7 +230,7 @@ try {
 
   for (const [name, source] of [
     ['AGENTS.md', agents],
-    ['README.md', readFileSync(README, 'utf8')],
+    ['README.md', readme],
   ]) {
     const m = /(\d+)\s*个页面/.exec(source);
     if (m && Number(m[1]) !== actualPages) {

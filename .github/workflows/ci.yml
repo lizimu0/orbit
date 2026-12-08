@@ -11,6 +11,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 最小权限：CI 只需要读代码。默认 GITHUB_TOKEN 在部分仓库/组织设置下带写权限，
+# 一旦某个第三方 action 被投毒，写权限就能改代码或发版。显式收紧。
+permissions:
+  contents: read
+
 env:
   # CI 里 DATABASE_URL 只是让 Prisma 生成/校验通过，不会真的连库
   DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
@@ -21,6 +26,8 @@ jobs:
   verify:
     name: 类型检查 / Lint / 测试 / 构建
     runs-on: ubuntu-latest
+    # 防止卡死的任务（如等待服务就绪）默认跑满 6 小时占用 runner
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -64,6 +71,7 @@ jobs:
   db-verify:
     name: 数据库层验证（真实 PG 语义）
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -84,6 +92,7 @@ jobs:
   e2e-verify:
     name: 端到端验证（SSE / 计费 / 工具 / 审批）
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -112,6 +121,7 @@ jobs:
   browser-e2e:
     name: 浏览器 E2E（真实 Chrome）
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -146,12 +156,17 @@ jobs:
   docker-build:
     name: 生产镜像与空库部署
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       POSTGRES_PASSWORD: orbit_ci_admin
       MIGRATION_DATABASE_URL: postgresql://orbit_admin:orbit_ci_admin@postgres:5432/orbit
       DATABASE_URL: postgresql://orbit_app:orbit_ci_app@postgres:5432/orbit
       APP_URL: http://localhost:3000
       API_URL: http://localhost:4000
+      # CI 是单机拓扑：api 与 worker 挂同一个命名卷，显式声明后可用 local 驱动。
+      # 生产缺省是 s3（见下面「缺 S3 配置时启动即失败」一步）。
+      STORAGE_DRIVER: local
+      STORAGE_LOCAL_SHARED: "true"
     steps:
       - uses: actions/checkout@v4
 
@@ -168,6 +183,21 @@ jobs:
             sleep 2
           done
           exit 1
+
+      - name: 生产缺 S3 配置时启动即失败（多副本存储防护）
+        run: |
+          # 镜像已在上一步构建。驱动设为 s3、S3_* 为空 → api 必须在解析环境变量时退出，
+          # 而不是带着本地盘跑起来（多机部署时 worker 会读不到 API 写入的文件）。
+          set +e
+          out=$(timeout 120 docker compose -f docker-compose.prod.yml run --rm --no-deps \
+            -e STORAGE_DRIVER=s3 -e STORAGE_LOCAL_SHARED=false api 2>&1)
+          code=$?
+          set -e
+          echo "$out" | tail -n 20
+          if [ "$code" -eq 0 ] || [ "$code" -eq 124 ]; then
+            echo "期望启动失败，实际退出码 $code"; exit 1
+          fi
+          echo "$out" | grep -F 'S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY'
 
       - name: 输出部署日志
         if: failure()

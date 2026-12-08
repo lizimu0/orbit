@@ -9,12 +9,21 @@
  *   server.listen({ port: env.API_PORT });
  */
 import { z } from 'zod';
+import { resolveStorageDir } from './constants.js';
 
 const nodeEnvSchema = z.enum(['development', 'test', 'production']);
 const optionalUrl = z.preprocess(
   (value) => (value === '' ? undefined : value),
   z.string().url().optional(),
 );
+
+/** 空字符串或纯空白视同未设置（compose 的 `${VAR:-}` 会传入空串），以便走默认值 / optional。 */
+function emptyAsUndefined<T extends z.ZodTypeAny>(schema: T) {
+  return z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    schema,
+  );
+}
 
 const booleanish = z
   .union([z.boolean(), z.enum(['true', 'false', '1', '0'])])
@@ -39,12 +48,30 @@ export const envSchema = z.object({
   RUNTIME_DATABASE_URL: z.string().optional(),
   REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
 
-  S3_ENDPOINT: z.string().url().default('http://localhost:9000'),
-  S3_REGION: z.string().default('us-east-1'),
-  S3_BUCKET: z.string().default('orbit-dev'),
-  S3_ACCESS_KEY_ID: z.string().default('orbit'),
-  S3_SECRET_ACCESS_KEY: z.string().default('orbit_dev_password'),
-  S3_FORCE_PATH_STYLE: booleanish.default(true),
+  /**
+   * 对象存储驱动：`memory` | `local` | `s3`。
+   * 缺省：开发 `local`，**生产 `s3`**。驱动名本身由 `@orbit/storage` 的
+   * `createStorage` 校验（拼错启动即失败），这里只做透传。
+   */
+  STORAGE_DRIVER: emptyAsUndefined(z.string().optional()),
+  /**
+   * 生产环境使用 `local` 驱动时必须为 true —— 声明所有 api / worker
+   * 实例挂载同一个持久卷（仅单机部署可满足）。见 docs/08 §5。
+   */
+  STORAGE_LOCAL_SHARED: emptyAsUndefined(booleanish.default(false)),
+
+  /**
+   * S3 配置。默认值指向本地开发的 MinIO（docker-compose.yml）。
+   * ⚠️ 生产环境使用 s3 驱动时，这些默认值**不会被采用**：
+   *   `loadEnv` 要求显式注入，否则启动即失败（见 assertProductionStorageEnv）。
+   *   空字符串视同未设置，方便 compose 用 `${S3_ENDPOINT:-}` 透传。
+   */
+  S3_ENDPOINT: emptyAsUndefined(z.string().url().default('http://localhost:9000')),
+  S3_REGION: emptyAsUndefined(z.string().default('us-east-1')),
+  S3_BUCKET: emptyAsUndefined(z.string().default('orbit-dev')),
+  S3_ACCESS_KEY_ID: emptyAsUndefined(z.string().default('orbit')),
+  S3_SECRET_ACCESS_KEY: emptyAsUndefined(z.string().default('orbit_dev_password')),
+  S3_FORCE_PATH_STYLE: emptyAsUndefined(booleanish.default(true)),
 
   JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET 至少 32 字符'),
   JWT_REFRESH_SECRET: z.string().min(32, 'JWT_REFRESH_SECRET 至少 32 字符'),
@@ -143,6 +170,40 @@ function formatIssues(error: z.ZodError): string {
     .join('\n');
 }
 
+/** 生产环境使用 s3 驱动时必须显式注入的变量（S3_REGION / S3_FORCE_PATH_STYLE 的默认值可用于生产）。 */
+export const PRODUCTION_S3_REQUIRED_VARS = [
+  'S3_ENDPOINT',
+  'S3_BUCKET',
+  'S3_ACCESS_KEY_ID',
+  'S3_SECRET_ACCESS_KEY',
+] as const;
+
+/**
+ * 生产环境的存储配置检查 —— 在**进程启动解析环境变量时**就失败。
+ *
+ * ⚠️ 为什么不能只靠 schema 默认值 + 存储工厂的非空检查：
+ *   S3_* 的默认值指向本地 MinIO。生产环境选了 s3 却漏了注入时，
+ *   默认值让所有「非空」检查都通过 —— 进程起得来、健康检查全绿，
+ *   直到第一次上传才连不上 `localhost:9000`。
+ *   所以这里看的是**原始环境变量**是否真的设置了，而不是解析后的值。
+ */
+function assertProductionStorageEnv(source: NodeJS.ProcessEnv, env: Env): void {
+  if (env.NODE_ENV !== 'production') return;
+  const driver = env.STORAGE_DRIVER?.trim() || 's3';
+  if (driver !== 's3') return; // local / memory / 拼错 → 由 createStorage 给出对应错误
+
+  const missing = PRODUCTION_S3_REQUIRED_VARS.filter((name) => !source[name]?.trim());
+  if (missing.length > 0) {
+    throw new Error(
+      `环境变量校验失败：\n  - 生产环境对象存储驱动为 s3（${
+        env.STORAGE_DRIVER ? 'STORAGE_DRIVER=s3' : '未设置 STORAGE_DRIVER 时的生产默认值'
+      }），但缺少：${missing.join(', ')}` +
+        '\n    多机 / 多副本部署请配置 S3 兼容存储；' +
+        '单机且 api 与 worker 共享同一持久卷时，可显式设置 STORAGE_DRIVER=local 与 STORAGE_LOCAL_SHARED=true。',
+    );
+  }
+}
+
 /**
  * 解析并冻结环境变量。任何调用方拿到的都是同一份已校验对象。
  */
@@ -153,6 +214,7 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     // 配置错误必须让进程立刻退出，不能静默降级
     throw new Error(message);
   }
+  assertProductionStorageEnv(source, parsed.data);
   return Object.freeze(parsed.data);
 }
 
@@ -172,3 +234,32 @@ export function resetEnvCache(): void {
 export const isProduction = (): boolean => getEnv().NODE_ENV === 'production';
 export const isDevelopment = (): boolean => getEnv().NODE_ENV === 'development';
 export const isTest = (): boolean => getEnv().NODE_ENV === 'test';
+
+/**
+ * 存储驱动的构造参数（交给 `@orbit/storage` 的 `createStorage`）。
+ *
+ * ⚠️ api 与 worker 早期各自从 env 拼这份参数，两段代码一字不差地复制 ——
+ *   正是 factory.ts 注释里「各自演化导致驱动不一致」的同一类风险。
+ *   新增 `isProduction` / `localShared` 时若只改了一边，
+ *   就会出现「API 按生产规则走 S3、worker 仍按开发规则读本地盘」。
+ *   所以收口到这里，两边只调用一次。
+ *
+ * 返回纯对象（结构与 StorageDriverOptions 一致），避免 config 反向依赖 storage 包。
+ */
+export function storageOptionsFromEnv(env: Env = getEnv()) {
+  return {
+    driver: env.STORAGE_DRIVER,
+    isTest: env.NODE_ENV === 'test',
+    isProduction: env.NODE_ENV === 'production',
+    localShared: env.STORAGE_LOCAL_SHARED,
+    localDir: resolveStorageDir(),
+    s3: {
+      endpoint: env.S3_ENDPOINT,
+      region: env.S3_REGION,
+      bucket: env.S3_BUCKET,
+      accessKeyId: env.S3_ACCESS_KEY_ID,
+      secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+      forcePathStyle: env.S3_FORCE_PATH_STYLE,
+    },
+  };
+}
