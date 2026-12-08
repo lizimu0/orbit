@@ -7,8 +7,8 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { getQueue } from '../../lib/queue.js';
-import { holdQuota } from '../../lib/quota-hold.js';
 import { assertRunQuotaInTx, lockTenantRunQuota } from '../../lib/quota.js';
+import { holdQuota } from '../../lib/quota-hold.js';
 import {
   authenticate,
   requireScope,
