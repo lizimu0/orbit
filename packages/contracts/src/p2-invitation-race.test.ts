@@ -81,9 +81,11 @@ describe('回归锁定：邀请接受的其他防护', () => {
      */
     const quotaIdx = code.indexOf("assertResourceQuota(invitation.tenantId, 'seats', 1");
     const inviteLockIdx = code.indexOf(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: 在源码文本里搜索 Prisma 模板 SQL 片段，`${...}` 必须是字面量。
       'SELECT id FROM invitations WHERE id = ${invitation.id} FOR UPDATE',
     );
     const tenantLockIdx = code.indexOf(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: 同上，按源码字面量匹配。
       'SELECT id FROM tenants WHERE id = ${invitation.tenantId} FOR UPDATE',
     );
 
