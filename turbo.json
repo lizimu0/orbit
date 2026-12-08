@@ -16,7 +16,9 @@
     "BENCH_PASSWORD",
     "BENCH_GLOBAL_RATE_LIMIT",
     "BENCH_MAINT_MEM",
-    "REDIS_URL"
+    "REDIS_URL",
+    "STORAGE_DRIVER",
+    "STORAGE_LOCAL_SHARED"
   ],
   "tasks": {
     "build": {

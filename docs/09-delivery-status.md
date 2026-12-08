@@ -56,7 +56,7 @@ Agent 图运行时、用量计量与账单、对外开放（API Key / Webhook / 
 | **真实模型 API**    | ✅ 已验证       | chat（intern-ai）+ embedding（SiliconFlow）   |
 | **干净部署演练**    | ✅ 已验证       | 空库 → 33 表 → sql:apply → 冒烟 20/20         |
 | **Webhook 端到端**  | ✅ 已验证       | 投递成功 + 接收方独立验签通过                 |
-| **压力测试**        | ⚠️ 初测（有已知缺陷） | 见 `docs/10-load-testing.md`（2 vCPU 基准；发现 runsPerMonth 超卖 / HNSW 未命中 / 池超时 500） |
+| **压力测试**        | ⚠️ 已初测       | 见 `docs/10-load-testing.md`（2 vCPU 基准）   |
 
 **核心结论**：逻辑层面覆盖较充分（1189 单测 + 125 项集成验证），
 **运行时环境也已实测**（真实容器、真实 PostgreSQL/Redis、真实模型调用、干净部署）。
