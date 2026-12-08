@@ -1,8 +1,7 @@
 'use client';
 
 import type { KnowledgeBase } from '@orbit/contracts';
-import { request, tenantHeaders } from './api-client';
-import { API_BASE_URL } from './env';
+import { fetchWithSession, request } from './api-client';
 
 /**
  * 知识库与文档的 API 调用。
@@ -71,13 +70,7 @@ export async function deleteDocument(id: string): Promise<void> {
   await request<void>(`/documents/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
-/**
- * 上传文档。
- *
- * 为什么不复用 request()：它是 JSON 封装（会设 content-type: application/json），
- * 而上传必须让浏览器自己生成 multipart boundary。
- * 这里单独写 fetch，但仍复用鉴权方式（cookie）与错误结构解析。
- */
+/** 上传时由浏览器生成与请求体匹配的 multipart boundary。 */
 export async function uploadDocument(params: {
   knowledgeBaseId: string;
   file: File;
@@ -85,15 +78,9 @@ export async function uploadDocument(params: {
   const form = new FormData();
   form.append('file', params.file, params.file.name);
 
-  const response = await fetch(
-    `${API_BASE_URL}/v1/knowledge-bases/${encodeURIComponent(params.knowledgeBaseId)}/documents`,
-    {
-      method: 'POST',
-      body: form,
-      credentials: 'include',
-      headers: tenantHeaders(),
-      // 不设 content-type：浏览器会带上 multipart boundary
-    },
+  const response = await fetchWithSession(
+    `/knowledge-bases/${encodeURIComponent(params.knowledgeBaseId)}/documents`,
+    { method: 'POST', body: form },
   );
 
   if (!response.ok) {

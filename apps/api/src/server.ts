@@ -10,6 +10,7 @@ import {
 import type { Logger } from 'pino';
 import { env } from './lib/env.js';
 import { logger } from './lib/logger.js';
+import { trustProxyHops } from './lib/trust-proxy.js';
 import { adminRoutes } from './modules/admin/routes.js';
 import { approvalRoutes } from './modules/agents/approval-routes.js';
 import { agentRoutes } from './modules/agents/routes.js';
@@ -66,26 +67,7 @@ export async function buildServer(): Promise<OrbitServer> {
     // 请求体上限：文档上传走 multipart 单独放行，其余 JSON 8MB 足够
     bodyLimit: 8 * 1024 * 1024,
     disableRequestLogging: true, // 由 request-context 插件统一记录
-    /**
-     * ⚠️ **不能无条件 `trustProxy: true`。**
-     *
-     * 开启后 Fastify 直接采信 X-Forwarded-For 的最后一跳作为 request.ip，
-     * 客户端每次换个假 IP 就能绕过全部 IP 限流，并污染审计日志的 ip 字段。
-     *
-     * Fastify 的 trustProxy **不接受数字**（那是 Express 的语义），
-     * 只接受 boolean / IP 或 CIDR 字符串 / 数组 / 谓词函数。
-     * 这里用谓词函数实现「从右往左数 N 跳」的语义：
-     * 前 N 个地址是可信代理，第 N+1 个才是真实客户端。
-     *
-     * TRUST_PROXY_HOPS 默认 0 = 不信任任何代理头（最安全）。
-     * 设在 nginx / ALB 后面时设为实际层数（通常 1，CDN + nginx 则 2）。
-     * 设少了只是取到代理自己的 IP（限流偏严），设多了才会被伪造。
-     */
-    ...(env.TRUST_PROXY_HOPS > 0
-      ? {
-          trustProxy: (_address: string, hop: number) => hop <= env.TRUST_PROXY_HOPS,
-        }
-      : {}),
+    trustProxy: trustProxyHops(env.TRUST_PROXY_HOPS),
     requestIdHeader: HEADERS.REQUEST_ID,
   }).withTypeProvider<ZodTypeProvider>();
 

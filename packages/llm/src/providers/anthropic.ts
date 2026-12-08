@@ -22,7 +22,7 @@ import {
   type StreamChunk,
   type ToolCall,
 } from '../types.js';
-import { findSseBoundary, flushSseRemainder } from './sse.js';
+import { readSseFrames } from './sse.js';
 
 export interface AnthropicConfig {
   baseUrl?: string;
@@ -201,12 +201,12 @@ interface StreamUsageState {
   cachedInputTokens?: number;
 }
 
-/** 处理单个 SSE 事件，返回要向上游发出的增量（可能为 null 表示忽略） */
-function handleStreamEvent(
+/** 一个 message_delta 可以同时携带 usage 和 stop_reason，两者都要传给网关。 */
+function* handleStreamEvent(
   eventName: string,
   parsed: Record<string, unknown>,
   usage: StreamUsageState,
-): StreamEmitted | null {
+): Generator<StreamEmitted> {
   if (eventName === 'message_start') {
     // 输入 token 只在这里出现
     const messageUsage = (parsed.message as { usage?: Record<string, number> } | undefined)?.usage;
@@ -215,21 +215,21 @@ function handleStreamEvent(
     if (typeof messageUsage?.cache_read_input_tokens === 'number') {
       usage.cachedInputTokens = messageUsage.cache_read_input_tokens;
     }
-    return null;
+    return;
   }
 
   if (eventName === 'content_block_delta') {
     const delta = parsed.delta as { type?: string; text?: string } | undefined;
     if (delta?.type === 'text_delta' && delta.text) {
-      return { type: 'text', delta: delta.text };
+      yield { type: 'text', delta: delta.text };
     }
-    return null;
+    return;
   }
 
   if (eventName === 'message_delta') {
     const deltaUsage = parsed.usage as { output_tokens?: number } | undefined;
     if (deltaUsage?.output_tokens !== undefined) {
-      return {
+      yield {
         type: 'usage',
         usage: {
           inputTokens: usage.inputTokens,
@@ -241,8 +241,8 @@ function handleStreamEvent(
       };
     }
     const stop = (parsed.delta as { stop_reason?: string } | undefined)?.stop_reason;
-    if (stop) return { type: 'finish', reason: normalizeStopReason(stop) };
-    return null;
+    if (stop) yield { type: 'finish', reason: normalizeStopReason(stop) };
+    return;
   }
 
   if (eventName === 'error') {
@@ -254,8 +254,6 @@ function handleStreamEvent(
       retryable: true,
     });
   }
-
-  return null;
 }
 
 export class AnthropicProvider implements Provider {
@@ -399,73 +397,37 @@ export class AnthropicProvider implements Provider {
       throw mapHttpError(response.status, await response.text().catch(() => ''));
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
     const usage: StreamUsageState = { inputTokens: 0 };
+    let receivedFinish = false;
 
-    /**
-     * 解析一帧原始 SSE 文本，返回要向上游发出的增量（可能为空）。
-     *
-     * 抽成函数是为了让**主循环**与**EOF 残留帧**共用同一套解析逻辑：
-     * 之前 EOF 那段是单独写的，容易与主循环行为漂移。
-     */
-    const parseFrame = (rawEvent: string): StreamEmitted | null => {
+    for await (const rawEvent of readSseFrames(response.body, composed)) {
       let eventName = '';
       let dataLine = '';
       for (const line of rawEvent.split(/\r?\n/)) {
         if (line.startsWith('event:')) eventName = line.slice(6).trim();
         if (line.startsWith('data:')) dataLine = line.slice(5).trim();
       }
-      if (!dataLine) return null;
+      if (!dataLine) continue;
 
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(dataLine) as Record<string, unknown>;
       } catch {
-        return null;
+        continue;
       }
-
-      return handleStreamEvent(eventName, parsed, usage);
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        /**
-         * ⚠️ 分隔符可能是 `\n\n` 也可能是 `\r\n\r\n`。
-         *
-         * Azure / ALB / Cloudflare / FastAPI 等中间层常把行尾改成 CRLF。
-         * 只找 `\n\n` 会一直缓冲到 EOF，然后**静默丢弃全部内容** ——
-         * 客户端看到空回答，却没有任何错误。
-         */
-        let boundary = findSseBoundary(buffer);
-        while (boundary) {
-          const rawEvent = buffer.slice(0, boundary.index);
-          buffer = buffer.slice(boundary.index + boundary.length);
-          boundary = findSseBoundary(buffer);
-
-          const emitted = parseFrame(rawEvent);
-          if (emitted) yield emitted;
-        }
+      if (eventName === 'message_stop') return;
+      for (const emitted of handleStreamEvent(eventName, parsed, usage)) {
+        if (emitted.type === 'finish') receivedFinish = true;
+        yield emitted;
       }
-    } finally {
-      /**
-       * ⚠️ EOF 时必须处理残留缓冲区。
-       *
-       * 有些代理不会在最后一帧后补空行，分隔符永远等不到 ——
-       * 剩余内容（往往就是最后一帧，含 usage）会被静默丢弃。
-       */
-      const remainder = flushSseRemainder(buffer);
-      if (remainder) {
-        const emitted = parseFrame(remainder);
-        if (emitted) yield emitted;
-      }
-      buffer = '';
-      reader.releaseLock();
+    }
+    if (!receivedFinish) {
+      throw new ProviderError({
+        message: '上游响应提前结束，缺少 stop_reason 或 message_stop',
+        kind: 'network',
+        provider: this.kind,
+        retryable: true,
+      });
     }
   }
 

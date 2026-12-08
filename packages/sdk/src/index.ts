@@ -23,6 +23,7 @@ export {
   type CreateKnowledgeBaseInput,
   type DocumentDto,
   type KnowledgeBase,
+  type ListPage,
   type Project,
   QUOTA_CODES,
   RETRYABLE_CODES,

@@ -24,15 +24,7 @@ describe('P1-11: 401 拦截必须豁免认证端点', () => {
     expect(client).toMatch(/'\/auth\/login'/);
     expect(client).toMatch(/'\/auth\/register'/);
     expect(client).toMatch(/AUTH_ENDPOINTS\.some\(/);
-    /**
-     * 旧的单点豁免不应再出现在 **401 分支**里。
-     * 注意不能全局搜索：主动续期那段（提前刷新）豁免 /auth/refresh 是合理的，
-     * 它只是避免"刷新时又触发一次刷新"。
-     */
-    const idx401 = client.indexOf('response.status === 401 &&');
-    const block401 = client.slice(idx401, idx401 + 400);
-    expect(block401).toMatch(/AUTH_ENDPOINTS\.some\(/);
-    expect(block401).not.toMatch(/!path\.startsWith\('\/auth\/refresh'\)/);
+    expect(client).toMatch(/const allowRefresh = !AUTH_ENDPOINTS\.some\(/);
   });
 });
 
@@ -96,16 +88,12 @@ describe('P1-11: /playground 必须在保护范围内', () => {
   });
 });
 
-describe('P1-11: SSE 也必须续期', () => {
-  const sse = read('apps/web/src/lib/sse.ts');
-
-  it('带 Bearer token 并在 401 时刷新重试', () => {
-    /**
-     * 早期裸 fetch：没有 authorization 头、没有 401 续期。
-     * 表现为"聊到一半突然不能用，刷新页面又好了"。
-     */
-    expect(sse).toMatch(/authorization: `Bearer \$\{getAccessToken\(\)\}`/);
-    expect(sse).toMatch(/response\.status === 401/);
-    expect(sse).toMatch(/refreshSession\(\)/);
+describe('P1-11: 非 JSON 请求也通过同一入口续期', () => {
+  it('流式问答、文件上传和 CSV 导出都使用 fetchWithSession', () => {
+    for (const file of ['sse.ts', 'knowledge-api.ts', 'audit-api.ts']) {
+      const source = read(`apps/web/src/lib/${file}`);
+      expect(source, file).toMatch(/await fetchWithSession\(/);
+      expect(source, file).not.toMatch(/await fetch\(/);
+    }
   });
 });

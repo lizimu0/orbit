@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { AppError, NotFoundError } from '../../lib/errors.js';
 import { getQueue } from '../../lib/queue.js';
 import { holdQuota } from '../../lib/quota-hold.js';
+import { assertRunQuotaInTx, lockTenantRunQuota } from '../../lib/quota.js';
 import {
   authenticate,
   requireScope,
@@ -485,20 +486,40 @@ export const agentRoutes: FastifyPluginAsync = async (app) => {
           });
           if (!version) throw new NotFoundError('指定的版本不存在');
 
-          // 幂等：同 key 直接返回已有 run
-          if (input.idempotencyKey) {
-            const existing = await tx.run.findFirst({
-              where: {
-                tenantId,
-                idempotencyKey: input.idempotencyKey,
-                ...(projectId ? { projectId } : {}),
-              },
-              select: { id: true, status: true },
-            });
-            if (existing) {
-              return { runId: existing.id, status: existing.status, deduplicated: true };
-            }
+          // 幂等快路径：已存在的同 key 直接返回
+          const findExistingRun = () =>
+            input.idempotencyKey
+              ? tx.run.findFirst({
+                  where: {
+                    tenantId,
+                    idempotencyKey: input.idempotencyKey,
+                    ...(projectId ? { projectId } : {}),
+                  },
+                  select: { id: true, status: true },
+                })
+              : Promise.resolve(null);
+
+          const existingBeforeLock = await findExistingRun();
+          if (existingBeforeLock) {
+            return {
+              runId: existingBeforeLock.id,
+              status: existingBeforeLock.status,
+              deduplicated: true,
+            };
           }
+
+          // 租户级事务咨询锁：串行化同租户的 run 创建，消除 runsPerMonth 并发超卖（docs/10 §6 #1）。
+          // 锁内先复查幂等键（避免并发同 key 重复写入或误报 402），再复检本月运行次数。
+          await lockTenantRunQuota(tx, tenantId);
+          const existingAfterLock = await findExistingRun();
+          if (existingAfterLock) {
+            return {
+              runId: existingAfterLock.id,
+              status: existingAfterLock.status,
+              deduplicated: true,
+            };
+          }
+          await assertRunQuotaInTx(tx, tenantId);
 
           const run = await tx.run.create({
             data: {

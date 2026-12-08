@@ -151,14 +151,8 @@ export async function getUsageSnapshot(
   return withTenant(tenantId, async (inner) => buildUsageSnapshot(inner, tenantId, now));
 }
 
-/** 快照的实际计算（复用调用方事务或新开的事务） */
-async function buildUsageSnapshot(
-  tx: TenantTx,
-  tenantId: string,
-  now: Date,
-): Promise<UsageSnapshot> {
-  const { start, end } = currentPeriod(now);
-
+/** 解析租户当前生效的套餐限额（含订阅失效回落与 overrides 清洗） */
+async function resolveTenantQuotaLimits(tx: TenantTx, tenantId: string): Promise<QuotaLimits> {
   // 订阅与其覆盖限额（企业合同可能定制）
   const subscription = await tx.subscription.findUnique({
     where: { tenantId },
@@ -214,12 +208,22 @@ async function buildUsageSnapshot(
    *   其余负值按 0 处理。非法值则回落到 base。
    */
   const overrides = normalizePlanLimits(subscription?.overrides, base);
-  const limits: QuotaLimits = {
+  return {
     llmTokensPerMonth: overrides.llmTokensPerMonth,
     runsPerMonth: overrides.runsPerMonth,
     projects: overrides.projects,
     kbBytes: overrides.kbBytes,
   };
+}
+
+/** 快照的实际计算（复用调用方事务或新开的事务） */
+async function buildUsageSnapshot(
+  tx: TenantTx,
+  tenantId: string,
+  now: Date,
+): Promise<UsageSnapshot> {
+  const { start, end } = currentPeriod(now);
+  const limits = await resolveTenantQuotaLimits(tx, tenantId);
 
   /**
    * 用量聚合：**历史天用汇总表 + 当日用事实表**。
@@ -437,6 +441,66 @@ export async function assertQuota(
         used: snapshot.runsUsed,
         limit: snapshot.limits.runsPerMonth,
         periodEnd: snapshot.periodEnd.toISOString(),
+      },
+    );
+  }
+}
+
+/**
+ * 在当前事务内获取租户级运行配额咨询锁（事务提交/回滚时自动释放）。
+ *
+ * ⚠️ 用 `SELECT 1 FROM (SELECT pg_advisory_xact_lock(...))` 而不是直接
+ *   `$queryRaw\`SELECT pg_advisory_xact_lock(...)\``：后者返回 PG `void` 列，
+ *   Prisma 无法反序列化 `void` 类型会直接抛错；外包一层子查询返回 int4 `1`。
+ */
+export async function lockTenantRunQuota(tx: TenantTx, tenantId: string): Promise<void> {
+  await tx.$queryRaw`
+    SELECT 1 FROM (
+      SELECT pg_advisory_xact_lock(hashtext('orbit:run_quota'), hashtext(${tenantId}))
+    ) AS _run_quota_lock
+  `;
+}
+
+/**
+ * 在创建 run 的同一事务内加租户级事务咨询锁并复检 `runsPerMonth`。
+ *
+ * ── 为什么事务外的 `holdQuota` / `assertQuota` 挡不住并发超卖（docs/10 §6 #1）──
+ *
+ *   `holdQuota` 只对 Redis 的 token 预扣做了原子 INCRBY；`runsPerMonth` 依赖数据库里的
+ *   `runs.count()`。如果只在事务外读一次 count，随后另开事务 `run.create`，
+ *   并发 N 个请求会全部看到「还有名额」并全部写入（压测实测名额 5、并发 25 → 25/25 全部通过）。
+ *
+ * ── 为什么复用调用方 `tx` + `pg_advisory_xact_lock` ──
+ *
+ *   1. 不另开数据库连接，不会在低连接池下引发 P2028 死锁；
+ *   2. 双参数咨询锁只串行化同租户的 run 创建，不锁 `tenants` 表行；
+ *   3. 随事务原子释放，不依赖 Redis（Redis 中断时依然防超卖）。
+ */
+export async function assertRunQuotaInTx(
+  tx: TenantTx,
+  tenantId: string,
+  now: Date = new Date(),
+): Promise<void> {
+  await lockTenantRunQuota(tx, tenantId);
+  const { start, end } = currentPeriod(now);
+  const limits = await resolveTenantQuotaLimits(tx, tenantId);
+  if (isUnlimited(limits.runsPerMonth)) return;
+
+  const runsUsed = await tx.run.count({
+    where: { tenantId, createdAt: { gte: start, lt: end } },
+  });
+  if (runsUsed >= limits.runsPerMonth) {
+    throw new AppError(
+      QUOTA_EXCEEDED_CODE,
+      `本月运行次数已用尽：${formatNumber(runsUsed)} / ${formatNumber(
+        limits.runsPerMonth,
+      )}。请升级套餐或等待下个周期重置。`,
+      402,
+      {
+        dimension: 'runsPerMonth',
+        used: runsUsed,
+        limit: limits.runsPerMonth,
+        periodEnd: end.toISOString(),
       },
     );
   }

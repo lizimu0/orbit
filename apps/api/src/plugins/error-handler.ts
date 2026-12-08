@@ -110,6 +110,21 @@ function isDatabaseUnavailable(error: unknown): boolean {
   return /Can't reach database server|ECONNREFUSED.*5432|Connection terminated/i.test(message);
 }
 
+/**
+ * 判断是否为数据库连接池或事务获取超时（瞬时过载，客户端可按 Retry-After 退避重试）。
+ *
+ * - P2024：Timed out fetching a new connection from the connection pool
+ * - P2028：Transaction API error（并发占满连接池导致在超时前无法开启事务）
+ *
+ * ⚠️ 压测发现（docs/10 §6 #3）：此前这类错误落入 500 兜底分支，没有 Retry-After，
+ *   还会以 error 级别刷满完整堆栈。改为 503 + Retry-After，日志降为 warn。
+ */
+export function isDatabasePoolTimeout(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: string }).code ?? '';
+  return code === 'P2024' || code === 'P2028';
+}
+
 const errorHandlerPlugin: FastifyPluginAsync = async (fastify) => {
   fastify.setErrorHandler((error: FastifyError | AppError | ZodError, request, reply) => {
     const requestId = request.requestId ?? 'unknown';
@@ -140,6 +155,19 @@ const errorHandlerPlugin: FastifyPluginAsync = async (fastify) => {
         .status(503)
         .header('retry-after', '5')
         .send(buildBody(requestId, 'SERVICE_UNAVAILABLE', '服务暂时不可用，请稍后重试'));
+    }
+
+    // 2.6) 数据库连接池/事务获取超时：同样归为 503 + Retry-After，日志降为 warn（docs/10 §6 #3）
+    if (isDatabasePoolTimeout(error)) {
+      const prismaCode = (error as { code?: string }).code;
+      request.log.warn(
+        { requestId, prismaCode, method: request.method, url: request.url },
+        '数据库连接池繁忙，请求超时',
+      );
+      return reply
+        .status(503)
+        .header('retry-after', '5')
+        .send(buildBody(requestId, 'SERVICE_UNAVAILABLE', '服务繁忙，请稍后重试'));
     }
 
     // 3) zod 校验错误（service 内显式 parse 抛出的）

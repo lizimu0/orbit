@@ -4,6 +4,7 @@ import {
   type CompletionRequest,
   type CompletionResult,
   type EmbeddingResult,
+  type GatewayOptions,
   type ModelRoute,
   type Provider,
   ProviderError,
@@ -119,6 +120,7 @@ function buildGateway(
   providers: Partial<Record<ProviderKind, Provider>>,
   routes: Record<string, ModelRoute> = ROUTE,
   onCall?: (event: unknown) => void,
+  options: Pick<GatewayOptions, 'fallbackEnabled' | 'defaultTimeoutMs' | 'priceFor'> = {},
 ): DefaultLlmGateway {
   return new DefaultLlmGateway({
     routes,
@@ -129,10 +131,57 @@ function buildGateway(
     },
     priceFor: () => ({ inputPerMtok: 1, outputPerMtok: 2 }),
     ...(onCall ? { onCall } : {}),
+    ...options,
   });
 }
 
 const REQUEST = { messages: [{ role: 'user' as const, content: 'hi' }] };
+
+const operations = {
+  complete: (gateway: DefaultLlmGateway, signal?: AbortSignal) =>
+    gateway.complete('test', REQUEST, signal),
+  stream: async (gateway: DefaultLlmGateway, signal?: AbortSignal) => {
+    for await (const chunk of gateway.stream('test', REQUEST, signal)) {
+      if (chunk.type === 'text') return chunk;
+    }
+  },
+  embed: (gateway: DefaultLlmGateway, signal?: AbortSignal) =>
+    gateway.embed('test', ['hi'], { signal }),
+};
+
+describe.each(Object.entries(operations))('DefaultLlmGateway.%s 路由控制', (_name, run) => {
+  it('主候选没有凭据时仍尝试备用候选', async () => {
+    const backup = createFakeProvider({ kind: 'deepseek' });
+    const gateway = buildGateway({ deepseek: backup });
+
+    await expect(run(gateway)).resolves.toBeDefined();
+    expect(backup.calls).toBe(1);
+  });
+
+  it('关闭降级时，凭据解析失败也不会使用备用候选', async () => {
+    const backup = createFakeProvider({ kind: 'deepseek' });
+    const gateway = buildGateway({ deepseek: backup }, ROUTE, undefined, {
+      fallbackEnabled: false,
+    });
+
+    await expect(run(gateway)).rejects.toThrow();
+    expect(backup.calls).toBe(0);
+  });
+
+  it('取消后不会解析凭据或发起调用', async () => {
+    const provider = createFakeProvider({ kind: 'openai' });
+    const resolveProvider = vi.fn(() => provider);
+    const gateway = new DefaultLlmGateway({ routes: ROUTE, resolveProvider });
+    const signal = AbortSignal.abort(new Error('stop'));
+
+    await expect(run(gateway, signal)).rejects.toMatchObject({
+      kind: 'cancelled',
+      retryable: false,
+    });
+    expect(resolveProvider).not.toHaveBeenCalled();
+    expect(provider.calls).toBe(0);
+  });
+});
 
 describe('DefaultLlmGateway.complete', () => {
   it('主候选成功时不碰备用候选', async () => {
@@ -272,6 +321,28 @@ describe('DefaultLlmGateway.complete', () => {
     const gateway = buildGateway({});
     expect(gateway.listAliases()).toEqual(['test']);
   });
+
+  it('总超时短于候选超时时中止当前调用，且不会重试或降级', async () => {
+    const primary = createFakeProvider({ kind: 'openai' });
+    const backup = createFakeProvider({ kind: 'deepseek' });
+    const complete = vi.spyOn(primary, 'complete').mockImplementation(
+      (_request, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+    );
+    const gateway = buildGateway({ openai: primary, deepseek: backup }, ROUTE, undefined, {
+      defaultTimeoutMs: 50,
+    });
+
+    await expect(
+      gateway.complete('test', REQUEST, AbortSignal.timeout(1_000)),
+    ).rejects.toMatchObject({
+      kind: 'timeout',
+    });
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(backup.calls).toBe(0);
+  });
 });
 
 describe('DefaultLlmGateway.stream', () => {
@@ -349,6 +420,7 @@ describe('DefaultLlmGateway.stream', () => {
 describe('DefaultLlmGateway.embed', () => {
   it('返回嵌入与成本', async () => {
     const provider = createFakeProvider({ kind: 'openai' });
+    let rate: number | undefined = 2;
     const gateway = buildGateway(
       { openai: provider },
       {
@@ -357,12 +429,24 @@ describe('DefaultLlmGateway.embed', () => {
           candidates: [{ provider: 'openai', model: 'text-embedding-3-small' }],
         },
       },
+      undefined,
+      { priceFor: () => ({ embeddingPerMtok: rate }) },
     );
 
     const result = await gateway.embed('embed', ['hello', 'world']);
 
     expect(result.embeddings).toHaveLength(2);
-    expect(result.costUsd).toBeGreaterThanOrEqual(0);
+    expect(result).toMatchObject({ provider: 'openai', priced: true, costUsd: 0.00002 });
+    rate = 0;
+    await expect(gateway.embed('embed', ['hi'])).resolves.toMatchObject({
+      priced: true,
+      costUsd: 0,
+    });
+    rate = undefined;
+    await expect(gateway.embed('embed', ['hi'])).resolves.toMatchObject({
+      priced: false,
+      costUsd: 0,
+    });
   });
 
   it('主候选不可用（如 Anthropic 无嵌入）时切到备用', async () => {
@@ -394,6 +478,7 @@ describe('DefaultLlmGateway.embed', () => {
     const result = await gateway.embed('embed', ['hi']);
 
     expect(anthropic.calls).toBe(1);
+    expect(result.provider).toBe('openai');
     expect(result.embeddings).toHaveLength(1);
   });
 });
@@ -410,6 +495,40 @@ describe('退避策略', () => {
       await vi.advanceTimersByTimeAsync(1_000);
       await expect(promise).resolves.toBeDefined();
       expect(primary.calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['complete', 'embed'] as const)('%s 退避期间取消会立即停止后续调用', async (name) => {
+    vi.useFakeTimers();
+    try {
+      const error = new ProviderError({
+        message: 'retry later',
+        kind: 'rate_limit',
+        provider: 'openai',
+        retryable: true,
+        retryAfterMs: 60_000,
+      });
+      const primary = createFakeProvider({ kind: 'openai', failWith: [error] });
+      const backup = createFakeProvider({ kind: 'deepseek' });
+      const gateway = buildGateway({ openai: primary, deepseek: backup });
+      const controller = new AbortController();
+      const outcome = operations[name](gateway, controller.signal).then(
+        () => 'succeeded',
+        (failure: unknown) => failure,
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(primary.calls).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(outcome).resolves.toMatchObject({ kind: 'cancelled', retryable: false });
+
+      expect(backup.calls).toBe(0);
+      expect(primary.calls).toBe(1);
     } finally {
       vi.useRealTimers();
     }

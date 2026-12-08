@@ -89,6 +89,8 @@ model ModelPrice {
 
 **关键**：用**调用发生时间**查价，不是用结算时间。否则月中改价会影响上半月的账单。
 
+价格缓存同时检查 TTL 和该条价目的生效区间。遇到预定的调价时间，或补记属于上一价格区间的用量，会重新按调用时间查表。回归用例见 `packages/db/src/usage-price-cache.test.ts`。
+
 ## 5. 配额：预扣 + 核对
 
 单纯的「查汇总表判断是否超额」有两个问题：
@@ -112,6 +114,11 @@ model ModelPrice {
 **为什么预估而非精确**：调用前拿不到精确 token 数。预估用 `estimateTokens(messages) + maxTokens`（保守高估）。
 
 **为什么需要校准**：Redis 可能重启、修正可能失败。每小时用汇总表覆盖（`SET` 而非 `INCR`），保证最终一致。
+
+**和当前代码的差距**：Redis 不可用时，预扣退回只读检查并放行（`apps/api/src/lib/quota-hold.ts`）。
+同一时刻租户限流也放行（`apps/api/src/lib/tenant-rate-limit.ts`）。
+并发可以超过月度配额，这段时间的模型成本已经发生。
+`BILLING_MODE=stripe` 不会调用 Stripe，超出的用量不会自动向租户扣款。
 
 ## 6. 定价策略（平台毛利）
 

@@ -10,66 +10,75 @@
  *   于是它只能做方向性检查（"不是明显吹牛"），无法发现**数字过时**：
  *   文档写 599 而实际 834，旧断言完全能过。这与"只防高报不防低报"是同一个坑。
  *
- *   这个脚本在 vitest **之外**运行，能拿到真实的 `Tests N passed` 输出，
+ *   这个脚本在 vitest **之外**运行，读取 Vitest 的 JSON 测试报告，
  *   从而做精确比对。
  *
  * ── 用法 ──
  *
  *   node scripts/check-doc-numbers.mjs
  *
- *   在 CI 里放在 `pnpm test` 之后（复用它的输出，或自己跑一次）。
+ *   CI 传入刚生成的 Vitest JSON 报告，本地无参数时运行完整套件。
  *   也可以在 pre-push 钩子里用，避免把过时数字推到远端。
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DOC = join(repoRoot, 'docs', '09-delivery-status.md');
 
-/** 允许的滞后：新增测试后文档不会立刻更新，但不允许差太多 */
-const TEST_COUNT_TOLERANCE = 0;
-
 function fail(message) {
   console.error(`\n❌ ${message}\n`);
   process.exit(1);
 }
 
-// ── 1) 拿实际测试数（独立进程，不在 vitest 里）──
-console.log('运行测试套件以获取真实数字…');
-let output;
-try {
-  output = execFileSync('npx', ['vitest', 'run', '--reporter=dot'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    shell: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-} catch (error) {
-  // vitest 非零退出说明测试本身有失败 —— 那不是本脚本要报告的问题
-  output = `${error.stdout ?? ''}${error.stderr ?? ''}`;
+function loadReport(path) {
+  if (path) return JSON.parse(readFileSync(path, 'utf8'));
+  const dir = mkdtempSync(join(tmpdir(), 'orbit-doc-count-'));
+  const reportPath = join(dir, 'vitest.json');
+  try {
+    console.log('运行测试套件以获取真实数字…');
+    execFileSync(
+      process.execPath,
+      [
+        fileURLToPath(import.meta.resolve('vitest/vitest.mjs')),
+        'run',
+        '--reporter=json',
+        `--outputFile=${reportPath}`,
+      ],
+      {
+        cwd: repoRoot,
+        stdio: 'inherit',
+      },
+    );
+    return JSON.parse(readFileSync(reportPath, 'utf8'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
-// ⚠️ 必须先剥 ANSI 转义：CI=true 时 vitest 强制彩色输出（即使 stdout 是管道），
-// 「Tests」与数字之间隔着 \x1b[22m\x1b[1m\x1b[32m 这类序列，
-// /\s+/ 匹配不到 → 永远报「无法解析测试数」。
-// 这一步在 CI 静默坏了很久，因为 verify job 在更早的单元测试步骤就挂了，
-// 根本走不到这里。
-// biome-ignore lint/suspicious/noControlCharactersInRegex: 剥 ANSI 转义序列就必须匹配 ESC(0x1b) 控制字符本身，有意为之。
-const plain = output.replace(/\x1b\[[0-9;]*m/g, '');
-// 有失败时格式是「Tests  2 failed | 973 passed (975)」——
-// 失败计数插在 Tests 与 passed 之间，用 [^\n]*? 跳过它，锁定 passed 前的数字。
-const testsMatch = /Tests[^\n]*?(\d+)\s+passed/.exec(plain);
-const filesMatch = /Test Files[^\n]*?(\d+)\s+passed/.exec(plain);
-
-if (!testsMatch) {
-  fail('无法从 vitest 输出中解析测试数。请先确认 `pnpm test` 能正常跑完。');
+// 若失败的套件碰巧有与文档相同的通过数，仍要让独立运行的检查失败。
+if (process.argv.length > 3)
+  fail('用法：node scripts/check-doc-numbers.mjs [Vitest JSON 报告路径]');
+const report = loadReport(process.argv[2]);
+if (
+  !report?.success ||
+  report.numFailedTests !== 0 ||
+  report.numFailedTestSuites !== 0 ||
+  !Number.isSafeInteger(report.numPassedTests) ||
+  report.numPassedTests < 1 ||
+  !Array.isArray(report.testResults) ||
+  !report.testResults.length ||
+  report.testResults.some((file) => file.status !== 'passed')
+) {
+  fail('需要完整且成功的 Vitest 测试报告。请先检查 `pnpm test` 的结果。');
 }
-
-const actualTests = Number(testsMatch[1]);
-const actualFiles = filesMatch ? Number(filesMatch[1]) : null;
+const actualTests = report.numPassedTests;
+// JSON 报告的 numPassedTestSuites 包括嵌套 describe，testResults 才逐文件统计。
+const actualFiles = report.testResults.length;
 
 // ── 2) 读文档里的声明 ──
 const doc = readFileSync(DOC, 'utf8');
@@ -107,8 +116,10 @@ function findAll(source, pattern) {
 const claimedTestsAll = findAll(doc, /✅\s+(\d+)\s+个通过/);
 if (claimedTestsAll.length === 0) fail('docs/09 中找不到「✅ N 个通过」形式的断言');
 
-const claimedFilesAll = findAll(doc, /(\d+)\s*个测试文件/);
-const claimedFiles = claimedFilesAll.length > 0 ? claimedFilesAll[0].value : null;
+const claimedFilesAll = [
+  ...findAll(doc, /(\d+)\s*个测试文件/),
+  ...findAll(doc, /\bTest Files\s+(\d+)\s+passed/i),
+];
 
 /**
  * 文档里还用了**别的写法**描述测试数，同样必须核对。
@@ -127,7 +138,7 @@ const otherClaims = [
 ].filter((c) => !Number.isNaN(c.value));
 
 // ── 3) 比对（逐处）──
-console.log(`\n实际: 测试 ${actualTests} 个${actualFiles ? `，文件 ${actualFiles} 个` : ''}`);
+console.log(`\n实际: 测试 ${actualTests} 个，文件 ${actualFiles} 个`);
 console.log(
   `文档: 测试 ${claimedTestsAll.length} 处声明 → ${claimedTestsAll.map((c) => `${c.value}(:${c.line})`).join(', ')}`,
 );
@@ -146,7 +157,7 @@ const allTestClaims = [
 ];
 
 for (const claim of allTestClaims) {
-  if (Math.abs(actualTests - claim.value) > TEST_COUNT_TOLERANCE) {
+  if (actualTests !== claim.value) {
     problems.push(
       `docs/09:${claim.line} 测试数不一致：写 ${claim.value}（${claim.kind}），` +
         `实际 ${actualTests}（差 ${actualTests - claim.value}）`,
@@ -166,10 +177,9 @@ if (distinctTestClaims.length > 1) {
   );
 }
 
-if (actualFiles !== null && claimedFiles !== null) {
-  const tolerance = Math.max(3, Math.ceil(actualFiles * 0.1));
-  if (Math.abs(actualFiles - claimedFiles) > tolerance) {
-    problems.push(`测试文件数不一致：文档 ${claimedFiles}，实际 ${actualFiles}`);
+for (const claim of claimedFilesAll) {
+  if (claim.value !== actualFiles) {
+    problems.push(`docs/09:${claim.line} 测试文件数不一致：写 ${claim.value}，实际 ${actualFiles}`);
   }
 }
 

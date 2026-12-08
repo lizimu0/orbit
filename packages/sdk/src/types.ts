@@ -16,14 +16,14 @@
  *     - `dts: { resolve: true }`（需要额外安装 api-extractor，且会静默不产出 d.ts）
  *
  *   所以改为本地定义结构相同的类型。
- *   一致性由 `types.test.ts` 的类型级断言保证：
+ *   一致性由 `types-consistency.test.ts` 的类型级断言保证：
  *   如果 contracts 里加了字段而这里忘了同步，tsc 会直接报错。
  *
  * 运行时仍然**零依赖**：SDK 源码里对 contracts 的引用全是 `import type`，
  * 编译后完全擦除。
  */
 
-/** 与 contracts 的 `Project` 结构一致（见 types.test.ts 的类型断言） */
+/** 与 contracts 的 `Project` 结构一致 */
 export interface Project {
   id: string;
   name: string;
@@ -50,7 +50,7 @@ export interface KnowledgeBase {
 
 /** 与 contracts 的 `SseEvent` 结构一致（discriminated union） */
 export type SseEvent =
-  | { type: 'start'; runId: string; messageId: string }
+  | { type: 'start'; runId: string; messageId: string; conversationId?: string }
   | { type: 'token'; delta: string }
   | {
       type: 'citations';
@@ -85,6 +85,13 @@ export interface UploadResult {
   /** true 表示内容重复（同知识库内 checksum 相同），未重新入库 */
   deduplicated: boolean;
   status: DocumentDto['status'];
+}
+
+export interface ListPage<T> {
+  items: T[];
+  /** 为 null 时已经读到最后一页 */
+  nextCursor: string | null;
+  total: number;
 }
 
 export interface ChatCitation {
@@ -122,9 +129,11 @@ export interface ChatStreamHandle extends AsyncIterable<SseEvent> {
   /** token 用量（usage 事件到达后才有值） */
   readonly usage: { inputTokens: number; outputTokens: number } | null;
   readonly runId: string;
+  /** `start` 到达后可用于续接会话。旧版服务可能省略。 */
+  readonly conversationId?: string;
   /** 流是否已结束（正常或异常） */
   readonly finished: boolean;
-  /** 非致命错误信息；正常结束为 null */
+  /** 服务端失败或连接中断时的错误信息；正常结束和主动取消为 null */
   readonly error: string | null;
 }
 

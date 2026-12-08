@@ -24,9 +24,18 @@ describe('README：必需的章节', () => {
     }
   });
 
-  it('明确指向交付状态文档（不能只报喜）', () => {
+  it('明确指向交付状态文档，并写当前仍然不能承诺的事', () => {
     expect(readme).toContain('09-delivery-status');
-    expect(readme, 'README 必须提醒读者去看未验证项').toMatch(/未验证/);
+    expect(readme).toContain('PGlite');
+    expect(readme).toContain('压力测试');
+    expect(readme).toContain('Stripe');
+    expect(readme).toContain('STORAGE_DRIVER=s3');
+    // 早期 README 把已经做过的环境验证写成「全部没做过」。
+    // 测试若只要求出现「未验证」，这句过时结论也能通过。
+    expect(readme).not.toContain('运行时环境未验证');
+    expect(readme).not.toContain('Docker 镜像从未实际构建');
+    expect(readme).not.toContain('573 单测');
+    expect(readme).not.toContain('1129 个单元测试');
   });
 
   it('列出「有意不做」的范围（避免误解）', () => {
@@ -105,6 +114,44 @@ describe('README：数字与实际情况一致', () => {
     // 与 delivery-doc 测试同理：用区间校验防止明显虚报
     expect(claimed).toBeGreaterThan(100);
     expect(claimed).toBeLessThan(5000);
+  });
+
+  it('路由数与 apps/api 里的注册一致', () => {
+    const match = /(\d+)\s*个路由/.exec(readme);
+    expect(match, 'README 应声明路由数').not.toBeNull();
+    const claimed = Number(match?.[1]);
+
+    const { execFileSync } = require('node:child_process') as typeof import('node:child_process');
+    const output = execFileSync(
+      'node',
+      [
+        '-e',
+        `
+        const fs = require('fs');
+        const path = require('path');
+        const re = /^\\s*(?:router|app)\\.(get|post|put|patch|delete)\\(/;
+        function walk(dir, out = []) {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) walk(full, out);
+            else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) out.push(full);
+          }
+          return out;
+        }
+        let n = 0;
+        for (const file of walk('apps/api/src')) {
+          for (const line of fs.readFileSync(file, 'utf8').split('\\n')) {
+            if (re.test(line)) n += 1;
+          }
+        }
+        console.log(n);
+        `,
+      ],
+      { cwd: repoRoot, encoding: 'utf8' },
+    );
+    const actual = Number(output.trim());
+    expect(actual, `README 声称 ${claimed} 个路由，实际 ${actual} 个`).toBe(claimed);
   });
 });
 

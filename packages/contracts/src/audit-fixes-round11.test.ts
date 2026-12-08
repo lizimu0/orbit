@@ -205,7 +205,10 @@ describe('P2-2: 查询向量不能按零成本伪装成已定价', () => {
      * 调用方**无法只取成本而丢掉定价标记**。
      */
     expect(gateway).toMatch(/const verdict = embeddingPricingVerdict\(/);
-    expect(gateway).toMatch(/return \{ \.\.\.result, costUsd, priced: verdict\.priced \}/);
+    expect(gateway).toMatch(/const costUsd = verdict\.costUsd/);
+    const returned = /return \{\s*\.\.\.result,([^}]*)\}/.exec(gateway)?.[1] ?? '';
+    expect(returned).toMatch(/\bcostUsd\s*(,|$)/);
+    expect(returned).toMatch(/\bpriced:\s*verdict\.priced\b/);
     expect(gateway).toMatch(/embeddingPricingVerdict,/);
   });
 

@@ -47,3 +47,40 @@ export function flushSseRemainder(buffer: string): string | null {
   const trimmed = buffer.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
+
+/** 两种供应商共用传输层。只有自然 EOF 才解析尾帧，消费方提前退出时直接关闭响应体。 */
+export async function* readSseFrames(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): AsyncGenerator<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary = findSseBoundary(buffer);
+      while (boundary) {
+        const frame = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary.length);
+        yield frame;
+        signal.throwIfAborted();
+        boundary = findSseBoundary(buffer);
+      }
+    }
+    const tail = flushSseRemainder(buffer + decoder.decode());
+    if (tail) yield tail;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}

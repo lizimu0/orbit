@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { createChatSession } from '../chat-session';
 import { streamSse } from '../sse';
 
 /**
@@ -56,30 +57,24 @@ export function useChat(options: UseChatOptions) {
   const [isStreaming, setIsStreaming] = useState(false);
   const [usage, setUsage] = useState<{ inputTokens: number; outputTokens: number } | null>(null);
 
-  // 用 ref 存 controller：state 更新是异步的，中止时必须拿到最新实例
-  const controllerRef = useRef<AbortController | null>(null);
-  // 防止 React 18 严格模式下重复触发（也防止用户快速双击）
-  const inFlightRef = useRef(false);
+  const [session] = useState(createChatSession);
 
-  const stop = useCallback(() => {
-    controllerRef.current?.abort();
-    controllerRef.current = null;
-  }, []);
+  useEffect(() => session.reset, [session]);
 
   const reset = useCallback(() => {
-    stop();
+    session.reset();
     setMessages([]);
     setUsage(null);
     setIsStreaming(false);
-    inFlightRef.current = false;
-  }, [stop]);
+  }, [session]);
 
   const send = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || inFlightRef.current) return;
+      if (!trimmed) return;
+      const turn = session.begin();
+      if (!turn) return;
 
-      inFlightRef.current = true;
       setIsStreaming(true);
       setUsage(null);
 
@@ -98,10 +93,7 @@ export function useChat(options: UseChatOptions) {
         { id: assistantId, role: 'assistant', content: '', citations: [], streaming: true },
       ]);
 
-      const controller = new AbortController();
-      controllerRef.current = controller;
-
-      // 历史消息在发送时快照，避免流式过程中 setMessages 影响请求体
+      // 会话 ID 关联持久化记录，服务端仍从本次请求获取模型上下文。
       const history = [...messages, userMessage].map((m) => ({
         role: m.role,
         content: m.content,
@@ -116,15 +108,17 @@ export function useChat(options: UseChatOptions) {
           {
             path: '/chat',
             body: {
+              conversationId: turn.conversationId,
               messages: history,
               knowledgeBaseIds: options.knowledgeBaseIds,
               route: options.route,
               stream: true,
             },
-            signal: controller.signal,
+            signal: turn.signal,
           },
           {
             onEvent: (event) => {
+              if (!turn.accept(event)) return;
               switch (event.type) {
                 case 'citations': {
                   const citations = Array.isArray(event.citations)
@@ -134,13 +128,9 @@ export function useChat(options: UseChatOptions) {
                   break;
                 }
                 case 'token': {
-                  const delta = typeof event.delta === 'string' ? event.delta : '';
-                  if (!delta) break;
-                  setMessages((prev) =>
-                    prev.map((m) =>
-                      m.id === assistantId ? { ...m, content: m.content + delta } : m,
-                    ),
-                  );
+                  const delta = event.delta;
+                  if (typeof delta !== 'string' || !delta) break;
+                  setMessages((prev) => appendToAssistant(prev, assistantId, delta));
                   break;
                 }
                 case 'usage': {
@@ -150,10 +140,9 @@ export function useChat(options: UseChatOptions) {
                   break;
                 }
                 case 'error': {
-                  const code = typeof event.code === 'string' ? event.code : '';
                   const message = typeof event.message === 'string' ? event.message : '发生错误';
                   // RETRIEVAL_DEGRADED 是降级提示，不标记消息失败
-                  if (code === 'RETRIEVAL_DEGRADED') {
+                  if (event.code === 'RETRIEVAL_DEGRADED') {
                     options.onNotice?.(message);
                   } else {
                     patchAssistant({ error: message });
@@ -164,24 +153,27 @@ export function useChat(options: UseChatOptions) {
                   break;
               }
             },
-            onError: (error) => {
-              patchAssistant({ error: error.message });
-            },
           },
         );
       } catch (error) {
-        patchAssistant({
-          error: error instanceof Error ? error.message : '请求失败',
-        });
+        if (!turn.signal.aborted) {
+          patchAssistant({ error: error instanceof Error ? error.message : '请求失败' });
+        }
       } finally {
-        patchAssistant({ streaming: false });
-        setIsStreaming(false);
-        inFlightRef.current = false;
-        controllerRef.current = null;
+        if (turn.finish()) {
+          patchAssistant({ streaming: false });
+          setIsStreaming(false);
+        }
       }
     },
-    [messages, options],
+    [messages, options, session],
   );
 
-  return { messages, send, stop, reset, isStreaming, usage };
+  return { messages, send, stop: session.stop, reset, isStreaming, usage };
+}
+
+function appendToAssistant(messages: ChatMessage[], id: string, delta: string): ChatMessage[] {
+  return messages.map((message) =>
+    message.id === id ? { ...message, content: message.content + delta } : message,
+  );
 }

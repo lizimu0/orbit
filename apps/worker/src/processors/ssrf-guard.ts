@@ -10,25 +10,17 @@ import { isIP } from 'node:net';
  *   - 内网服务（10.x / 192.168.x）→ 绕过边界访问内部系统
  *   - localhost（127.0.0.1:6379）→ 访问本机 Redis 等
  *
- * 防护分三层，缺一不可：
+ * 本文件只负责判定，不负责拨号：
  *
- * 1. **协议白名单**：只允许 https（开发可 http 但仅限 localhost）。
+ * 1. **协议白名单**：只允许 https（开发可 http，且仍要过 IP 检查）。
+ * 2. **解析后校验 IP**：主机名通过不够。`evil.com` 可以解析到 127.0.0.1 或 169.254.169.254。
+ * 3. **重定向单独复验**：`vetRedirect` 检查每一跳。调用方必须 `redirect: 'manual'`，
+ *    不能让 HTTP 栈自己跟随。重定向复验不沿用 `allowPrivateNetwork`。
  *
- * 2. **DNS 解析后校验 IP**（关键）：
- *    只校验主机名没用——攻击者可以用 `evil.com` 解析到 127.0.0.1。
- *    必须先解析，再检查解析结果是否落在私网段。
- *    这就是 DNS rebinding 攻击的防线。
- *
- * 3. **禁止重定向**：
- *    即使初始 URL 合法，服务端可以 302 到 http://169.254.169.254/。
- *    所以必须 redirect: 'manual'，看到 3xx 就当失败，而不是跟随。
- *
- * ⚠️ 已知残留风险（诚实记录）：
- *    - DNS 在「解析」与「实际连接」之间可能被再次污染（TOCTOU）。
- *      彻底解决需要「解析出的 IP 直接用于连接」（自建 agent），
- *      当前用 fetch 无法控制，属于 Node HTTP 栈的限制。
- *    - 缓解：解析结果与连接间隔极短（毫秒级），且短 TTL 的 rebinding
- *      需要攻击者控制 DNS 且精确计时，实际利用难度高。
+ * ⚠️ 连接必须钉在 `vetUrl` 返回的那组 IP 上。
+ *    `http-tool.ts` 用 `pinnedLookup`，`webhook-deliver.ts` 用自定义 `lookup`。
+ *    若新调用方拿判定结果后再 `fetch(url)`，DNS 会再解析一次，
+ *    rebinding 仍然成立。这个缺口在调用方，不在「间隔很短所以没关系」。
  */
 
 export class SsrfError extends Error {

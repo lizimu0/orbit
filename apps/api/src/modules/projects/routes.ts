@@ -35,7 +35,7 @@ export const projectRoutes: FastifyPluginAsync = async (app) => {
        * 而 API Key 认证时已把 `request.tenantId` 设好 ——
        * 所以用 `skipIfApiKey` 跳过它，再用 scope 做权限判断。
        *
-       * 范围限定：项目级 Key 只能看自己那个项目（见 handler）。
+       * 项目级 Key 的授权项目会传给查询层，一起参与筛选和分页。
        */
       preHandler: [authenticate, skipIfApiKey(resolveTenant), requireScope('projects:read')],
       schema: {
@@ -48,22 +48,7 @@ export const projectRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request) => {
       const tenantId = requireTenantId(request);
-      const result = await projects.listProjects(tenantId, request.query);
-
-      /**
-       * 项目级 API Key 只能看自己授权的那个项目。
-       *
-       * 这是 scope 之外的**行级**限制：一个 Key 属于项目 A，
-       * 即使它有 projects:read，也不该看到项目 B。
-       */
-      const scopedProjectId = request.apiKeyProjectId;
-      if (scopedProjectId) {
-        return {
-          ...result,
-          items: result.items.filter((p) => p.id === scopedProjectId),
-        };
-      }
-      return result;
+      return projects.listProjects(tenantId, request.query, request.apiKeyProjectId);
     },
   );
 

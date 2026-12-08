@@ -7,19 +7,20 @@
 
 ## 0. 先读这一节：上线前的真实状态
 
-| 项                        | 状态                            | 影响                         |
-| ------------------------- | ------------------------------- | ---------------------------- |
-| Dockerfile / 生产 compose | 已配置生产迁移和就绪验证        | CI 从空库构建并启动          |
-| 数据库迁移                | ✅ 独立服务先跑                 | 避免并发迁移冲突             |
-| 优雅关闭超时              | ✅ 已加（api 25s / worker 60s） | 避免编排 SIGKILL 硬中断      |
-| CI 流水线                 | ✅ 已就绪                       | 类型/测试/构建/镜像四道关卡  |
-| **限流多实例**            | ✅ **已切 Redis**（含熔断降级） | 多实例安全                   |
-| **无真实集成测试**        | ⚠️ 本地无 Docker                | 首次部署需人工验证           |
-| **无压测数据**            | ⚠️ 未知                         | 容量规划靠估算               |
-| Stripe 真实计费           | ❌ 未接                         | `BILLING_MODE=mock` 只能演示 |
+| 项                        | 状态                            | 影响                                    |
+| ------------------------- | ------------------------------- | --------------------------------------- |
+| Dockerfile / 生产 compose | 已配置生产迁移和就绪验证        | CI 从空库构建并启动                     |
+| 数据库迁移                | ✅ 独立服务先跑                 | 避免并发迁移冲突                        |
+| 优雅关闭超时              | ✅ 已加（api 25s / worker 60s） | 避免编排 SIGKILL 硬中断                 |
+| CI 流水线                 | ✅ 已就绪                       | 类型/测试/构建/镜像四道关卡             |
+| **限流多实例**            | ✅ **已切 Redis**（含熔断降级） | Redis 不可用时放行，额度暂时不是硬限制  |
+| **集成脚本**              | ✅ 六个 verify 已进 CI          | `verify:db` 在 CI 里用 PGlite           |
+| **无压测数据**            | ⚠️ 未知                         | 容量规划靠估算                          |
+| Stripe 真实计费           | ❌ 未接                         | `BILLING_MODE=stripe` 也不会调用 Stripe |
+| **多机对象存储**          | ⚠️ compose 默认共享卷           | 多机必须 `STORAGE_DRIVER=s3`            |
 
-**明确建议**：先按本文跑通「单实例 + 托管数据库」的最小配置，再扩多实例。
-多实例前**必须**先把限流切到 Redis。
+**明确建议**：先按本文跑通「单机 + 托管数据库」。限流已经在 Redis 上。
+扩到多台机器之前，api 和 worker 必须共用 S3 兼容存储，不能各自写本地磁盘。
 
 ---
 
@@ -83,9 +84,8 @@ cp .env.production.example .env.production
 
 > ⚠️ **`DATABASE_URL` 必须是非特权角色，这不是可选项。**
 >
-> PostgreSQL 的 RLS 对**表 owner 和超级用户不生效**。如果 API 用 owner 连接，
-> 所有租户数据对应用完全可见——多租户隔离只剩应用层「自觉」加 `tenant_id` 过滤，
-> 一个查询写漏就是数据泄露。
+> 超级用户和 `BYPASSRLS` 角色可绕过 RLS。项目对租户表启用了 `FORCE ROW LEVEL SECURITY`，
+> 普通 owner 也会受到策略约束，但 owner 有权修改或关闭策略。运行时只授予业务所需的数据访问权限。
 >
 > 应用已对此做强制校验：**生产环境（`NODE_ENV=production`）缺少 `RUNTIME_DATABASE_URL` 时启动即失败**，
 > 而不是静默降级成超级用户连接。这类漏洞最危险之处就是「看起来一切正常」。
@@ -139,6 +139,15 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 ⚠️ **`MASTER_ENCRYPTION_KEY` 丢失 = 所有租户的 BYO 密钥与 Webhook 签名密钥永久失效**。
 这份密钥必须离线备份（密码管理器 / KMS / 纸质保险柜），且**不能**与数据库备份放在一起
 （否则数据库泄露时主密钥也一起泄露，加密就失去意义）。
+
+单机默认使用 `STORAGE_DRIVER=local` 和共享卷。多机部署在 `.env.production` 中设为
+`STORAGE_DRIVER=s3`，填写同一组 `S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_ACCESS_KEY_ID`
+和 `S3_SECRET_ACCESS_KEY`。按存储服务选择 `S3_FORCE_PATH_STYLE`。进程启动时校验配置，
+桶是否存在、凭据是否有读写权限还需实际上传并读取一次来确认。切换驱动前需迁移已有对象。
+
+`TRUST_PROXY_HOPS` 默认是 `0`。仅当网络入口限制 API 只能经固定的受控代理链访问时，
+才设为实际层数。Web 单独部署，构建时设置 `NEXT_PUBLIC_API_URL` 为浏览器可访问的 API 地址。
+Next.js 在构建时将它写入前端产物，更换地址需要重新运行 `pnpm build`。
 
 ### 2.2 构建并启动
 
@@ -406,14 +415,16 @@ docker compose -f docker-compose.prod.yml --env-file .env.production up -d --bui
 
 ## 9. 已知限制（诚实记录）
 
-1. **没有真实集成测试**：本仓库的验证脚本用 PGlite（PostgreSQL WASM），
-   覆盖了 SQL 语义与 RLS，但**没有覆盖**真实网络、连接池、并发竞争。
-   首次部署后建议手工跑一遍完整流程。
+1. **CI 里的数据库验证用 PGlite**：六个 verify 脚本会在 CI 跑。
+   `verify:db` 覆盖 SQL 语义与 RLS，不覆盖真实连接池、锁和并发。
+   真实 PostgreSQL 上的一次完整结果记在 `docs/09-delivery-status.md`，那是一次性本地记录。
 2. **没有压测数据**：所有容量数字都是估算，第一次真实流量前应做小规模压测。
-3. **限流是单实例的**：见上文。
+3. **Redis 中断时限流和配额预扣都放行**：多实例计数已经在 Redis 上，不是各算各的。
+   Redis 不可用时请求继续执行，并发可以超出套餐。模型费用已经发生，Stripe 又没收款。
 4. **Stripe 未接**：`BILLING_MODE=stripe` 目前不会真的调 Stripe API。
-5. **Web 端的 Next 镜像未包含**：本文只覆盖 api / worker。前端需要单独的
+   把账单标成已支付的入口是管理端手工操作。
+5. **生产 compose 的对象存储是单机共享卷** `app-storage`。
+   两台机器不共享这块磁盘时，API 写入的文件 worker 读不到。多机设置 `STORAGE_DRIVER=s3`。
+6. **Web 端的 Next 镜像未包含**：本文只覆盖 api / worker。前端需要单独的
    Next 构建产物（`pnpm --filter @orbit/web build` 后 `next start`），
    或用 Vercel 之类的托管部署。
-```
-```

@@ -121,6 +121,25 @@ describe('交付文档：诚实性检查', () => {
     expect(count, '文档应明确标注未验证项，不应粉饰').toBeGreaterThanOrEqual(5);
   });
 
+  it('把 CI 每次会跑的检查和一次性本地记录分开', () => {
+    expect(doc).toContain('一次性本地记录');
+    expect(doc).toContain('CI 里的 `verify:db` 用 PGlite');
+    expect(doc).not.toContain('只在 PGlite 上验证过');
+  });
+
+  it('浏览器覆盖写的是脚本实际打开的路由', () => {
+    expect(doc).toContain('13 条路由');
+    expect(doc).toContain('24 个 `page.tsx`');
+    expect(doc).not.toContain('17 个页面');
+  });
+
+  it('写明多机对象存储和 Redis 中断时的花费', () => {
+    expect(doc).toContain('### 4.5 多副本与对象存储');
+    expect(doc).toContain('STORAGE_DRIVER=s3');
+    expect(doc).toContain('app-storage');
+    expect(doc).toContain('模型费用已经发生');
+  });
+
   it('说明浏览器 E2E 的覆盖范围与局限', () => {
     // 这条断言随项目演进而更新：
     //   早期版本要求文档坦白「前端未在浏览器验证」；

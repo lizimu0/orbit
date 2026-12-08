@@ -25,20 +25,18 @@ export type ProviderKind = string;
  *    供应商月中改价时，上半月的调用必须按旧价核算——
  *    否则月中一张账单会突然整体跳变，客户会投诉。
  *
- * 2. **用 withBypass**：model_prices 是平台级配置表（无 tenant_id、无 RLS），
- *    但 withTenant 会设置租户上下文并开事务，对只读平台表是多余开销。
- *    这里只需要一个普通查询，不需要事务。
+ * 2. model_prices 是平台级配置表。优先复用调用方事务，避免再占一条连接。
  *
- * 3. **带进程内缓存**：价格变动很少（一天几次），但每次模型调用都要查。
- *    缓存 5 分钟，避免每个 token 调用都打一次 DB。
- *    缓存键包含「查询时刻」的分钟粒度——不能用精确时刻，否则缓存永不命中。
+ * 3. 缓存同时受 TTL 和价目生效区间约束，当期请求可以复用，同一模型在改价前后仍能独立核算。
  */
 
-/** 缓存 TTL：价格表变动频率低，5 分钟足够 */
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 1000;
 
 interface CacheEntry {
-  value: ModelPricing | null;
+  value: ModelPricing;
+  effectiveFrom: number;
+  nextEffectiveFrom: number;
   expiresAt: number;
 }
 
@@ -91,51 +89,16 @@ export async function lookupPrice(
   tx?: TenantTx,
 ): Promise<ModelPricing | null> {
   /**
-   * ⚠️ **缓存键不能含时间桶。**
-   *
-   * 早期把 `Math.floor(at / 60000)` 编进 key —— 每 60 秒必然未命中，
-   * 等于缓存永远只有 1 分钟寿命。而价格是**按 effective_from 取最新**的，
-   * 同一模型的价格在分钟级别根本不会变，这个桶纯属浪费。
-   *
-   * 去掉后，缓存按 CACHE_TTL_MS（见下）自然过期，命中率大幅提升，
-   * 也让下面的"事务内查询"压力小得多。
-   */
-  const key = `${String(provider)}:${model}`;
-
-  const cached = cache.get(key);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.value;
-  }
-
-  /**
    * 先按**原名**查（兼容历史上直接存裸名、或价格表里确实配了带前缀的名字），
    * 查不到再去掉 provider 前缀重试。
    *
-   * 顺序不能反：如果先剥前缀，而价格表里恰好存在一个同名的其他供应商模型，
-   * 就会把成本算到错误的模型上。先精确匹配更安全。
+   * 缓存按价目中的原名分别维护，防止回退到裸名的结果遮住随后生效的精确价格。
    */
+  const providerKey = provider.toUpperCase();
   const bareModel = stripProviderPrefix(model);
-  let price = await queryPrice(String(provider).toUpperCase(), model, at, tx);
+  let price = await queryPrice(providerKey, model, at, tx);
   if (!price && bareModel !== model) {
-    price = await queryPrice(String(provider).toUpperCase(), bareModel, at, tx);
-  }
-
-  /**
-   * 只有查到价格时才缓存。
-   *
-   * 「查不到」也要缓存的话，一个刚录入价格的模型会在 TTL 内继续被当作无价 ——
-   * 而那意味着成本记 0。宁可多查一次库，也不要让价格空洞持续存在。
-   */
-  if (price) {
-    cache.set(key, { value: price, expiresAt: Date.now() + CACHE_TTL_MS });
-  }
-
-  // 简单防爆：缓存超过 1000 条时清掉过期项
-  if (cache.size > 1000) {
-    const now = Date.now();
-    for (const [k, entry] of cache) {
-      if (entry.expiresAt <= now) cache.delete(k);
-    }
+    price = await queryPrice(providerKey, bareModel, at, tx);
   }
 
   return price;
@@ -146,6 +109,8 @@ interface PriceRow {
   output_per_mtok: string | null;
   cached_per_mtok: string | null;
   embedding_per_mtok: string | null;
+  effective_from: Date;
+  next_effective_from: Date | null;
 }
 
 /**
@@ -168,16 +133,35 @@ async function queryPrice(
   at: Date,
   tx?: TenantTx,
 ): Promise<ModelPricing | null> {
+  const key = `${provider}:${model}`;
+  const occurredAt = at.getTime();
+  const cached = cache.get(key);
+  if (
+    cached &&
+    cached.expiresAt > Date.now() &&
+    occurredAt >= cached.effectiveFrom &&
+    occurredAt < cached.nextEffectiveFrom
+  ) {
+    return cached.value;
+  }
+
   const run = async (client: {
     $queryRaw: <T>(q: TemplateStringsArray, ...v: unknown[]) => Promise<T>;
   }): Promise<PriceRow[]> =>
     client.$queryRaw<PriceRow[]>`
-      SELECT input_per_mtok, output_per_mtok, cached_per_mtok, embedding_per_mtok
-      FROM model_prices
-      WHERE provider::text = ${provider}
-        AND model = ${model}
-        AND effective_from <= ${at}
-      ORDER BY effective_from DESC
+      SELECT p.input_per_mtok, p.output_per_mtok, p.cached_per_mtok, p.embedding_per_mtok,
+             p.effective_from,
+             (SELECT n.effective_from
+              FROM model_prices n
+              WHERE n.provider = p.provider AND n.model = p.model
+                AND n.effective_from > p.effective_from
+              ORDER BY n.effective_from ASC
+              LIMIT 1) AS next_effective_from
+      FROM model_prices p
+      WHERE p.provider::text = ${provider}
+        AND p.model = ${model}
+        AND p.effective_from <= ${at}
+      ORDER BY p.effective_from DESC
       LIMIT 1
     `;
 
@@ -205,6 +189,19 @@ async function queryPrice(
 
   // 全字段缺失说明价格表配错了，不如当作「无价格」回落更安全
   if (Object.keys(pricing).length === 0) return null;
+
+  // 仅缓存有效价格，避免新录入的价目在 TTL 内继续显示为未定价。
+  cache.delete(key);
+  cache.set(key, {
+    value: pricing,
+    effectiveFrom: row.effective_from.getTime(),
+    nextEffectiveFrom: row.next_effective_from?.getTime() ?? Number.POSITIVE_INFINITY,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  });
+  if (cache.size > MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
 
   return pricing;
 }

@@ -1,5 +1,5 @@
 import { HttpClient, OrbitApiError, type OrbitClientOptions } from './http.js';
-import { findBoundary, parseFrame } from './sse.js';
+import { readSseEvents } from './sse.js';
 import type {
   ChatCitation,
   ChatCommandResult,
@@ -7,6 +7,7 @@ import type {
   CreateKnowledgeBaseInput,
   DocumentDto,
   KnowledgeBase,
+  ListPage,
   Project,
   SseEvent,
   UploadResult,
@@ -18,6 +19,7 @@ interface StreamState {
   citations: ChatCitation[];
   usage: { inputTokens: number; outputTokens: number } | null;
   runId: string;
+  conversationId?: string;
   finished: boolean;
   error: string | null;
 }
@@ -33,6 +35,7 @@ function applyToState(state: StreamState, event: SseEvent): void {
   switch (event.type) {
     case 'start':
       state.runId = event.runId;
+      state.conversationId = event.conversationId;
       break;
     case 'citations':
       state.citations = event.citations as ChatCitation[];
@@ -97,6 +100,8 @@ export class OrbitClient {
 
 export interface ChatStreamOptions {
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
+  /** 继续已有会话；仍需提供本轮要交给模型的消息上下文 */
+  conversationId?: string;
   knowledgeBaseIds?: string[];
   route?: string;
   projectId?: string;
@@ -119,6 +124,7 @@ class ChatResource {
       route: options.route ?? 'smart',
       knowledgeBaseIds: options.knowledgeBaseIds ?? [],
     };
+    if (options.conversationId) body.conversationId = options.conversationId;
     if (options.projectId) body.projectId = options.projectId;
     if (options.temperature !== undefined) body.temperature = options.temperature;
     if (options.maxTokens !== undefined) body.maxTokens = options.maxTokens;
@@ -152,103 +158,43 @@ class ChatResource {
 /**
  * 把 Response 包装成「可迭代 + 带聚合字段」的句柄。
  *
- * 实现要点：
- *   1. 用**异步队列**把「回调式解析」桥接成 async iteration；
- *   2. 只允许迭代一次（SSE 流不可重放），重复迭代给出明确错误；
- *   3. 聚合字段（text/citations/usage）在迭代过程中实时更新，
- *      所以调用方可以「边迭代边读 text」，也可以在结束后读。
- *
- * 为什么不用纯 AsyncGenerator：
- *   生成器只能被消费一次，且无法同时暴露「当前已累积的文本」。
- *   调用方常常需要两者（打字机效果 + 结束后拿全文）。
+ * 每次迭代只消费一个事件，使 `text` 等字段可以边迭代边读取。
  */
 function createStreamHandle(response: Response, signal?: AbortSignal): ChatStreamHandle {
   let consumed = false;
 
   const state: StreamState = {
     text: '',
-    citations: [] as ChatStreamHandle['citations'],
-    usage: null as ChatStreamHandle['usage'],
+    citations: [],
+    usage: null,
     runId: '',
     finished: false,
-    error: null as string | null,
+    error: null,
   };
 
-  /**
-   * 逐事件产出。
-   *
-   * 关键约束：**生成器每次 yield 前只消费一个事件**。
-   *   如果让 start() 在后台跑完整个流，调用方在迭代过程中读 stream.text
-   *   会拿到「最终值」而不是「当前值」——打字机效果就失效了。
-   *   所以这里用「拉模式」：迭代器取一个，才处理下一个。
-   */
   async function* events(): AsyncGenerator<SseEvent> {
     if (consumed) {
       throw new Error('该 SSE 流已被消费，不能重复迭代。请重新调用 chat.stream()。');
     }
     consumed = true;
 
-    const reader = response.body?.getReader();
-    if (!reader) {
-      state.error = '响应没有 body，无法读取 SSE 流';
-      state.finished = true;
-      return;
-    }
-
-    yield* pump(reader);
-  }
-
-  /** 实际读取循环：逐帧解析并更新聚合状态 */
-  async function* pump(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<SseEvent> {
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const combinedSignal = signal ?? undefined;
-
-    /**
-     * 把 buffer 里所有完整帧解析出来并清空对应片段。
-     * 一次 read 可能携带多帧，统一在这里收集，主循环只负责 yield。
-     */
-    const drainFrames = (): SseEvent[] => {
-      const events: SseEvent[] = [];
-      let boundary = findBoundary(buffer);
-      while (boundary !== -1) {
-        const raw = buffer.slice(0, boundary.index);
-        buffer = buffer.slice(boundary.index + boundary.length);
-        boundary = findBoundary(buffer);
-
-        const event = parseFrame(raw);
-        if (event) events.push(event);
-      }
-      return events;
-    };
-
     try {
-      while (true) {
-        if (combinedSignal?.aborted) break;
-
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-
-        for (const event of drainFrames()) {
-          // 先更新聚合状态，再 yield —— 保证调用方读到的是「含当前事件」的值
-          applyToState(state, event);
-          yield event;
-
-          if (event.type === 'done') {
-            state.finished = true;
-            return;
-          }
-        }
+      for await (const event of readSseEvents(response, signal)) {
+        applyToState(state, event);
+        if (event.type === 'done') state.finished = true;
+        yield event;
+        if (event.type === 'done') return;
+      }
+      // EOF 没有完成事件且未主动中止时，调用方需要知道返回的是部分回答。
+      if (!signal?.aborted) {
+        state.error ??= '连接被中断，回答可能不完整';
       }
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        state.error = error instanceof Error ? error.message : String(error);
+      if (!signal?.aborted) {
+        state.error ??= error instanceof Error ? error.message : String(error);
       }
     } finally {
       state.finished = true;
-      reader.releaseLock();
     }
   }
 
@@ -266,13 +212,16 @@ function createStreamHandle(response: Response, signal?: AbortSignal): ChatStrea
     get runId() {
       return state.runId;
     },
+    get conversationId() {
+      return state.conversationId;
+    },
     get finished() {
       return state.finished;
     },
     get error() {
       return state.error;
     },
-  } as ChatStreamHandle;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +282,7 @@ class DocumentResource {
     limit?: number;
     cursor?: string;
     status?: 'PENDING' | 'PROCESSING' | 'READY' | 'FAILED';
-  }): Promise<{ items: DocumentDto[]; nextCursor: string | null; total: number }> {
+  }): Promise<ListPage<DocumentDto>> {
     return this.http.request({
       method: 'GET',
       path: `/knowledge-bases/${encodeURIComponent(params.knowledgeBaseId)}/documents`,
@@ -360,16 +309,18 @@ class DocumentResource {
 class KnowledgeBaseResource {
   constructor(private readonly http: HttpClient) {}
 
-  async list(params?: { projectId?: string; limit?: number }): Promise<{
-    items: KnowledgeBase[];
-    total: number;
-  }> {
+  async list(params?: {
+    projectId?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<ListPage<KnowledgeBase>> {
     return this.http.request({
       method: 'GET',
       path: '/knowledge-bases',
       query: {
         ...(params?.projectId ? { projectId: params.projectId } : {}),
         ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+        ...(params?.cursor ? { cursor: params.cursor } : {}),
       },
     });
   }
@@ -397,16 +348,20 @@ class KnowledgeBaseResource {
 class ProjectResource {
   constructor(private readonly http: HttpClient) {}
 
-  async list(params?: { limit?: number; status?: 'ACTIVE' | 'ARCHIVED' }): Promise<{
-    items: Project[];
-    total: number;
-  }> {
+  async list(params?: {
+    limit?: number;
+    cursor?: string;
+    status?: 'ACTIVE' | 'ARCHIVED';
+    q?: string;
+  }): Promise<ListPage<Project>> {
     return this.http.request({
       method: 'GET',
       path: '/projects',
       query: {
         ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+        ...(params?.cursor ? { cursor: params.cursor } : {}),
         ...(params?.status ? { status: params.status } : {}),
+        ...(params?.q ? { q: params.q } : {}),
       },
     });
   }

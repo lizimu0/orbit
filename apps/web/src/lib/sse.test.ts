@@ -1,228 +1,170 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { bindTenantScope, setAccessToken } from './api-client';
+import { API_BASE_URL } from './env';
+import { streamSse } from './sse';
 
-/**
- * SSE 帧解析测试。
- *
- * 为什么单独测解析：
- *   流式最大的坑不是「连不上」，而是「帧切错了」——
- *   表现是回答显示不全、或 JSON 解析失败整段丢失。
- *   这类 bug 只在网络分片边界不对时出现，手工几乎复现不出来。
- *
- * 这里复刻 apps/web/src/lib/sse.ts 的解析逻辑（纯函数部分），
- * 用各种分片方式验证「无论怎么切，结果都必须一致」。
- */
+const request = { path: '/chat', body: { messages: [{ role: 'user', content: '退款时间' }] } };
+const frame = (event: { type: string } & Record<string, unknown>) =>
+  `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+const start = { type: 'start', runId: 'r1', messageId: 'm1' };
+const token = { type: 'token', delta: '第一行\n第二行 😊' };
+const done = { type: 'done' };
+const providerError = { type: 'error', code: 'PROVIDER_ERROR', message: '上游超时' };
+const usage = { type: 'usage', inputTokens: 8, outputTokens: 10 };
 
-interface ParsedEvent {
-  type: string;
-  [key: string]: unknown;
+function capture(response: Response) {
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(response));
+  return { onEvent: vi.fn(), onDone: vi.fn(), onError: vi.fn() };
 }
 
-/** 与 sse.ts 的 findBoundary 保持一致 */
-function findBoundary(buffer: string): { index: number; length: number } | -1 {
-  const lf = buffer.indexOf('\n\n');
-  const crlf = buffer.indexOf('\r\n\r\n');
-  if (lf === -1 && crlf === -1) return -1;
-  if (crlf !== -1 && (lf === -1 || crlf < lf)) return { index: crlf, length: 4 };
-  return { index: lf, length: 2 };
+/** 不关闭响应体，以便区分协议结束和连接关闭。 */
+function openResponse(payload: string) {
+  const cancel = vi.fn();
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(payload));
+      },
+      cancel,
+    }),
+  );
+  return { response, cancel };
 }
 
-/** 与 sse.ts 的 parseFrame 保持一致 */
-function parseFrame(raw: string): ParsedEvent | null {
-  const lines = raw.split(/\r?\n/);
-  let data: string | null = null;
-  let eventName: string | null = null;
-
-  for (const line of lines) {
-    if (line.startsWith('data:')) {
-      const chunk = line.slice(5).replace(/^ /, '');
-      data = data === null ? chunk : `${data}\n${chunk}`;
-    } else if (line.startsWith('event:')) {
-      eventName = line.slice(6).trim();
-    }
-  }
-
-  if (!data) return null;
-
-  try {
-    const parsed = JSON.parse(data) as Record<string, unknown>;
-    const type = typeof parsed.type === 'string' ? parsed.type : eventName;
-    if (!type) return null;
-    return { ...parsed, type };
-  } catch {
-    return null;
-  }
-}
-
-/** 复刻流式累积：把任意分片的输入累积成事件列表 */
-function consume(pieces: string[]): ParsedEvent[] {
-  const events: ParsedEvent[] = [];
-  let buffer = '';
-
-  for (const piece of pieces) {
-    buffer += piece;
-    let boundary = findBoundary(buffer);
-    while (boundary !== -1) {
-      const raw = buffer.slice(0, boundary.index);
-      buffer = buffer.slice(boundary.index + boundary.length);
-      boundary = findBoundary(buffer);
-      const event = parseFrame(raw);
-      if (event) events.push(event);
-    }
-  }
-
-  return events;
-}
-
-const frame = (event: object): string =>
-  `event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`;
-
-const SAMPLE = [
-  { type: 'start', runId: 'r1', messageId: 'm1' },
-  { type: 'citations', citations: [{ chunkId: 'c1', page: 3 }] },
-  { type: 'token', delta: '退款' },
-  { type: 'token', delta: '政策' },
-  { type: 'usage', inputTokens: 120, outputTokens: 18 },
-  { type: 'done' },
-];
-
-describe('SSE 分帧：任意分片都必须得到相同结果', () => {
-  const full = SAMPLE.map(frame).join('');
-
-  it('一次性收到全部内容', () => {
-    const events = consume([full]);
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'citations',
-      'token',
-      'token',
-      'usage',
-      'done',
-    ]);
-  });
-
-  it('逐字节分片（最恶劣情况）', () => {
-    const pieces = [...full];
-    const events = consume(pieces);
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'citations',
-      'token',
-      'token',
-      'usage',
-      'done',
-    ]);
-  });
-
-  it('在帧边界切开', () => {
-    const events = consume(SAMPLE.map(frame));
-    expect(events).toHaveLength(6);
-  });
-
-  it('在 JSON 中间切开（模拟网络分片）', () => {
-    // 每 7 个字符切一刀，必然落进 JSON 内部
-    const pieces: string[] = [];
-    for (let i = 0; i < full.length; i += 7) pieces.push(full.slice(i, i + 7));
-    const events = consume(pieces);
-    expect(events.map((e) => e.type)).toEqual([
-      'start',
-      'citations',
-      'token',
-      'token',
-      'usage',
-      'done',
-    ]);
-  });
-
-  it('token 内容跨分片时被正确拼接', () => {
-    const events = consume([full]);
-    const text = events
-      .filter((e) => e.type === 'token')
-      .map((e) => e.delta)
-      .join('');
-    expect(text).toBe('退款政策');
-  });
+afterEach(() => {
+  vi.unstubAllGlobals();
+  bindTenantScope(null);
+  setAccessToken(null);
 });
 
-describe('SSE 格式兼容', () => {
-  it('支持 CRLF 换行', () => {
-    const crlf = SAMPLE.map((e) => frame(e).replace(/\n/g, '\r\n')).join('');
-    const events = consume([crlf]);
-    expect(events).toHaveLength(6);
+describe('streamSse', () => {
+  const payload = [start, token, usage, done].map(frame).join('');
+
+  it.each([
+    ['LF', payload, 1],
+    ['CRLF', payload.replace(/\n/g, '\r\n'), 7],
+    ['同一响应块', payload, 1024],
+  ] as const)('%s 分片正确还原事件、中文及 emoji', async (_name, raw, chunkSize) => {
+    const encoder = new TextEncoder();
+    const data = encoder.encode(raw);
+    const handlers = capture(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (let i = 0; i < data.length; i += chunkSize) {
+              controller.enqueue(data.slice(i, i + chunkSize));
+            }
+            controller.close();
+          },
+        }),
+      ),
+    );
+
+    await streamSse(request, handlers);
+
+    expect(handlers.onEvent.mock.calls).toEqual([[start], [token], [usage], [done]]);
+    expect(handlers.onDone).toHaveBeenCalledOnce();
+    expect(handlers.onError).not.toHaveBeenCalled();
   });
 
-  it('兼容 data: 后无空格（规范允许）', () => {
-    const raw = 'event: token\ndata:{"type":"token","delta":"x"}\n\n';
-    const events = consume([raw]);
-    expect(events[0]).toMatchObject({ type: 'token', delta: 'x' });
+  it('跳过心跳和异常帧，并兼容多行 data', async () => {
+    const handlers = capture(
+      new Response(
+        ': ping\n\nevent: token\n\ndata: {broken\n\n' +
+          'event: token\ndata:{\ndata: "delta": "OK"\ndata: }\n\n' +
+          frame(done),
+      ),
+    );
+
+    await streamSse(request, handlers);
+
+    expect(handlers.onEvent.mock.calls).toEqual([[{ type: 'token', delta: 'OK' }], [done]]);
   });
 
-  it('忽略注释行（以 : 开头的心跳）', () => {
-    const raw = ': ping\nevent: token\ndata: {"type":"token","delta":"y"}\n\n';
-    const events = consume([raw]);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ delta: 'y' });
+  it('读到 done 即结束并取消读取，忽略后续内容', async () => {
+    const { response, cancel } = openResponse(payload + frame({ type: 'token', delta: '忽略' }));
+    const handlers = capture(response);
+
+    await streamSse(request, handlers);
+
+    expect(handlers.onEvent.mock.calls).toEqual([[start], [token], [usage], [done]]);
+    expect(handlers.onDone).toHaveBeenCalledOnce();
+    expect(handlers.onError).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(response.body?.locked).toBe(false);
   });
 
-  it('data 里含中文与换行不破坏分帧', () => {
-    const raw = frame({ type: 'token', delta: '第一行\n第二行' });
-    const events = consume([raw]);
-    expect(events).toHaveLength(1);
-    // JSON 里的 \n 是转义序列，真实解析后应还原成换行
-    expect(events[0]?.delta).toBe('第一行\n第二行');
+  it('EOF 缺少 done 时保留已收到的回答，只报告断线', async () => {
+    const partial = `${frame(token)}${frame(done).slice(0, -1)}`;
+    const handlers = capture(new Response(partial));
+
+    await expect(streamSse(request, handlers)).rejects.toThrow('回答可能不完整');
+
+    expect(handlers.onEvent.mock.calls).toEqual([[token]]);
+    expect(handlers.onDone).not.toHaveBeenCalled();
+    expect(handlers.onError).toHaveBeenCalledOnce();
   });
 
-  it('空帧被跳过', () => {
-    const events = consume(['\n\n', frame({ type: 'token', delta: 'a' })]);
-    expect(events).toHaveLength(1);
-  });
-});
+  it('保留服务端的具体错误和后续用量', async () => {
+    const handlers = capture(new Response([token, providerError, usage].map(frame).join('')));
 
-describe('SSE 异常容忍', () => {
-  it('半截 JSON 被忽略而不是抛错（流被切断的场景）', () => {
-    const events = consume(['event: token\ndata: {"type":"tok\n\n']);
-    expect(events).toEqual([]);
+    await streamSse(request, handlers);
+
+    expect(handlers.onEvent.mock.calls).toEqual([[token], [providerError], [usage]]);
+    expect(handlers.onDone).not.toHaveBeenCalled();
+    expect(handlers.onError).not.toHaveBeenCalled();
   });
 
-  it('半截 JSON 之后的完整帧仍能解析', () => {
-    const events = consume([
-      'event: token\ndata: {"type":"tok\n\n',
-      frame({ type: 'token', delta: 'ok' }),
-    ]);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ delta: 'ok' });
+  it('检索降级后仍可正常完成', async () => {
+    const degraded = { ...providerError, code: 'RETRIEVAL_DEGRADED' };
+    const handlers = capture(new Response([degraded, token, done].map(frame).join('')));
+
+    await streamSse(request, handlers);
+
+    expect(handlers.onEvent.mock.calls).toEqual([[degraded], [token], [done]]);
+    expect(handlers.onDone).toHaveBeenCalledOnce();
   });
 
-  it('未闭合的最后一帧不会被误解析', () => {
-    const events = consume([
-      frame({ type: 'token', delta: 'a' }),
-      'event: token\ndata: {"type":"tok',
-    ]);
-    expect(events).toHaveLength(1);
+  it('主动中止时唤醒挂起的读取，并保留已收到的回答', async () => {
+    const { response, cancel } = openResponse(frame(token));
+    const handlers = capture(response);
+    const controller = new AbortController();
+    const seen = new Promise<void>((resolve) =>
+      handlers.onEvent.mockImplementation(() => resolve()),
+    );
+    const pending = streamSse({ ...request, signal: controller.signal }, handlers);
+
+    await seen;
+    controller.abort(new Error('用户停止'));
+    await pending;
+
+    expect(handlers.onEvent.mock.calls).toEqual([[token]]);
+    expect(handlers.onDone).not.toHaveBeenCalled();
+    expect(handlers.onError).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
-  it('没有 data 行的帧被跳过', () => {
-    const events = consume(['event: token\n\n']);
-    expect(events).toEqual([]);
-  });
-});
+  it('401 续期后携带新凭据重放同一工作区请求', async () => {
+    bindTenantScope('first');
+    setAccessToken('old');
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockImplementationOnce(async () => {
+        bindTenantScope('second');
+        return Response.json({ accessToken: 'new' });
+      })
+      .mockResolvedValueOnce(new Response(frame(done)));
+    vi.stubGlobal('fetch', fetchMock);
 
-describe('事件语义', () => {
-  it('done 事件存在意味着流完整结束', () => {
-    const events = consume([SAMPLE.map(frame).join('')]);
-    expect(events.at(-1)?.type).toBe('done');
-  });
+    await streamSse(request, { onEvent: vi.fn() });
 
-  it('citations 携带的结构可直接用于渲染', () => {
-    const events = consume([SAMPLE.map(frame).join('')]);
-    const citations = events.find((e) => e.type === 'citations')?.citations as Array<
-      Record<string, unknown>
-    >;
-    expect(citations?.[0]).toMatchObject({ chunkId: 'c1', page: 3 });
-  });
-
-  it('error 事件带 code 与 message（供 UI 区分降级与失败）', () => {
-    const raw = frame({ type: 'error', code: 'RETRIEVAL_DEGRADED', message: '检索失败' });
-    const events = consume([raw]);
-    expect(events[0]).toMatchObject({ type: 'error', code: 'RETRIEVAL_DEGRADED' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const [initial, refresh, replay] = fetchMock.mock.calls;
+    expect(refresh?.[0]).toBe(`${API_BASE_URL}/v1/auth/refresh`);
+    expect(new Headers(initial?.[1]?.headers).get('authorization')).toBe('Bearer old');
+    expect(new Headers(replay?.[1]?.headers).get('authorization')).toBe('Bearer new');
+    expect(new Headers(replay?.[1]?.headers).get('x-tenant-id')).toBe('first');
+    expect(replay?.[1]?.body).toBe(initial?.[1]?.body);
   });
 });

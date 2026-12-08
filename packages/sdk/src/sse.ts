@@ -27,6 +27,17 @@ export async function consumeSse(
   handlers: SseParseHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
+  for await (const event of readSseEvents(response, signal, handlers.onMalformed)) {
+    handlers.onEvent(event);
+  }
+}
+
+/** 逐帧产出，使聚合状态在调用方取得当前事件时只包含已读内容。 */
+export async function* readSseEvents(
+  response: Response,
+  signal?: AbortSignal,
+  onMalformed?: SseParseHandlers['onMalformed'],
+): AsyncGenerator<SseEvent> {
   if (!response.body) {
     throw new Error('响应没有 body，无法读取 SSE 流');
   }
@@ -35,31 +46,39 @@ export async function consumeSse(
   const decoder = new TextDecoder();
   let buffer = '';
 
-  try {
-    while (true) {
-      if (signal?.aborted) break;
+  // 释放 reader 锁不会关闭连接；调用方提前退出迭代时仍需停止上游生成。
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener('abort', cancel, { once: true });
 
+  try {
+    while (!signal?.aborted) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done || signal?.aborted) break;
 
       buffer += decoder.decode(value, { stream: true });
 
       let boundary = findBoundary(buffer);
-      while (boundary !== -1) {
+      while (boundary !== -1 && !signal?.aborted) {
         const raw = buffer.slice(0, boundary.index);
         buffer = buffer.slice(boundary.index + boundary.length);
         boundary = findBoundary(buffer);
 
         const event = parseFrame(raw);
         if (event) {
-          handlers.onEvent(event);
+          yield event;
         } else if (raw.trim().length > 0 && !raw.startsWith(':')) {
           // 非注释且解析失败：可能是截断的帧，交给调用方记录
-          handlers.onMalformed?.(raw, new Error('帧解析失败'));
+          onMalformed?.(raw, new Error('帧解析失败'));
         }
       }
     }
+  } catch (error) {
+    if (!signal?.aborted) throw error;
   } finally {
+    signal?.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 }
