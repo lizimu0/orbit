@@ -1,9 +1,4 @@
-import {
-  getEnv,
-  PLATFORM_EMBEDDING_DIMENSIONS,
-  QUEUE_NAMES,
-  resolveStorageDir,
-} from '@orbit/config';
+import { PLATFORM_EMBEDDING_DIMENSIONS, QUEUE_NAMES, storageOptionsFromEnv } from '@orbit/config';
 import {
   broadcastEvent,
   EMPTY_PENDING_DELIVERIES,
@@ -86,23 +81,10 @@ let storage: ObjectStorage | null = null;
  * ⚠️ 早期两边各自写 `join(process.cwd(), '.data', 'storage')`，表达式一字不差，
  *   但 `pnpm dev` 下 cwd 是 `apps/worker`，于是永远读不到 API 写进 `apps/api` 的文件。
  *   现在由 `resolveStorageDir()` 锚定到仓库根，与 cwd 无关。
+ *   构造参数统一来自 `storageOptionsFromEnv()`（@orbit/config），与 api 同一份。
  */
 export function getStorage(): ObjectStorage {
-  if (storage) return storage;
-  const env = getEnv();
-  storage = createStorage({
-    driver: process.env.STORAGE_DRIVER,
-    isTest: process.env.NODE_ENV === 'test',
-    localDir: resolveStorageDir(),
-    s3: {
-      endpoint: env.S3_ENDPOINT,
-      region: env.S3_REGION,
-      bucket: env.S3_BUCKET,
-      accessKeyId: env.S3_ACCESS_KEY_ID,
-      secretAccessKey: env.S3_SECRET_ACCESS_KEY,
-      forcePathStyle: env.S3_FORCE_PATH_STYLE,
-    },
-  });
+  storage ??= createStorage(storageOptionsFromEnv());
   return storage;
 }
 

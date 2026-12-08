@@ -78,7 +78,11 @@ export const storageDirMustBeResolvedCentrally: Invariant = {
   files: ['apps/api/src/lib/storage.ts', 'apps/worker/src/processors/document-ingest.ts'],
   check(file, source): Violation[] {
     const out: Violation[] = [];
-    if (!source.includes('resolveStorageDir(')) {
+    /**
+     * `storageOptionsFromEnv()`（@orbit/config）内部零参数调用 resolveStorageDir，
+     * 并把 api 与 worker 的整份存储构造参数收口到一处 —— 比单独共用目录更强，同样满足。
+     */
+    if (!source.includes('resolveStorageDir(') && !source.includes('storageOptionsFromEnv(')) {
       out.push({
         file,
         line: 1,

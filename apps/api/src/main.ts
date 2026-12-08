@@ -3,16 +3,22 @@ import { API_HOST, env } from './lib/env.js';
 import { logger } from './lib/logger.js';
 import { closeQueues } from './lib/queue.js';
 import { closeRedis } from './lib/redis.js';
+import { ensureStorageReady } from './lib/storage.js';
 import { buildServer } from './server.js';
 
 /**
  * 进程入口。
  *
- * 启动顺序有讲究：先 buildServer（会做环境校验，配置错误立刻抛），
- * 再 listen，最后才注册关闭钩子——顺序反了可能出现「还没起来就收到 SIGTERM」的竞态。
+ * 启动顺序有讲究：先校验并构造对象存储驱动（配置错误立刻抛，不先建立 Fastify/Redis 连接），
+ * 再 buildServer 与 listen，最后才注册关闭钩子——顺序反了可能出现「还没起来就收到 SIGTERM」的竞态。
  */
 
 async function main(): Promise<void> {
+  // 存储驱动在 buildServer/listen 之前构造：配置错误（驱动名拼错 / 生产缺 S3 配置 /
+  // 生产 local 未声明共享卷）在建立外部连接前就让进程退出
+  const storage = await ensureStorageReady();
+  logger.info({ storage: storage.constructor.name }, '对象存储就绪');
+
   const app = await buildServer();
 
   await app.listen({ port: env.API_PORT, host: API_HOST });

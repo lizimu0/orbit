@@ -12,10 +12,24 @@ import { S3Storage, type S3StorageConfig } from './s3.js';
  *   且两边日志都看起来正常。所以选择逻辑收到这里，两边只传环境值。
  */
 export interface StorageDriverOptions {
-  /** `STORAGE_DRIVER`：`memory` | `local` | `s3`；缺省 `local` */
+  /** `STORAGE_DRIVER`：`memory` | `local` | `s3`；缺省开发环境 `local`、生产环境 `s3` */
   driver?: string;
   /** `NODE_ENV === 'test'` 时强制内存实现（重启即丢，测试不该碰磁盘/S3） */
   isTest?: boolean;
+  /**
+   * `NODE_ENV === 'production'`。生产环境的规则更严（见 `resolveDriver`）：
+   *   - 缺省驱动是 `s3`，而不是 `local`
+   *   - 禁止 `memory`
+   *   - `local` 必须同时声明 `localShared`
+   */
+  isProduction?: boolean;
+  /**
+   * `STORAGE_LOCAL_SHARED`：生产环境使用 `local` 驱动时的**显式声明** ——
+   * 「所有 api 与 worker 实例挂载的是同一个持久卷」。
+   *
+   * 单机 docker compose（同一个命名卷）可以满足；多机 / 多节点不行。
+   */
+  localShared?: boolean;
   /** `local` 驱动的根目录（由调用方用 resolveStorageDir() 解析） */
   localDir: string;
   /** `s3` 驱动配置；driver=s3 时必填 */
@@ -78,10 +92,56 @@ function assertValidS3Config(config: S3StorageConfig): void {
   }
 }
 
-export function createStorage(options: StorageDriverOptions): ObjectStorage {
-  if (options.isTest || options.driver === 'memory') {
-    return new InMemoryStorage();
+/**
+ * S3 凭据的「不能用于生产」值：env.ts 的开发默认值，以及 .env.production.example 的占位符。
+ *
+ * ⚠️ 为什么要拦：`S3_*` 在 env schema 里有指向本地 MinIO 的默认值
+ *   （`orbit` / `orbit_dev_password`）。生产忘了注入 `S3_SECRET_ACCESS_KEY` 时，
+ *   默认值会让 `assertValidS3Config` 的「非空」检查**通过** ——
+ *   进程正常启动，到第一次上传才得到一个 403。
+ */
+const NON_PRODUCTION_SECRETS = new Set(['orbit_dev_password']);
+function isPlaceholder(value: string): boolean {
+  return /^change[_-]?me/i.test(value.trim());
+}
+
+function assertProductionS3Config(config: S3StorageConfig): void {
+  if (NON_PRODUCTION_SECRETS.has(config.secretAccessKey.trim())) {
+    throw new Error(
+      '生产环境的 S3_SECRET_ACCESS_KEY 仍是开发默认值（通常意味着没有注入 S3_* 环境变量）',
+    );
   }
+  for (const [name, value] of [
+    ['S3_ACCESS_KEY_ID', config.accessKeyId],
+    ['S3_SECRET_ACCESS_KEY', config.secretAccessKey],
+    ['S3_BUCKET', config.bucket],
+  ] as const) {
+    if (isPlaceholder(value)) {
+      throw new Error(`生产环境的 ${name} 仍是示例占位值（${JSON.stringify(value)}）`);
+    }
+  }
+}
+
+/**
+ * 解析最终驱动名。
+ *
+ * ── 为什么生产环境缺省是 s3（多副本部署） ──
+ *
+ *   `local` 驱动把对象写到**本进程所在机器**的磁盘。API 收到上传后写入，
+ *   再由 worker 读出来解析 —— 两者不在同一台机器（或没挂同一个卷）时，
+ *   worker 只会得到「对象存储中找不到文件」，文档永远 FAILED；
+ *   多个 API 副本之间同理（A 写入、B 删除时找不到）。
+ *
+ *   早期生产缺省是 `local`：单机 compose 下碰巧能用（共享命名卷），
+ *   一旦扩到多机就静默出错，且健康检查全绿。
+ *   所以生产环境要求**显式**选择：
+ *     - 不写 → s3（缺 S3 配置时启动即失败）
+ *     - local → 必须同时声明 STORAGE_LOCAL_SHARED=true
+ *     - memory → 拒绝（进程内存，api 与 worker 之间根本不共享）
+ */
+function resolveDriver(options: StorageDriverOptions): 'memory' | 'local' | 's3' {
+  const raw = options.driver?.trim();
+  const driver = raw === '' ? undefined : raw;
 
   /**
    * ⚠️ **未知驱动名必须报错，不能静默回退到本地**（审查发现）。
@@ -98,12 +158,43 @@ export function createStorage(options: StorageDriverOptions): ObjectStorage {
    *
    *   所以拼错必须让进程起不来：**宁可部署失败，也不要静默丢数据**。
    */
-  const driver = options.driver?.trim();
-  if (driver !== undefined && driver !== 'local' && driver !== 's3') {
+  if (driver !== undefined && !KNOWN_DRIVERS.has(driver)) {
     throw new Error(
       `未知的 STORAGE_DRIVER：${JSON.stringify(options.driver)}` +
-        `（允许：${[...KNOWN_DRIVERS].join(' | ')}；留空等价于 local）`,
+        `（允许：${[...KNOWN_DRIVERS].join(' | ')}；` +
+        `留空时开发环境等价于 local，生产环境等价于 s3）`,
     );
+  }
+
+  if (!options.isProduction) {
+    return (driver as 'memory' | 'local' | 's3' | undefined) ?? 'local';
+  }
+
+  if (driver === undefined || driver === 's3') return 's3';
+  if (driver === 'memory') {
+    throw new Error(
+      '生产环境禁止 STORAGE_DRIVER=memory：对象只存在于单个进程内存，' +
+        'api 与 worker 之间不共享，重启即丢',
+    );
+  }
+  if (!options.localShared) {
+    throw new Error(
+      '生产环境使用 STORAGE_DRIVER=local 时必须显式设置 STORAGE_LOCAL_SHARED=true，' +
+        '声明所有 api 与 worker 实例挂载的是同一个持久卷（仅单机部署可满足）。' +
+        '多机 / 多副本部署请改用 STORAGE_DRIVER=s3。',
+    );
+  }
+  return 'local';
+}
+
+export function createStorage(options: StorageDriverOptions): ObjectStorage {
+  if (options.isTest) {
+    return new InMemoryStorage();
+  }
+
+  const driver = resolveDriver(options);
+  if (driver === 'memory') {
+    return new InMemoryStorage();
   }
 
   if (driver === 's3') {
@@ -111,6 +202,7 @@ export function createStorage(options: StorageDriverOptions): ObjectStorage {
       throw new Error('STORAGE_DRIVER=s3 但缺少 S3 配置（endpoint/bucket/凭据）');
     }
     assertValidS3Config(options.s3);
+    if (options.isProduction) assertProductionS3Config(options.s3);
     return new S3Storage(options.s3);
   }
 
